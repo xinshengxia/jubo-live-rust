@@ -71,6 +71,7 @@ impl Launcher {
                 // room_note ("正在停止本会话…/已重新打开为新的观看会话（第N次）"),
                 // so the page only has to render that note and the relay counters.
                 if !session.room_note.is_empty() { ui.label(&session.room_note); }
+                if session.potplayer_style_fell_back { ui.label("Fluent Glass 准备失败，本次沿用播放器外观。"); }
                 if let Some(error) = &session.error { ui.colored_label(pal.danger, session_error_text(session.target.platform, error)); }
                 if let Some(relay) = &session.relay {
                     // Public-safe counters only: no loopback URL, token or upstream

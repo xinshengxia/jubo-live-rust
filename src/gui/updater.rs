@@ -170,6 +170,117 @@ fn start(
     command.spawn().map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
+fn has_pending_recovery(root: &Path) -> bool {
+    if root.join(".jubo-updates/pending.txt").is_file() {
+        return true;
+    }
+    let Some(parent) = root.parent() else {
+        return false;
+    };
+    if !parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("artifacts"))
+        || !parent.join("update-managed.pending.json").is_file()
+    {
+        return false;
+    }
+    use std::os::windows::fs::MetadataExt;
+    let junction = parent.join("current");
+    fs::symlink_metadata(&junction).is_ok_and(|metadata| {
+        // Windows symlink_metadata can classify directory junctions as
+        // symlinks rather than directories. Their native attributes retain
+        // both DIRECTORY and REPARSE_POINT.
+        metadata.file_attributes() & 0x410 == 0x410
+    }) && fs::canonicalize(junction)
+        .ok()
+        .zip(fs::canonicalize(root).ok())
+        .is_some_and(|(target, launched)| target == launched)
+}
+
+#[cfg(windows)]
+fn recovery_script(root: &Path) -> PathBuf {
+    let backups = root.join(".jubo-updates");
+    let pending = backups.join("pending.txt");
+    if fs::metadata(&pending).is_ok_and(|metadata| metadata.len() <= 128)
+        && let Ok(journal) = fs::read_to_string(pending)
+    {
+        let id = journal.trim();
+        if id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            let engine = backups.join(id).join("engine/Recover-Update.ps1");
+            if engine.is_file()
+                && fs::canonicalize(&engine)
+                    .ok()
+                    .zip(fs::canonicalize(&backups).ok())
+                    .is_some_and(|(engine, backups)| engine.starts_with(backups))
+            {
+                return engine;
+            }
+        }
+    }
+    root.join("assets/updater/Recover-Update.ps1")
+}
+
+#[cfg(windows)]
+pub(super) fn handoff_pending_recovery(data: &Path) -> anyhow::Result<bool> {
+    use std::os::windows::process::CommandExt;
+
+    let executable = std::env::current_exe()?;
+    let Some(root) = executable.parent() else {
+        return Ok(false);
+    };
+    if !has_pending_recovery(root) {
+        return Ok(false);
+    }
+    // The updater itself starts the pending version to obtain a health ack.
+    // It owns the transaction and records the exact candidate version in ready.
+    let confirming = health_request().is_some_and(|(marker, _)| {
+        marker.parent().is_some_and(|parent| {
+            fs::read_to_string(parent.join("ready"))
+                .is_ok_and(|version| version.trim() == env!("CARGO_PKG_VERSION"))
+        })
+    });
+    if confirming {
+        return Ok(false);
+    }
+    let shell = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("需要 Windows PowerShell"))?,
+    )
+    .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let recovery = recovery_script(root);
+    anyhow::ensure!(recovery.is_file(), "找不到更新恢复程序");
+    let arguments = serde_json::to_string(&[
+        "--data-dir",
+        data.to_str()
+            .ok_or_else(|| anyhow::anyhow!("数据目录编码无效"))?,
+        "gui",
+    ])?;
+    Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(recovery)
+        .arg("-WaitForOwner")
+        .arg(std::process::id().to_string())
+        .arg("-Relaunch")
+        .env("JUBO_UPDATE_ARGS", arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()?;
+    Ok(true)
+}
+
 fn version(s: &str) -> Option<[u32; 3]> {
     let mut p = s.trim().split('.');
     let parts = [

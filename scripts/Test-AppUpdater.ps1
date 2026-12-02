@@ -72,9 +72,13 @@ if([IO.File]::ReadAllText("$installRoot/assets/updater/Start-Update.ps1") -ne '#
     [IO.File]::ReadAllText("$installRoot/看直播.exe") -ne 'fixture replacement'){throw 'partial installation not restored'}
 $Product='rust'
 $rustFixture=Join-Path $Workspace 'rust-package'
-foreach($name in @('live-hub-rust.exe','portable.marker','assets/updater/Start-Update.ps1','assets/updater/Core.ps1',
-        'assets/updater/Install.ps1','assets/updater/channel-key.xml')){
+foreach($name in @('live-hub-rust.exe','portable.marker')){
     Write-AtomicText (Join-Path $rustFixture $name) ('fixture: '+$name)
+}
+$runtimeUpdater=Join-Path $rustFixture 'assets/updater'
+[IO.Directory]::CreateDirectory($runtimeUpdater)|Out-Null
+foreach($name in 'Start-Update.ps1','Core.ps1','Install.ps1','ManagedInstall.ps1','Recover-Update.ps1','channel-key.xml'){
+    Copy-Item -LiteralPath (Join-Path $Source ('assets/updater/'+$name)) -Destination $runtimeUpdater
 }
 $rustFiles=@(foreach($file in Get-ChildItem -LiteralPath $rustFixture -File -Recurse){
     @{path=$file.FullName.Substring($rustFixture.Length+1).Replace('\','/');size=$file.Length;sha256=(Get-FileHash $file.FullName).Hash}
@@ -116,6 +120,30 @@ try {
     $denied=$false
     try{Assert-CatalogHistory $legacyRecord $fresh}catch{$denied=$true}
     if(!$denied){throw 'Rust channel trusted high-water mark not enforced'}
+    $previous=$fresh.PSObject.Copy()
+    $previous.sequence=$now.ToUnixTimeMilliseconds()+10
+    $renewal=$legacy.Clone()
+    Set-PublicationMetadata $renewal $previous $now 90 $rustRecord.keyId
+    if($renewal.sequence -ne ($previous.sequence+1)){throw 'Publishing sequence was reset on a new workstation'}
+    $bad=$false
+    try{Set-PublicationMetadata $renewal $previous ($now.AddMinutes(-2)) 90 $rustRecord.keyId}catch{$bad=$true}
+    if(!$bad){throw 'Signing accepted a clock older than the last issued record'}
+    $changed=$renewal.Clone();$changedAsset=$rustAsset.Clone();$changedAsset.sha256='0'*64;$changed.assets=@($changedAsset)
+    $bad=$false
+    try{Set-PublicationMetadata $changed $previous $now 90 $rustRecord.keyId}catch{$bad=$true}
+    if(!$bad){throw 'Signing allowed different package bytes for the same version'}
+    $expired=$rustRecord.Clone()
+    $expired.issuedAt=$now.AddDays(-2).ToString('o')
+    $expired.expiresAt=$now.AddDays(-1).ToString('o')
+    $oldOffline=$env:JUBO_UPDATE_OFFLINE_CATALOG
+    $currentVersion='1.0.0'
+    try {
+        $env:JUBO_UPDATE_OFFLINE_CATALOG=Join-Path $Workspace 'expired-channel-v2.json'
+        Write-AtomicText $env:JUBO_UPDATE_OFFLINE_CATALOG (Test-SignRustRecord $expired $v2Signer)
+        $bad=$false
+        try{Apply-Update}catch{$bad=$_.Exception.Message -match '离线更新通告已经过期'}
+        if(!$bad){throw 'The installer did not reject the expired offline catalog before using its package'}
+    }finally{$env:JUBO_UPDATE_OFFLINE_CATALOG=$oldOffline}
     function Test-RustChannelSources {
         $cache=Join-Path $Workspace 'catalog-cache'
         [IO.Directory]::CreateDirectory($cache)|Out-Null
@@ -151,6 +179,20 @@ Write-AtomicText $health "$ticket`n1.0.1"
 Wait-HealthyStart ([pscustomobject]@{HasExited=$false}) $health '1.0.1'
 Confirm-ManagedRust $parent $journal (Split-Path $installRoot -Leaf)
 if((Get-Item $junction -Force).Target -ne (Join-Path $parent 'release-1.0.1') -or (Test-Path -LiteralPath $journal)){throw 'confirmed Rust install did not persist'}
+# In-place startup recovery runs from the installation directory as on a direct EXE launch.
+$installRoot=Join-Path $Workspace 'interrupted-portable'
+Write-AtomicText (Join-Path $installRoot $exeName) 'old portable application'
+Write-AtomicText (Join-Path $installRoot 'data/fixture.json') 'user data'
+$pendingTransaction=Install-InPlace $rustDest -DeferConfirmation
+if(!(Test-Path -LiteralPath $pendingTransaction.pending)){throw 'portable transaction was not left pending'}
+$stableRecovery=Safe-Child $pendingTransaction.backup 'engine/Recover-Update.ps1'
+if(!(Test-Path -LiteralPath $stableRecovery -PathType Leaf)){throw 'durable recovery engine was not saved'}
+# Simulate losing the new runtime helper after a partially completed rollback.
+[IO.File]::Delete((Join-Path $installRoot 'assets/updater/Recover-Update.ps1'))
+& $stableRecovery
+if([IO.File]::ReadAllText((Join-Path $installRoot $exeName)) -cne 'old portable application' -or
+   [IO.File]::ReadAllText((Join-Path $installRoot 'data/fixture.json')) -cne 'user data' -or
+   (Test-Path -LiteralPath $pendingTransaction.pending)){throw 'direct portable startup did not restore the previous application'}
 # Remove only the disposable test junction, never follow its target.
 if((Get-Item $junction -Force).LinkType -ne 'Junction'){throw 'unexpected test link'}
 [IO.Directory]::Delete($junction,$false)

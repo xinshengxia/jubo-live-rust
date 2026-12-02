@@ -2,13 +2,37 @@
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))|Out-Null
     $temp=$target+'.'+[guid]::NewGuid().ToString('N')+'.update-tmp'
     try {
-        [IO.File]::Copy($source,$temp)
+        $inputStream=[IO.File]::OpenRead($source)
+        try {
+            $outputStream=[IO.File]::Open($temp,'CreateNew','Write','None')
+            try{$inputStream.CopyTo($outputStream);$outputStream.Flush($true)}finally{$outputStream.Dispose()}
+        }finally{$inputStream.Dispose()}
         if([IO.File]::Exists($target)){[IO.File]::Replace($temp,$target,[System.Management.Automation.Language.NullString]::Value)}
         else {[IO.File]::Move($temp,$target)}
     }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
 }
+function Save-RustRecoveryEngine([string]$backup) {
+    $engine=Safe-Child $backup 'engine'
+    $scripts=@('Core.ps1','Install.ps1','ManagedInstall.ps1','Recover-Update.ps1')
+    if([IO.Directory]::Exists($engine)){
+        foreach($name in $scripts){
+            $file=Safe-Child $engine $name
+            if(![IO.File]::Exists($file) -or (Get-Item -LiteralPath $file).Length -eq 0){throw '更新恢复程序的备份不完整'}
+        }
+        return
+    }
+    $stage=Safe-Child $backup ('engine-'+[guid]::NewGuid().ToString('N'))
+    foreach($name in $scripts){Replace-FromFile (Join-Path $PSScriptRoot $name) (Safe-Child $stage $name)}
+    [IO.Directory]::Move($stage,$engine)
+}
+
 function Restore-InPlacePlan([string]$dir,[string]$pending){
         $journal=Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $dir 'plan.json')|ConvertFrom-Json
+        if($Product -eq 'rust'){
+            Save-RustRecoveryEngine $dir
+            # Restore the previous executable only after its companion files.
+            $journal=@($journal | Sort-Object { $_.rel -eq 'live-hub-rust.exe' })
+        }
         foreach($item in $journal){
             $rel=[string]$item.rel
             if(!(Is-Managed $rel) -and !($Product -eq 'cs' -and $rel -in @($exeName,($exeName+'.config'))) -and !($devLayout -and $rel -in @('看直播-mpv.exe','看直播-mpv.exe.config','live-title.lua','live-resync.lua'))){throw '回退清单路径无效'}
@@ -78,12 +102,13 @@ function Install-InPlace([string]$payload,[switch]$DeferConfirmation) {
         if($before){
             $save=Safe-Child (Join-Path $backup 'files') $key
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($save))|Out-Null
-            [IO.File]::Copy($target,$save)
+            Replace-FromFile $target $save
             if((Get-FileHash -LiteralPath $save).Hash -ne $before){throw '备份校验失败'}
         }
         [pscustomobject]@{rel=$key;old=$before;next=$after}
     })
     Write-AtomicText (Join-Path $backup 'plan.json') (ConvertTo-Json -InputObject $plan -Compress) -Durable
+    if($Product -eq 'rust'){Save-RustRecoveryEngine $backup}
     Write-AtomicText $pending $id -Durable
     $transaction=@{id=$id;parent=$backupParent;backup=$backup;pending=$pending}
     try {
@@ -130,7 +155,11 @@ function Wait-HealthyStart($candidate,[string]$healthPath,[string]$version) {
 function Apply-Update {
     $record=if($env:JUBO_UPDATE_OFFLINE_CATALOG){
         $anchor=if($Product -eq 'rust'){'v2'}else{'legacy'}
-        Read-SignedCatalog ([IO.File]::ReadAllText($env:JUBO_UPDATE_OFFLINE_CATALOG)) -ExpectedAnchor $anchor
+        $offline=Read-SignedCatalog ([IO.File]::ReadAllText($env:JUBO_UPDATE_OFFLINE_CATALOG)) -ExpectedAnchor $anchor
+        if($Product -eq 'rust' -and !(Test-CatalogFreshness $offline ([DateTimeOffset]::UtcNow))){
+            throw '离线更新通告已经过期或签发时间尚未到达。请获取最新签名通告。'
+        }
+        $offline
     }else{Get-Catalog}
     if([version]$record.version -le [version]$currentVersion){throw '当前版本已经是此清单中的最新版本'}
     if($Product -eq 'rust' -and $env:JUBO_UPDATE_OFFLINE_CATALOG -and [IO.File]::Exists($catalogPath)){

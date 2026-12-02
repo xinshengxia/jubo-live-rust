@@ -16,15 +16,9 @@ $installRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..')).TrimEnd('
 $managedRust=$false
 $exeName=$env:JUBO_UPDATE_EXE
 if(($Product -eq 'cs' -and $exeName -notin @('看直播.exe','看直播-mpv.exe')) -or ($Product -eq 'rust' -and $exeName -ne 'live-hub-rust.exe')){throw '启动器文件名无效'}
-if($Product -eq 'rust' -and (Split-Path (Split-Path $installRoot -Parent) -Leaf) -eq 'artifacts'){
-    $junction=Join-Path (Split-Path $installRoot -Parent) 'current'
-    $link=Get-Item -LiteralPath $junction -Force -ErrorAction SilentlyContinue
-    if($link -and $link.LinkType -eq 'Junction'){
-        $target=[IO.Path]::GetFullPath([string]@($link.Target)[0]).TrimEnd('\')
-        if(($target -eq $installRoot -or $junction -eq $installRoot) -and (Split-Path $target -Parent) -eq (Split-Path $junction -Parent) -and (Split-Path $target -Leaf) -match '^release-\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$'){
-            $managedRust=$true;$installRoot=$target
-        }
-    }
+if($Product -eq 'rust'){
+    $managedRoot=Get-ManagedInstallRoot $installRoot
+    if($managedRoot){$managedRust=$true;$installRoot=$managedRoot}
 }
 $devLayout=$Product -eq 'cs' -and $exeName -eq '看直播-mpv.exe' -and !(Test-Path -LiteralPath (Join-Path $installRoot 'portable.marker'))
 $variant='lite'

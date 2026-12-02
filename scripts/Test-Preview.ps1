@@ -38,7 +38,7 @@ $requiredEntries = @(
     'assets/fonts/LICENSE.txt',
     'assets/lua/live-title.lua',
     'assets/lua/live-resync.lua',
-    'assets/updater/Start-Update.ps1', 'assets/updater/Core.ps1',
+    'assets/updater/Start-Update.ps1', 'assets/updater/Core.ps1', 'assets/updater/Recover-Update.ps1',
     'assets/updater/Install.ps1', 'assets/updater/ManagedInstall.ps1', 'assets/updater/channel-key.xml',
     'assets/updater/channel-next-key.xml',
     'assets/player-styles/mpv/mpv.conf',

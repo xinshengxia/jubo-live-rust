@@ -5,6 +5,8 @@
     [switch]$Initialize,
     [switch]$CheckKey,
     [switch]$Legacy,
+    [string]$PreviousCatalog,
+    [switch]$FirstRelease,
     [ValidateRange(1,180)][int]$ValidityDays = 90
 )
 $ErrorActionPreference='Stop'
@@ -25,6 +27,9 @@ $scope=[Security.Cryptography.DataProtectionScope]::CurrentUser
 $rsa=[Security.Cryptography.RSACryptoServiceProvider]::new(3072,[Security.Cryptography.CspParameters]::new(24))
 $rsa.PersistKeyInCsp=$false
 try {
+    if($Initialize -and (!$Output -or (Test-Path -LiteralPath $Output))){
+        throw 'Choose a new public-key output path. Existing trust anchors are never overwritten.'
+    }
     if ($Initialize -and !(Test-Path -LiteralPath $KeyFile)) {
         $dir=Split-Path -Parent $KeyFile
         [IO.Directory]::CreateDirectory($dir)|Out-Null
@@ -37,7 +42,9 @@ try {
     $plain=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($KeyFile),$entropy,$scope)
     try {$rsa.FromXmlString([Text.Encoding]::UTF8.GetString($plain))} finally {[Array]::Clear($plain,0,$plain.Length)}
     if ($Initialize) {
-        [IO.File]::WriteAllText($Output,$rsa.ToXmlString($false),[Text.UTF8Encoding]::new($false))
+        $public=[Text.Encoding]::UTF8.GetBytes($rsa.ToXmlString($false))
+        $file=[IO.File]::Open($Output,'CreateNew','Write','None')
+        try{$file.Write($public,0,$public.Length)}finally{$file.Dispose()}
         return
     }
     $keyName=if($useLegacy){'channel-key.xml'}else{'channel-next-key.xml'}
@@ -47,6 +54,18 @@ try {
     }
     if($CheckKey){Write-Output 'The signing key matches the client trust anchor for this channel.';return}
     if ($Version -notmatch '^\d+\.\d+\.\d+$') {throw 'Expected a stable release version'}
+    $previous=$null
+    if($Product -eq 'rust'){
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'assets/updater/Core.ps1')
+    }
+    if(!$useLegacy){
+        if(($PreviousCatalog -and $FirstRelease) -or (!$PreviousCatalog -and !$FirstRelease)){
+            throw 'Provide the last published channel-v2.json with -PreviousCatalog, or explicitly use -FirstRelease when bootstrapping a new channel.'
+        }
+        if($PreviousCatalog){
+            $previous=Read-SignedCatalog ([IO.File]::ReadAllText($PreviousCatalog)) -ExpectedAnchor v2
+        }
+    }
     $names=if($Product -eq 'cs'){@("jubo-live-$Version-win-x64-full.zip","jubo-live-$Version-win-x64-lite.zip")}else{@("jubo-live-rust-$Version-win-x64-lite.zip")}
     $assets=@(foreach($name in $names){
         $files=@(Get-ChildItem -LiteralPath $PackageDirectory -File -Recurse -Filter $name)
@@ -56,7 +75,6 @@ try {
         if($side -cne ($digest+'  '+$name)){throw "Checksum mismatch: $name"}
         if($Product -eq 'rust'){
             $variant='lite'
-            . (Join-Path (Split-Path -Parent $PSScriptRoot) 'assets/updater/Core.ps1')
             $stage=Join-Path ([IO.Path]::GetTempPath()) ('jubo-sign-'+[guid]::NewGuid().ToString('N'))
             try {
                 $manifest=Expand-VerifiedPackage $file.FullName $stage @{size=$file.Length;sha256=$digest} $Version
@@ -71,11 +89,7 @@ try {
     })
     $record=[ordered]@{schema=1;product=$Product;version=$Version;assets=$assets}
     if(!$useLegacy){
-        $clock=[DateTimeOffset]::UtcNow
-        $record.sequence=$clock.ToUnixTimeMilliseconds()
-        $record.issuedAt=$clock.ToString('o')
-        $record.expiresAt=$clock.AddDays($ValidityDays).ToString('o')
-        $record.keyId=Get-UpdateKeyId $rsa
+        Set-PublicationMetadata $record $previous ([DateTimeOffset]::UtcNow) $ValidityDays (Get-UpdateKeyId $rsa)
     }
     $json=$record|ConvertTo-Json -Compress -Depth 4
     $bytes=[Text.Encoding]::UTF8.GetBytes($json)

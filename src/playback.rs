@@ -35,6 +35,7 @@ const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Relay stdout is a single protocol line; anything else is not our protocol.
 const RELAY_READY_BYTES: u64 = 4096;
 const RELAY_READY_LINES: usize = 16;
+const POTPLAYER_STYLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often the supervisor checks whether the player or relay already exited.
 const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 /// The original launcher's mpv helpers: dynamic window title (resolution, fps,
@@ -70,6 +71,7 @@ pub struct LaunchOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackEvent {
     CheckingPlayer,
+    PotPlayerStyleFallback,
     Resolving,
     RoomObserved {
         state: crate::room_state::RoomState,
@@ -779,7 +781,7 @@ fn style_resources() -> Result<PathBuf> {
         .join("assets/player-styles"))
 }
 
-fn prepare_styled_potplayer(player: &Path) -> Result<PathBuf> {
+fn prepare_styled_potplayer(player: &Path, control: &PlaybackControl) -> Result<PathBuf> {
     let package = style_resources()?;
     let script = package.join("Prepare-PotPlayer.ps1");
     ensure!(
@@ -788,7 +790,7 @@ fn prepare_styled_potplayer(player: &Path) -> Result<PathBuf> {
     );
     let shell = PathBuf::from(std::env::var_os("SystemRoot").context("需要 Windows 版 PotPlayer")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let output = command(&shell)
+    let mut child = command(&shell)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -800,24 +802,51 @@ fn prepare_styled_potplayer(player: &Path) -> Result<PathBuf> {
         .arg("-Player")
         .arg(player)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .context("无法准备 PotPlayer 定制外观")?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "Fluent Glass 准备失败：{}",
-            error
-                .lines()
-                .next()
-                .unwrap_or("请检查 64 位 PotPlayer 及其默认皮肤")
-        );
+    let deadline = Instant::now() + POTPLAYER_STYLE_TIMEOUT;
+    let completion: Result<()> = (|| {
+        loop {
+            control.check_start()?;
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "Fluent Glass 准备超时");
+            thread::sleep(SUPERVISE_POLL);
+        }
+    })();
+    if let Err(error) = completion {
+        terminate(&mut child);
+        return Err(error);
     }
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "Fluent Glass 准备失败");
     let runtime = PathBuf::from(String::from_utf8(output.stdout)?.trim());
     ensure!(
         runtime.is_absolute() && runtime.is_file(),
         "定制 PotPlayer 未生成"
     );
     Ok(runtime)
+}
+
+fn select_potplayer_style(
+    executable: PathBuf,
+    control: &PlaybackControl,
+    observer: &PlaybackObserver,
+    prepare: impl FnOnce(&Path, &PlaybackControl) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    control.check_start()?;
+    let prepared = prepare(&executable, control);
+    control.check_start()?;
+    match prepared {
+        Ok(runtime) => Ok(runtime),
+        Err(_) => {
+            notify(observer, PlaybackEvent::PotPlayerStyleFallback);
+            Ok(executable)
+        }
+    }
 }
 
 pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
@@ -2595,11 +2624,12 @@ pub fn launch_controlled(
     notify(&observer, PlaybackEvent::CheckingPlayer);
     control.check_start()?;
     target.validate()?;
-    let mut executable = find_player(player, settings)?;
-    if player == Player::PotPlayer && settings.playback.custom_potplayer_style {
-        executable = prepare_styled_potplayer(&executable)?;
-        control.check_start()?;
-    }
+    let executable = find_player(player, settings)?;
+    let executable = if player == Player::PotPlayer && settings.playback.custom_potplayer_style {
+        select_potplayer_style(executable, control, &observer, prepare_styled_potplayer)?
+    } else {
+        executable
+    };
     let worker_target = target.clone();
     let worker_settings = settings.clone();
     let worker_vault = vault.cloned();
@@ -2727,6 +2757,40 @@ mod tests {
             "主播 - 标题  ·  4000kbps"
         );
         assert_eq!(compose_potplayer_title("只有标题", None), "只有标题");
+    }
+
+    #[test]
+    fn potplayer_style_failure_uses_the_original_executable_unless_cancelled() {
+        let original = PathBuf::from("Original/PotPlayerMini64.exe");
+        let prepared = PathBuf::from("Prepared/PotPlayerMini64.exe");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&events);
+        let observer: PlaybackObserver =
+            Arc::new(move |event| received.lock().unwrap().push(event));
+        let control = PlaybackControl::default();
+        let selected = select_potplayer_style(original.clone(), &control, &observer, |path, _| {
+            assert_eq!(path, original.as_path());
+            bail!("synthetic style preparation failure")
+        })
+        .unwrap();
+        assert_eq!(selected, original);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![PlaybackEvent::PotPlayerStyleFallback]
+        );
+        events.lock().unwrap().clear();
+        let selected = select_potplayer_style(original.clone(), &control, &observer, |_, _| {
+            Ok(prepared.clone())
+        })
+        .unwrap();
+        assert_eq!(selected, prepared);
+        let failure = select_potplayer_style(original, &control, &observer, |_, control| {
+            assert!(control.cancel_start());
+            bail!("synthetic cancellation during preparation")
+        })
+        .unwrap_err();
+        assert!(failure.is::<LaunchCancelled>());
+        assert!(events.lock().unwrap().is_empty());
     }
 
     #[test]

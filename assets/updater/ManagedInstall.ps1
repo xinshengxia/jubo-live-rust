@@ -61,6 +61,20 @@ function Get-ManagedVersion([string]$parent,[string]$name) {
     return Safe-Child $parent $name
 }
 
+function Get-ManagedInstallRoot([string]$root) {
+    $parent=Split-Path $root -Parent
+    if(!$parent -or (Split-Path $parent -Leaf) -ne 'artifacts'){return}
+    $junction=Join-Path $parent 'current'
+    $link=Get-Item -LiteralPath $junction -Force -ErrorAction SilentlyContinue
+    if(!$link -or $link.LinkType -ne 'Junction'){return}
+    $target=[IO.Path]::GetFullPath([string]@($link.Target)[0]).TrimEnd('\')
+    if(($target -eq $root -or $junction -eq $root) -and
+       (Split-Path $target -Parent) -eq $parent -and
+       (Split-Path $target -Leaf) -match '^release-\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$'){
+        return (Get-ManagedVersion $parent (Split-Path $target -Leaf))
+    }
+}
+
 function Repair-ManagedRust([string]$parent) {
     $journal=Safe-Child $parent 'update-managed.pending.json'
     if(![IO.File]::Exists($journal)){return}

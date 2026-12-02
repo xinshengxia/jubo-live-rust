@@ -2243,7 +2243,7 @@ struct Overlay {
     pending: Vec<PendingMessage>,
     pipeline: ChatPipeline,
     image_loader: crate::images::ImageLoader,
-    image_textures: std::collections::BTreeMap<String, egui::TextureHandle>,
+    image_textures: RemoteTextures,
     color_emoji: Option<ColorEmojiSheet>,
     emoticons: crate::danmaku::rich::EmoticonDictionary,
     /// Cache generation of `emoticons`; the receiver thread bumps it whenever it
@@ -2911,63 +2911,92 @@ impl Overlay {
         self.metrics = next;
     }
 
-    /// Re-measures every running message with the current font and places it
-    /// again at the same completed-flight fraction (legacy Resize keeps
-    /// progress). Used after a font-size or DPI change.
-    fn reflow_active(&mut self, painter: &egui::Painter, now: f64) {
-        let previous = self.scheduler.take_active();
-        let metrics = self.metrics;
+    fn scheduled_message_width(
+        &self,
+        painter: &egui::Painter,
+        message: &danmaku::DanmakuMessage,
+        font: &FontId,
+    ) -> f32 {
         let show_images = self.options.behavior.show_images;
         let dictionary = show_images.then_some(&self.emoticons);
-        let manifest = if self.options.show_color_emoji {
-            self.color_emoji.as_ref().map(|sheet| &sheet.manifest)
+        let manifest = self
+            .color_emoji
+            .as_ref()
+            .filter(|_| self.options.show_color_emoji)
+            .map(|sheet| &sheet.manifest);
+        let direct_image = message
+            .image_url
+            .as_deref()
+            .filter(|_| show_images)
+            .and_then(|url| self.image_textures.ready(url));
+        let (image_width, label) = if let Some(texture) = direct_image {
+            let mode = effective_emote_size(self.options.emote_size, message.image_large);
+            (
+                emote_texture_size(font.size, mode, texture, 8.0).x,
+                message_prefix(message, &self.options),
+            )
         } else {
-            None
+            (0.0, self.display_label(message))
         };
+        let text_width = measure_label_width(
+            painter,
+            &label,
+            font,
+            &self.options,
+            &self.image_textures,
+            dictionary,
+            manifest,
+        );
+        // Keep the same counter allowance when admitting or reflowing a message.
+        let counter = if self.options.behavior.merge_duplicates {
+            font.size * 2.2
+        } else {
+            0.0
+        };
+        image_width + text_width + 8.0 + counter
+    }
+
+    fn message_rows(&self, message: &danmaku::DanmakuMessage) -> usize {
+        if matches!(
+            message.mode,
+            danmaku::DanmakuMode::Top | danmaku::DanmakuMode::Bottom
+        ) {
+            return 1;
+        }
+        emote_rows(
+            self.options.behavior.show_images,
+            message.image_url.is_some(),
+            self.options.emote_size,
+            message.image_large,
+        )
+    }
+
+    fn scaled_message_font(&self, scale: f32) -> FontId {
+        FontId::proportional((self.metrics.font_points * scale).clamp(6.0, 96.0))
+    }
+
+    /// Re-measures every running message and keeps its completed-flight fraction.
+    /// A new image, font size or DPI can change the space it occupies.
+    fn reflow_active(&mut self, painter: &egui::Painter, now: f64) {
+        let previous = self.scheduler.take_active();
         for item in previous {
-            let message = item.message.clone();
-            let font_points =
-                (metrics.font_points * item.scale * self.message_font_scale(&message)).max(6.0);
-            let item_font = FontId::proportional(font_points);
-            let label = self.display_label(&message);
-            let rows = if matches!(
+            let font = self.scaled_message_font(item.scale);
+            let width = self.scheduled_message_width(painter, &item.message, &font);
+            let progress = item.progress(now);
+            let mut message = item.message;
+            message.mode = effective_mode(
                 message.mode,
-                danmaku::DanmakuMode::Top | danmaku::DanmakuMode::Bottom
-            ) {
-                1
-            } else {
-                emote_rows(
-                    show_images,
-                    message.image_url.is_some(),
-                    self.options.emote_size,
-                    message.image_large,
-                )
-            };
-            let width = if show_images && message.image_url.is_some() {
-                let (image_width, _) = emoticon_size(
-                    item_font.size,
-                    effective_emote_size(self.options.emote_size, message.image_large),
-                    message.image_width,
-                    message.image_height,
-                );
-                image_width.max(item_font.size)
-            } else {
-                measure_label_width(
-                    painter,
-                    &label,
-                    &item_font,
-                    &self.options,
-                    self.color_emoji.as_ref(),
-                    dictionary,
-                    manifest,
-                )
-            };
+                width,
+                self.metrics.width,
+                self.options.behavior.fixed_overflow_to_scroll,
+            );
+            let rows = self.message_rows(&message);
             let _ = self.scheduler.push_measured_progress(
                 message,
-                width + 8.0,
+                width,
                 rows,
                 item.scale,
-                item.progress(now),
+                progress,
                 Some(item.lane),
                 now,
             );
@@ -3033,79 +3062,19 @@ impl Overlay {
                     )
                 };
                 let font_points = (base_font * platform * crowd).clamp(6.0, max_size);
-                let effective = font_points / base_font.max(1.0);
-                let item_font = FontId::proportional(font_points);
-                let dictionary = show_images.then_some(&self.emoticons);
-                let manifest = if self.options.show_color_emoji {
-                    self.color_emoji.as_ref().map(|sheet| &sheet.manifest)
-                } else {
-                    None
-                };
-                let image_rows = emote_rows(
-                    show_images,
-                    message.image_url.is_some(),
-                    self.options.emote_size,
-                    message.image_large,
-                );
-                let prefix = message_prefix(&message, &self.options);
-                let width = if show_images && message.image_url.is_some() {
-                    let (image_width, _) = emoticon_size(
-                        font_points,
-                        effective_emote_size(self.options.emote_size, message.image_large),
-                        message.image_width,
-                        message.image_height,
-                    );
-                    image_width.max(font_points)
-                        + measure_label_width(
-                            painter,
-                            &prefix,
-                            &item_font,
-                            &self.options,
-                            self.color_emoji.as_ref(),
-                            dictionary,
-                            manifest,
-                        )
-                } else {
-                    let label = self.display_label(&message);
-                    measure_label_width(
-                        painter,
-                        &label,
-                        &item_font,
-                        &self.options,
-                        self.color_emoji.as_ref(),
-                        dictionary,
-                        manifest,
-                    )
-                };
-                // Merged messages grow while on screen; reserve room for the
-                // counter so a growing "×N" cannot push into a neighbour.
-                let counter = if self.options.behavior.merge_duplicates {
-                    item_font.size * 2.2
-                } else {
-                    0.0
-                };
-                let scheduled_width = (width + 8.0 + counter).max(1.0);
+                let scale = (font_points / base_font.max(1.0)).clamp(0.3, 1.8);
+                let item_font = self.scaled_message_font(scale);
+                let scheduled_width = self.scheduled_message_width(painter, &message, &item_font);
                 message.mode = effective_mode(
                     message.mode,
                     scheduled_width,
                     self.metrics.width,
                     self.options.behavior.fixed_overflow_to_scroll,
                 );
-                let rows = if matches!(
-                    message.mode,
-                    danmaku::DanmakuMode::Top | danmaku::DanmakuMode::Bottom
-                ) {
-                    1
-                } else {
-                    image_rows
-                };
-                let _ = self.scheduler.push_measured_scaled(
-                    message,
-                    scheduled_width,
-                    rows,
-                    effective.clamp(0.3, 1.8),
-                    now,
-                );
+                let rows = self.message_rows(&message);
+                let _ =
+                    self.scheduler
+                        .push_measured_scaled(message, scheduled_width, rows, scale, now);
             }
         }
         let items = self.scheduler.active();
@@ -3128,8 +3097,8 @@ impl Overlay {
                     .min(cap)
                     .max(1.0);
             }
-            let font_points = (base_font * item.scale * merge).clamp(6.0, 96.0);
-            let item_font = FontId::proportional(font_points);
+            let item_font = self.scaled_message_font(item.scale * merge);
+            let font_points = item_font.size;
             let highlighted = self.highlighted_ids.contains(&item.message.id);
             let base_color = if highlighted {
                 color_with_alpha(self.options.behavior.highlight_color, 255)
@@ -3150,56 +3119,38 @@ impl Overlay {
             } else {
                 (left, top)
             };
-            let mut painted_image = false;
-            if show_images {
-                if let Some(url) = &item.message.image_url {
-                    if let Some(texture) = request_image_texture(
+            let direct_image = item
+                .message
+                .image_url
+                .as_deref()
+                .filter(|_| show_images)
+                .and_then(|url| {
+                    request_emote_texture(
                         painter,
                         &mut self.image_textures,
                         &self.image_loader,
                         url,
-                    ) {
-                        let (_, height) = emoticon_size(
-                            font_points,
-                            effective_emote_size(self.options.emote_size, item.message.image_large),
-                            item.message.image_width,
-                            item.message.image_height,
-                        );
-                        let width = (height * texture.aspect_ratio()).min(font_points * 8.0);
-                        painter.image(
-                            texture.id(),
-                            Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height)),
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        painted_image = true;
-                        let prefix = message_prefix(&item.message, &self.options);
-                        if !prefix.is_empty() {
-                            let outline = danmaku_outline(&self.options, item_font.size);
-                            paint_label_segments(
-                                painter,
-                                Pos2::new(left + width, top),
-                                &prefix,
-                                &item_font,
-                                color,
-                                &self.options,
-                                &outline,
-                                self.color_emoji.as_ref(),
-                                dictionary,
-                                manifest,
-                                &mut self.image_textures,
-                                &self.image_loader,
-                            );
-                        }
-                    }
-                }
-            }
-            if !painted_image {
-                let label = self.display_label(&item.message);
+                        &[],
+                    )
+                });
+            let (label, label_left) = if let Some(texture) = direct_image {
+                let mode = effective_emote_size(self.options.emote_size, item.message.image_large);
+                let size = emote_texture_size(font_points, mode, &texture, 8.0);
+                painter.image(
+                    texture.id(),
+                    Rect::from_min_size(Pos2::new(left, top), size),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                (message_prefix(&item.message, &self.options), left + size.x)
+            } else {
+                (self.display_label(&item.message), left)
+            };
+            if !label.is_empty() {
                 let outline = danmaku_outline(&self.options, item_font.size);
                 paint_label_segments(
                     painter,
-                    Pos2::new(left, top),
+                    Pos2::new(label_left, top),
                     &label,
                     &item_font,
                     color,
@@ -3379,7 +3330,7 @@ impl Overlay {
             text,
             font,
             &self.options,
-            self.color_emoji.as_ref(),
+            &self.image_textures,
             show_images.then_some(&self.emoticons),
             manifest,
         )
@@ -4248,11 +4199,87 @@ impl Overlay {
     }
 }
 
+const MAX_REMOTE_TEXTURES: usize = 96;
+const MAX_NEW_TEXTURES_PER_FRAME: usize = 16;
+
+struct RemoteTexture {
+    texture: egui::TextureHandle,
+    loaded_frame: u64,
+    last_used_frame: u64,
+    used_for_emote: bool,
+}
+
+/// Newly uploaded textures become visible to emote layout at the next frame
+/// boundary. The scheduler and painter can then share a stable set without
+/// copying the texture map or racing the background loader.
+#[derive(Default)]
+struct RemoteTextures {
+    entries: std::collections::BTreeMap<String, RemoteTexture>,
+    frame: u64,
+    layout_texture_loaded: bool,
+}
+
+impl RemoteTextures {
+    fn begin_frame(&mut self) -> bool {
+        let mut reflow = std::mem::take(&mut self.layout_texture_loaded);
+        while self.entries.len() > MAX_REMOTE_TEXTURES {
+            let key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.last_used_frame, entry.loaded_frame))
+                .map(|(key, _)| key.clone())
+                .expect("over-capacity texture cache is nonempty");
+            reflow |= self
+                .entries
+                .remove(&key)
+                .is_some_and(|entry| entry.used_for_emote);
+        }
+        self.frame += 1;
+        reflow
+    }
+
+    fn ready(&self, url: &str) -> Option<&egui::TextureHandle> {
+        let entry = self.entries.get(url)?;
+        (entry.loaded_frame < self.frame).then_some(&entry.texture)
+    }
+
+    fn insert(&mut self, key: String, texture: egui::TextureHandle, round: bool) {
+        // Rectangular card frames share the unmasked cache with emotes. They
+        // may publish a texture after danmaku has used its text fallback.
+        self.layout_texture_loaded |= !round;
+        self.entries.insert(
+            key,
+            RemoteTexture {
+                texture,
+                loaded_frame: self.frame,
+                last_used_frame: self.frame,
+                used_for_emote: false,
+            },
+        );
+    }
+}
+
+fn request_emote_texture(
+    painter: &egui::Painter,
+    textures: &mut RemoteTextures,
+    loader: &crate::images::ImageLoader,
+    url: &str,
+    mirrors: &[String],
+) -> Option<egui::TextureHandle> {
+    if !textures.entries.contains_key(url) {
+        let _ = request_image_texture_masked(painter, textures, loader, url, mirrors, false)?;
+    }
+    let entry = textures.entries.get_mut(url)?;
+    entry.last_used_frame = textures.frame;
+    entry.used_for_emote = true;
+    (entry.loaded_frame < textures.frame).then(|| entry.texture.clone())
+}
+
 /// Returns a cached GPU texture for one approved remote image, starting the
 /// bounded background download on first use. Never blocks the paint thread.
 fn request_image_texture(
     painter: &egui::Painter,
-    textures: &mut std::collections::BTreeMap<String, egui::TextureHandle>,
+    textures: &mut RemoteTextures,
     loader: &crate::images::ImageLoader,
     url: &str,
 ) -> Option<egui::TextureHandle> {
@@ -4264,7 +4291,7 @@ fn request_image_texture(
 /// extra draw calls.
 fn request_image_texture_round(
     painter: &egui::Painter,
-    textures: &mut std::collections::BTreeMap<String, egui::TextureHandle>,
+    textures: &mut RemoteTextures,
     loader: &crate::images::ImageLoader,
     url: &str,
 ) -> Option<egui::TextureHandle> {
@@ -4273,29 +4300,28 @@ fn request_image_texture_round(
 
 fn request_image_texture_masked(
     painter: &egui::Painter,
-    textures: &mut std::collections::BTreeMap<String, egui::TextureHandle>,
+    textures: &mut RemoteTextures,
     loader: &crate::images::ImageLoader,
     url: &str,
     mirrors: &[String],
     round: bool,
 ) -> Option<egui::TextureHandle> {
-    let key = if round {
-        format!("round:{url}")
-    } else {
-        url.to_owned()
-    };
-    if let Some(texture) = textures.get(&key) {
-        return Some(texture.clone());
+    let round_key = round.then(|| format!("round:{url}"));
+    let key = round_key.as_deref().unwrap_or(url);
+    if let Some(entry) = textures.entries.get_mut(key) {
+        entry.last_used_frame = textures.frame;
+        return Some(entry.texture.clone());
+    }
+    // Leave a small upload allowance. Eviction at a frame boundary keeps
+    // emote geometry stable throughout measurement and painting.
+    if textures.entries.len() >= MAX_REMOTE_TEXTURES + MAX_NEW_TEXTURES_PER_FRAME {
+        return None;
     }
     let ctx = painter.ctx().clone();
     let image = loader.request_with_mirrors(url, mirrors, move || ctx.request_repaint())?;
-    if textures.len() >= 96 {
-        if let Some(oldest) = textures.keys().next().cloned() {
-            textures.remove(&oldest);
-        }
-    }
-    let mut rgba = image.rgba.clone();
+    let mut rgba = std::borrow::Cow::Borrowed(image.rgba.as_slice());
     if round {
+        let rgba = rgba.to_mut();
         let width = image.width as f32;
         let height = image.height as f32;
         let center = (width / 2.0, height / 2.0);
@@ -4318,7 +4344,12 @@ fn request_image_texture_masked(
         egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &rgba),
         egui::TextureOptions::LINEAR,
     );
-    textures.insert(key, texture.clone());
+    textures.insert(
+        round_key.unwrap_or_else(|| url.to_owned()),
+        texture.clone(),
+        round,
+    );
+    painter.ctx().request_repaint();
     Some(texture)
 }
 
@@ -4343,12 +4374,25 @@ fn label_segments<'a>(
     crate::danmaku::rich::split_text_segments(label, dictionary, manifest)
 }
 
+fn emote_texture_size(
+    font_size: f32,
+    mode: EmoteSizeMode,
+    texture: &egui::TextureHandle,
+    max_width_factor: f32,
+) -> Vec2 {
+    let (_, height) = emoticon_size(font_size, mode, 0, 0);
+    Vec2::new(
+        (height * texture.aspect_ratio()).min(font_size * max_width_factor),
+        height,
+    )
+}
+
 fn measure_label_width(
     painter: &egui::Painter,
     label: &str,
     font: &FontId,
     options: &OverlaySettings,
-    _emoji: Option<&ColorEmojiSheet>,
+    textures: &RemoteTextures,
     dictionary: Option<&crate::danmaku::rich::EmoticonDictionary>,
     manifest: Option<&crate::danmaku::rich::EmojiManifest>,
 ) -> f32 {
@@ -4365,8 +4409,15 @@ fn measure_label_width(
                 }
             }
             TextSegment::EmojiCell { .. } => width += font.size * 1.18,
-            TextSegment::Emoticon { .. } => {
-                width += emoticon_size(font.size, options.emote_size, 0, 0).0
+            TextSegment::Emoticon { code, url } => {
+                width += if let Some(texture) = textures.ready(&url) {
+                    emote_texture_size(font.size, options.emote_size, texture, 6.0).x
+                } else {
+                    painter
+                        .layout_no_wrap(code, font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                };
             }
         }
     }
@@ -4385,7 +4436,7 @@ fn paint_label_segments(
     emoji: Option<&ColorEmojiSheet>,
     dictionary: Option<&crate::danmaku::rich::EmoticonDictionary>,
     manifest: Option<&crate::danmaku::rich::EmojiManifest>,
-    textures: &mut std::collections::BTreeMap<String, egui::TextureHandle>,
+    textures: &mut RemoteTextures,
     loader: &crate::images::ImageLoader,
 ) -> f32 {
     use crate::danmaku::rich::TextSegment;
@@ -4435,18 +4486,17 @@ fn paint_label_segments(
             TextSegment::Emoticon { code, url } => {
                 let mirrors = dictionary.map_or(&[][..], |dictionary| dictionary.mirrors(&code));
                 if let Some(texture) =
-                    request_image_texture_masked(painter, textures, loader, &url, mirrors, false)
+                    request_emote_texture(painter, textures, loader, &url, mirrors)
                 {
-                    let (_, height) = emoticon_size(font.size, options.emote_size, 0, 0);
-                    let width = (height * texture.aspect_ratio()).min(font.size * 6.0);
-                    let top = position.y + (font.size - height) / 2.0;
+                    let size = emote_texture_size(font.size, options.emote_size, &texture, 6.0);
+                    let top = position.y + (font.size - size.y) / 2.0;
                     painter.image(
                         texture.id(),
-                        Rect::from_min_size(Pos2::new(cursor, top), Vec2::new(width, height)),
+                        Rect::from_min_size(Pos2::new(cursor, top), size),
                         full_uv,
                         Color32::WHITE,
                     );
-                    cursor += width;
+                    cursor += size.x;
                 } else {
                     // Text fallback until the bounded image request completes.
                     let galley = painter.layout_no_wrap(code, font.clone(), color);
@@ -4602,6 +4652,9 @@ impl Overlay {
         let rect = ctx.content_rect();
         self.drain_sc_interaction(pixels_per_point);
         self.drain_events(now);
+        if self.image_textures.begin_frame() {
+            self.reflow_pending = true;
+        }
         self.event_band = self
             .event_band_rect(rect)
             .map(|band| (band.top() - rect.top(), band.bottom() - rect.top()));
@@ -6464,6 +6517,137 @@ mod tests {
         assert_eq!(emote_rows(true, true, EmoteSizeMode::Large, false), 2);
         assert_eq!(emote_rows(false, true, EmoteSizeMode::Large, true), 1);
         assert_eq!(emote_rows(true, false, EmoteSizeMode::Large, true), 1);
+    }
+
+    #[test]
+    fn wide_emote_uses_the_same_width_for_rendering_and_reflow() {
+        const URL: &str = "https://i0.hdslb.com/synthetic-layout.png";
+        let ctx = egui::Context::default();
+        let (_, events) = danmaku::bounded_channel(16);
+        let (_, keys) = std::sync::mpsc::channel();
+        let mut options = OverlaySettings::default();
+        options.behavior.show_images = true;
+        options.behavior.merge_duplicates = false;
+        options.show_user_name = true;
+        options.emote_size = EmoteSizeMode::Platform;
+        let mut overlay = Overlay::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            events,
+            Cancellation::new(),
+            Default::default(),
+            options.clone(),
+            true,
+            keys,
+            shared_options(options),
+            None,
+        );
+        overlay.emoticons.clear();
+        assert!(overlay.emoticons.add("[x]", URL));
+        overlay.metrics.width = 960.0;
+        overlay.metrics.font_points = 25.0;
+        overlay.scheduler = LaneScheduler::new(960.0, 128.0, 25.0, 8.0);
+        let inline: danmaku::DanmakuMessage = serde_json::from_str(
+            r#"{"id":"inline","user":"","text":"[x]","mode":"Scroll","color":16777215,"font_size":25}"#,
+        ).unwrap();
+        let mut direct = inline.clone();
+        direct.id = "direct".into();
+        direct.text = "Image unavailable".into();
+        direct.user = "Synthetic viewer".into();
+        direct.font_size = 35;
+        direct.image_url = Some(URL.into());
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let font = FontId::proportional(25.0);
+            let fallback = painter
+                .layout_no_wrap("[x]".into(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let measure_inline =
+                |overlay: &Overlay| overlay.scheduled_message_width(&painter, &inline, &font);
+            let draw_inline = |overlay: &mut Overlay| {
+                paint_label_segments(
+                    &painter,
+                    Pos2::ZERO,
+                    "[x]",
+                    &font,
+                    Color32::WHITE,
+                    &overlay.options,
+                    &[],
+                    None,
+                    Some(&overlay.emoticons),
+                    None,
+                    &mut overlay.image_textures,
+                    &overlay.image_loader,
+                )
+            };
+            let direct_font = FontId::proportional(35.0);
+            let direct_fallback = painter
+                .layout_no_wrap(
+                    message_label(&direct, &overlay.options),
+                    direct_font.clone(),
+                    Color32::WHITE,
+                )
+                .size()
+                .x;
+            assert!(
+                (overlay.scheduled_message_width(&painter, &direct, &direct_font)
+                    - (direct_fallback + 8.0))
+                    .abs()
+                    < 0.01
+            );
+
+            let wide = ctx.load_texture(
+                "synthetic-wide-emoticon",
+                egui::ColorImage::filled([195, 60], Color32::RED),
+                egui::TextureOptions::LINEAR,
+            );
+            overlay.image_textures.insert(URL.into(), wide, false);
+            // During the upload frame the scheduler and the painter still use
+            // the literal code; the fresh texture enters layout together next frame.
+            assert!((measure_inline(&overlay) - (fallback + 8.0)).abs() < 0.01);
+            assert!((draw_inline(&mut overlay) - fallback).abs() < 0.01);
+            let first = overlay
+                .scheduler
+                .push_measured(inline.clone(), fallback + 8.0, 0.0)
+                .unwrap();
+            let second = overlay
+                .scheduler
+                .push_measured(inline.clone(), fallback + 8.0, 0.5)
+                .unwrap();
+            assert_eq!(first.lane, second.lane);
+
+            assert!(overlay.image_textures.begin_frame());
+            assert!((draw_inline(&mut overlay) - 101.56).abs() < 0.1);
+            assert!((measure_inline(&overlay) - 109.56).abs() < 0.1);
+            overlay.reflow_active(&painter, 0.5);
+            let active = overlay.scheduler.active();
+            assert_eq!(active.len(), 2);
+            assert_ne!(active[0].lane, active[1].lane);
+            assert!((active[0].progress(0.5) - first.progress(0.5)).abs() < 0.01);
+
+            let _ = overlay.scheduler.take_active();
+            let prefix = painter
+                .layout_no_wrap(
+                    message_prefix(&direct, &overlay.options),
+                    direct_font.clone(),
+                    Color32::WHITE,
+                )
+                .size()
+                .x;
+            let direct_width = 35.0 * 1.25 * (195.0 / 60.0) + prefix + 8.0;
+            assert!(
+                (overlay.scheduled_message_width(&painter, &direct, &direct_font) - direct_width)
+                    .abs()
+                    < 0.01
+            );
+            overlay
+                .scheduler
+                .push_measured_scaled(direct.clone(), direct_fallback + 8.0, 1, 1.4, 0.0)
+                .unwrap();
+            overlay.reflow_active(&painter, 0.5);
+            assert!((overlay.scheduler.active()[0].width - direct_width).abs() < 0.01);
+        });
     }
 
     #[test]

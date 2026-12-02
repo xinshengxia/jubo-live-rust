@@ -83,6 +83,26 @@ function Assert-CatalogHistory($candidate,$previous) {
             $candidate.keyId -cne $previous.keyId){throw '更新来源发布了冲突的签名通告'}
     }
 }
+function Set-PublicationMetadata($record,$previous,[DateTimeOffset]$clock,[int]$validityDays,[string]$keyId) {
+    $stamp=$clock.ToUnixTimeMilliseconds()
+    if($previous){
+        if($clock -lt ([DateTimeOffset]$previous.issuedAt)){throw 'The signing clock precedes the last signed publication.'}
+        if([version]$record.version -lt [version]$previous.version){throw 'Do not sign an older release version.'}
+        if($record.version -ceq $previous.version -and
+           ($record.assets[0].name -cne $previous.assets[0].name -or
+            $record.assets[0].sha256 -cne $previous.assets[0].sha256 -or
+            $record.assets[0].size -ne $previous.assets[0].size)){
+            throw 'Renewing a release must preserve the previously signed package bytes.'
+        }
+        $stamp=[Math]::Max($stamp,([long]$previous.sequence+1))
+    }
+    if($stamp -lt 1 -or $stamp -gt 999999999999999999L){throw 'The publication sequence is outside the supported range.'}
+    $record.sequence=$stamp
+    $record.issuedAt=$clock.ToString('o')
+    $record.expiresAt=$clock.AddDays($validityDays).ToString('o')
+    $record.keyId=$keyId
+}
+
 function Write-DownloadProgress([string]$path,[long]$downloaded,[long]$total) {
     try {
         $snapshot = [ordered]@{downloaded=$downloaded; total=$total} | ConvertTo-Json -Compress

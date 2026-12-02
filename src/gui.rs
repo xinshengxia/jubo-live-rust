@@ -70,6 +70,10 @@ pub const MIN_SIZE: [f32; 2] = [760.0, 520.0];
 const WINDOW_TITLE: &str = "看直播 · Rust";
 
 pub fn run(data_root: PathBuf) -> Result<()> {
+    #[cfg(windows)]
+    if updater::handoff_pending_recovery(&data_root)? {
+        return Ok(());
+    }
     crate::diag::init(data_root.join("logs"));
     let store = Store::open(data_root)?;
     let mut viewport = egui::ViewportBuilder::default()
@@ -4778,6 +4782,7 @@ mod tests {
             player_pid: None,
             phase: SessionPhase::Playing,
             error: None,
+            potplayer_style_fell_back: false,
             started_at: now,
             updated_at: now,
             ended_at: None,

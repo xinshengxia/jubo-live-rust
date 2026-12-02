@@ -131,6 +131,8 @@ pub struct SessionSnapshot {
     pub player_pid: Option<u32>,
     pub phase: SessionPhase,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub potplayer_style_fell_back: bool,
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -337,6 +339,7 @@ impl SessionManager {
                 player_pid: None,
                 phase: SessionPhase::Queued,
                 error: None,
+                potplayer_style_fell_back: false,
                 started_at: now,
                 updated_at: now,
                 ended_at: None,
@@ -611,6 +614,9 @@ impl SessionManager {
         }
         match event {
             PlaybackEvent::CheckingPlayer => entry.snapshot.phase = SessionPhase::CheckingPlayer,
+            PlaybackEvent::PotPlayerStyleFallback => {
+                entry.snapshot.potplayer_style_fell_back = true
+            }
             PlaybackEvent::Resolving => entry.snapshot.phase = SessionPhase::Resolving,
             PlaybackEvent::RoomObserved {
                 state: observed,
