@@ -585,15 +585,13 @@ fn player_disconnect_during_a_blocked_resolve_closes_the_connection_without_wait
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     let mut sink = [0u8; 64];
-    loop {
-        match stream.read(&mut sink) {
-            Ok(0) => break,
-            Ok(count) => {
-                panic!("relay wrote {count} byte(s) to a disconnected player before closing")
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
-            Err(error) => panic!("player read failed: {error}"),
+    match stream.read(&mut sink) {
+        Ok(0) => {}
+        Ok(count) => {
+            panic!("relay wrote {count} byte(s) to a disconnected player before closing")
         }
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(error) => panic!("player read failed: {error}"),
     }
     assert!(
         disconnected.elapsed() < Duration::from_secs(1),
