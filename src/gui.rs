@@ -42,14 +42,15 @@ mod ai_panel;
 pub mod badges;
 pub mod data_page;
 pub mod file_dialog;
-mod tool_setup;
 pub mod observations;
 mod sessions_page;
 pub mod theme;
+mod tool_setup;
 mod ui_shot;
 mod updater;
 pub mod widgets;
 mod window_frame;
+mod work_queue;
 mod workbench;
 /// How often saved credentials are re-confirmed while the accounts page is
 /// open. Network checks never run more often than this.
@@ -441,16 +442,25 @@ pub fn apply_verified_candidate(
         selected.platform == verified.platform,
         "核验结果平台与所选账号不一致"
     );
-    let same_owner = selected.account_id.as_ref().is_some_and(|id| Some(id) == verified.account_id.as_ref());
+    let same_owner = selected
+        .account_id
+        .as_ref()
+        .is_some_and(|id| Some(id) == verified.account_id.as_ref());
     let room_to_bili_owner = selected.platform == Platform::Bili
         && !selected.room.is_empty()
-        && selected.profile_url.as_deref() == Some(&crate::search::room_input_url(Platform::Bili, &selected.room))
-        && verified.account_id.as_deref().is_some_and(|id| verified.profile_url.as_deref()
-            == Some(&format!("https://space.bilibili.com/{id}")));
+        && selected.profile_url.as_deref()
+            == Some(&crate::search::room_input_url(
+                Platform::Bili,
+                &selected.room,
+            ))
+        && verified.account_id.as_deref().is_some_and(|id| {
+            verified.profile_url.as_deref() == Some(&format!("https://space.bilibili.com/{id}"))
+        });
     ensure!(
         selected.account_id.as_ref().is_none_or(|_| same_owner)
             && (selected.profile_url.is_some() && selected.profile_url == verified.profile_url
-                || selected.profile_url.is_none() && same_owner || room_to_bili_owner),
+                || selected.profile_url.is_none() && same_owner
+                || room_to_bili_owner),
         "核验结果与所选账号主页不一致"
     );
     Target::new(verified.platform, verified.room.clone()).context("核验尚未得到有效网页房间号")?;
@@ -796,7 +806,7 @@ enum StoreAction {
     AddFavorite(String, Target),
     RemoveFavorite(Platform, String),
     RecordPlay(String, Target),
-    SaveSettings(Settings),
+    SavePlayerPath(file_dialog::ToolKind, PathBuf),
     SaveFont(Option<String>, Option<u8>),
     SaveAutoStart(bool),
     SaveDarkMode(bool),
@@ -808,10 +818,32 @@ enum StoreAction {
     ClearAi,
     Import(PathBuf, ImportKind),
     CredentialImport(Platform, PathBuf),
-    CredentialRemove(Platform),
-    /// Remove this platform's dedicated browser-assist profile directories.
-    ClearBrowserProfiles(Platform),
+    AccountLogout(Platform),
     Refresh,
+}
+
+#[derive(Default)]
+struct SessionEffects {
+    overlay: BTreeSet<String>,
+    history: BTreeSet<String>,
+}
+
+impl SessionEffects {
+    fn observe(
+        &mut self,
+        id: &str,
+        phase: SessionPhase,
+        player_pid: Option<u32>,
+        active: bool,
+    ) -> (Option<u32>, bool) {
+        let attach_overlay = player_pid.filter(|_| {
+            active
+                && matches!(phase, SessionPhase::AwaitingMedia | SessionPhase::Playing)
+                && self.overlay.insert(id.to_owned())
+        });
+        let record_play = phase == SessionPhase::Playing && self.history.insert(id.to_owned());
+        (attach_overlay, record_play)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,6 +868,11 @@ enum Event {
         id: u64,
         result: std::result::Result<platforms::LookupCandidate, String>,
     },
+    DataSnapshot(data_page::DataSnapshot),
+    DataLogPreview(String),
+    AccountLogoutFinished(Platform),
+    DataCleanup(std::result::Result<u64, String>),
+    FavoritesExport(std::result::Result<(PathBuf, usize), String>),
     Storage {
         snapshot: Snapshot,
         message: std::result::Result<String, String>,
@@ -899,16 +936,29 @@ enum Event {
     },
 }
 
+struct SearchBatch {
+    cached: BTreeMap<Platform, (Vec<platforms::LookupCandidate>, u64)>,
+    fresh: BTreeMap<Platform, crate::search::PlatformSearchResult>,
+}
+
 enum LoginUpdate {
     Qr(String),
     Progress(String),
     Health(login::LoginHealth),
     Saved(login::LoginHealth),
-    BrowserRows { search_id: u64, search_text: String, rows: Vec<platforms::LookupCandidate> },
-    Done { message: String, error: bool },
+    BrowserRows {
+        search_id: u64,
+        search_text: String,
+        rows: Vec<platforms::LookupCandidate>,
+    },
+    Done {
+        message: String,
+        error: bool,
+    },
 }
 
 struct Launcher {
+    brand_texture: egui::TextureHandle,
     page: Page,
     /// Selected card in the favourites grid.
     favorite_selected: Option<usize>,
@@ -955,6 +1005,8 @@ struct Launcher {
     /// True only for a ui-shot run; render-time diagnostics read this instead of
     /// ui_shot (the driver is temporarily moved out of self during update).
     shot_mode: bool,
+    update_health: Option<(PathBuf, String)>,
+    rendered_first_frame: bool,
     snapshot: Snapshot,
     platform: Platform,
     room_input: String,
@@ -970,6 +1022,9 @@ struct Launcher {
     events: Receiver<Event>,
     event_sender: Sender<Event>,
     store_sender: Sender<StoreAction>,
+    gui_context: egui::Context,
+    file_jobs: work_queue::WorkQueue,
+    dropped_diagnostics: Arc<std::sync::atomic::AtomicUsize>,
     search_input: String,
     search_generation: u64,
     // Candidate selection replaces only verification, not an in-flight search/AI request.
@@ -1009,7 +1064,7 @@ struct Launcher {
     sessions: SessionManager,
     updater: updater::Updater,
     session_events: Receiver<SessionSnapshot>,
-    handled_sessions: BTreeSet<String>,
+    session_effects: SessionEffects,
     session_overlay: BTreeMap<String, bool>,
     session_launch: BTreeMap<String, SessionLaunch>,
     playback_draft: PlaybackPreferences,
@@ -1019,6 +1074,7 @@ struct Launcher {
     login_cancel: Option<login::Cancellation>,
     login_capture: Arc<AtomicBool>,
     login_busy: bool,
+    login_active: Option<Platform>,
     login_message: String,
     login_qr: Option<egui::TextureHandle>,
     login_image: Option<egui::ColorImage>,
@@ -1057,16 +1113,21 @@ struct Launcher {
     data_category: data_page::DataCategory,
     data_detail: bool,
     data_snapshot: Option<data_page::DataSnapshot>,
+    data_snapshot_pending: bool,
+    data_log_preview: Option<String>,
+    data_log_preview_pending: bool,
+    data_cleanup_pending: bool,
+    favorites_export_pending: bool,
     data_log_index: Option<usize>,
     cleanup_confirm: bool,
     logout_confirm: Option<Platform>,
+    account_exit_pending: BTreeSet<Platform>,
     search_cache: crate::search::SearchCache,
     search_outcomes: Vec<crate::search::PlatformOutcome>,
     search_cached_at: Option<u64>,
-    search_pending_cache: Option<(
-        u64,
-        BTreeMap<Platform, (Vec<platforms::LookupCandidate>, u64)>,
-    )>,
+    search_batch: Option<SearchBatch>,
+    search_cancel: Option<login::Cancellation>,
+    search_workers: work_queue::WorkQueue,
     search_game: String,
     search_identity: String,
     search_alias: String,
@@ -1097,6 +1158,7 @@ impl Launcher {
         // Only the real window may query platforms for live badges; tests use the
         // headless constructor and stay fully offline.
         launcher.badge_networking = true;
+        launcher.update_health = updater::health_request();
         launcher
     }
 
@@ -1122,7 +1184,17 @@ impl Launcher {
         let avatar_service = crate::avatars::AvatarService::new(snapshot.root.clone());
         let diagnostics = data_page::DiagnosticLog::new(&snapshot.root);
         spawn_store_worker(store, store_receiver, event_sender.clone(), context.clone());
+        let icon = app_icon();
+        let brand_texture = context.load_texture(
+            "live-hub-icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut launcher = Self {
+            brand_texture,
             page: Page::Favorites,
             favorite_selected: None,
             recent_selected: None,
@@ -1146,6 +1218,8 @@ impl Launcher {
             ui_shot: None,
             updater: updater::Updater::default(),
             shot_mode: false,
+            update_health: None,
+            rendered_first_frame: false,
             platform: Platform::Bili,
             room_input: String::new(),
             favorite_name: String::new(),
@@ -1177,13 +1251,14 @@ impl Launcher {
             potplayer_args_text: snapshot.settings.playback.potplayer_extra_args.join("\n"),
             sessions,
             session_events,
-            handled_sessions: BTreeSet::new(),
+            session_effects: SessionEffects::default(),
             session_overlay: BTreeMap::new(),
             session_launch: BTreeMap::new(),
             login_generation: 0,
             login_cancel: None,
             login_capture: Arc::new(AtomicBool::new(false)),
             login_busy: false,
+            login_active: None,
             login_message: "选择平台后扫码或在独立浏览器窗口中完成登录（Edge 隐私窗口/Chrome 临时资料，不会登录或同步你的 Microsoft/Google 账号）。".into(),
             login_qr: None,
             login_image: None,
@@ -1216,13 +1291,21 @@ impl Launcher {
             data_category: data_page::DataCategory::default(),
             data_detail: false,
             data_snapshot: None,
+            data_snapshot_pending: false,
+            data_log_preview: None,
+            data_log_preview_pending: false,
+            data_cleanup_pending: false,
+            favorites_export_pending: false,
             data_log_index: None,
             cleanup_confirm: false,
             logout_confirm: None,
+            account_exit_pending: BTreeSet::new(),
             search_cache: crate::search::SearchCache::default(),
             search_outcomes: Vec::new(),
             search_cached_at: None,
-            search_pending_cache: None,
+            search_batch: None,
+            search_cancel: None,
+            search_workers: work_queue::WorkQueue::new(4, 16),
             search_game: String::new(),
             search_identity: String::new(),
             search_alias: String::new(),
@@ -1239,6 +1322,9 @@ impl Launcher {
             events,
             event_sender,
             store_sender,
+            gui_context: context.clone(),
+            file_jobs: work_queue::WorkQueue::new(1, 32),
+            dropped_diagnostics: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             search_input: String::new(),
             search_generation: 0,
             verification_generation: 0,
@@ -1305,6 +1391,7 @@ impl Launcher {
     /// "查看诊断日志" or a verification result filling the launch card).
     pub(crate) fn show_page(&mut self, page: Page) {
         self.page = page;
+        self.cleanup_confirm = false;
         self.favorite_editor = None;
         self.format_help_open = false;
         self.ai_settings_open = false;
@@ -1321,45 +1408,60 @@ impl Launcher {
         self.status_error = error;
         if error {
             // Bounded, filtered local diagnostics; never blocks a UI action.
-            self.diagnostics.record(&self.status);
+            self.record_diagnostic(self.status.clone());
         }
     }
 
     fn poll_events(&mut self) {
         let updates: Vec<_> = self.session_events.try_iter().collect();
         // A resync creates its replacement inside SessionManager, without a GUI
-        // start callback. Capture the original settings before processing Playing.
+        // start callback. Capture the original settings before attaching an overlay.
         let current = self.sessions.snapshots();
         for session in &current {
             if !self.session_launch.contains_key(&session.id)
                 && let Some(settings) = self.sessions.launch_settings(&session.id)
             {
-                self.session_overlay.insert(session.id.clone(), settings.overlay.enabled && settings.auto_start);
-                self.session_launch.insert(session.id.clone(), SessionLaunch { player: session.player, settings });
+                self.session_overlay.insert(
+                    session.id.clone(),
+                    settings.overlay.enabled && settings.auto_start,
+                );
+                self.session_launch.insert(
+                    session.id.clone(),
+                    SessionLaunch {
+                        player: session.player,
+                        settings,
+                    },
+                );
             }
         }
         for snapshot in updates {
             self.record_observations_from_snapshot(&snapshot);
-            if snapshot.phase == SessionPhase::Playing
-                && self.handled_sessions.insert(snapshot.id.clone())
-            {
-                let enabled = self
-                    .session_overlay
-                    .get(&snapshot.id)
-                    .copied()
-                    .unwrap_or(self.snapshot.settings.overlay.enabled && self.snapshot.settings.auto_start);
-                let overlay = if enabled {
-                    snapshot
-                        .player_pid
-                        .map(|pid| launch_overlay(&snapshot.target, snapshot.player, pid, &self.snapshot.root))
-                        .unwrap_or_else(|| OverlayLaunch::Failed("播放器进程号不可用".into()))
-                } else {
-                    OverlayLaunch::Disabled
-                };
+            let active = current.iter().any(|session| {
+                session.id == snapshot.id
+                    && session.player_pid == snapshot.player_pid
+                    && session.phase.can_stop()
+            });
+            let (attach_overlay, record_play) = self.session_effects.observe(
+                &snapshot.id,
+                snapshot.phase,
+                snapshot.player_pid,
+                active,
+            );
+            if record_play {
                 self.send_store(StoreAction::RecordPlay(
                     snapshot.title.clone(),
                     snapshot.target.clone(),
                 ));
+            }
+            if let Some(pid) = attach_overlay {
+                let enabled = self.session_overlay.get(&snapshot.id).copied().unwrap_or(
+                    self.snapshot.settings.overlay.enabled && self.snapshot.settings.auto_start,
+                );
+                let overlay = if enabled {
+                    launch_overlay(&snapshot.target, snapshot.player, pid, &self.snapshot.root)
+                } else {
+                    OverlayLaunch::Disabled
+                };
                 self.set_status(
                     overlay_status_text(&snapshot.title, &overlay),
                     overlay.is_failure(),
@@ -1395,7 +1497,8 @@ impl Launcher {
         }
         self.playing = current.iter().any(|session| session.phase.can_cancel());
         let ids: BTreeSet<_> = current.iter().map(|s| s.id.clone()).collect();
-        self.handled_sessions.retain(|id| ids.contains(id));
+        self.session_effects.overlay.retain(|id| ids.contains(id));
+        self.session_effects.history.retain(|id| ids.contains(id));
         self.session_overlay.retain(|id, _| ids.contains(id));
         self.session_launch.retain(|id, _| ids.contains(id));
         while let Ok(event) = self.events.try_recv() {
@@ -1473,28 +1576,85 @@ impl Launcher {
                         Err(error) => self.set_status(format!("AI线索尚未核验：{error}"), true),
                     }
                 }
-                Event::ToolSetup { id, tool, original, result } => {
-                    if id != self.tool_setup_generation { continue; }
+                Event::ToolSetup {
+                    id,
+                    tool,
+                    original,
+                    result,
+                } => {
+                    if id != self.tool_setup_generation {
+                        continue;
+                    }
                     self.tool_setup_busy = false;
-                    let current = match tool { file_dialog::ToolKind::Mpv => &self.mpv_path,
-                        file_dialog::ToolKind::PotPlayer => &self.potplayer_path, file_dialog::ToolKind::YtDlp => &self.ytdlp_path };
+                    let current = match tool {
+                        file_dialog::ToolKind::Mpv => &self.mpv_path,
+                        file_dialog::ToolKind::PotPlayer => &self.potplayer_path,
+                        file_dialog::ToolKind::YtDlp => &self.ytdlp_path,
+                    };
                     if current != &original || self.tool_cancel.load(Ordering::Acquire) {
-                        self.tool_feedback = Some(("操作已取消或路径已修改，旧配置保持不变。".into(), true));
+                        self.tool_feedback =
+                            Some(("操作已取消或路径已修改，旧配置保持不变。".into(), true));
                         continue;
                     }
                     match result {
                         Ok((path, report)) => {
-                            let mut settings = self.snapshot.settings.clone();
                             let display = path.display().to_string();
                             match tool {
-                                file_dialog::ToolKind::Mpv => { settings.mpv = Some(path); self.mpv_path = display; }
-                                file_dialog::ToolKind::PotPlayer => { settings.potplayer = Some(path); self.potplayer_path = display; }
-                                file_dialog::ToolKind::YtDlp => { settings.yt_dlp = Some(path); self.ytdlp_path = display; }
+                                file_dialog::ToolKind::Mpv => self.mpv_path = display,
+                                file_dialog::ToolKind::PotPlayer => self.potplayer_path = display,
+                                file_dialog::ToolKind::YtDlp => self.ytdlp_path = display,
                             }
-                            self.tool_feedback = Some((format!("{report}；正在保存真实程序路径…"), false));
-                            self.send_store(StoreAction::SaveSettings(settings));
+                            self.tool_feedback =
+                                Some((format!("{report}。正在保存真实程序路径…"), false));
+                            self.send_store(StoreAction::SavePlayerPath(tool, path));
                         }
-                        Err(error) => self.tool_feedback = Some((format!("未保存：{error}。可重新选择、自动查找或获取兼容版本。"), true)),
+                        Err(error) => {
+                            self.tool_feedback = Some((
+                                format!("未保存：{error}。可重新选择、自动查找或获取兼容版本。"),
+                                true,
+                            ))
+                        }
+                    }
+                }
+                Event::DataSnapshot(snapshot) => {
+                    self.data_snapshot_pending = false;
+                    self.data_snapshot = Some(snapshot);
+                    self.data_log_index = None;
+                }
+                Event::AccountLogoutFinished(platform) => {
+                    self.account_exit_pending.remove(&platform);
+                }
+                Event::DataLogPreview(text) => {
+                    self.data_log_preview_pending = false;
+                    self.data_log_preview = Some(text);
+                }
+                Event::DataCleanup(result) => {
+                    self.data_cleanup_pending = false;
+                    match result {
+                        Ok(freed) => {
+                            self.refresh_data_snapshot();
+                            self.data_log_preview = None;
+                            self.set_status(
+                                format!(
+                                    "已清理本程序的运行缓存与日志（{}）。",
+                                    data_page::size_text(freed)
+                                ),
+                                false,
+                            );
+                        }
+                        Err(error) => self.set_status(format!("清理未完成：{error}"), true),
+                    }
+                }
+                Event::FavoritesExport(result) => {
+                    self.favorites_export_pending = false;
+                    match result {
+                        Ok((path, count)) => {
+                            self.set_status(
+                                format!("已导出 {count} 条收藏到 {}。", path.display()),
+                                false,
+                            );
+                        }
+                        Err(error) => self.set_status(format!("导出收藏失败：{error}"), true),
                     }
                 }
                 Event::Storage {
@@ -1506,10 +1666,15 @@ impl Launcher {
                     match &message {
                         Ok(text) if text.starts_with("播放器路径已保存") => {
                             if let Some((text, false)) = &mut self.tool_feedback {
-                                *text = text.replace("正在保存真实程序路径…", &format!("已保存 {}", chrono::Local::now().format("%H:%M:%S")));
+                                *text = text.replace(
+                                    "正在保存真实程序路径…",
+                                    &format!("已保存 {}", chrono::Local::now().format("%H:%M:%S")),
+                                );
                             }
                         }
-                        Err(text) if text.starts_with("保存设置失败") => self.tool_feedback = Some((text.clone(), true)),
+                        Err(text) if text.starts_with("保存设置失败") => {
+                            self.tool_feedback = Some((text.clone(), true))
+                        }
                         _ => (),
                     }
 
@@ -1530,16 +1695,42 @@ impl Launcher {
                                 .behavior
                                 .blocked_users
                                 .join("\n")
-                        && self.highlight_keyword_text == self.snapshot.settings.overlay.behavior.highlight_keywords.join("\n")
-                        && self.pin_keyword_text == self.snapshot.settings.overlay.behavior.pin_keywords.join("\n")
+                        && self.highlight_keyword_text
+                            == self
+                                .snapshot
+                                .settings
+                                .overlay
+                                .behavior
+                                .highlight_keywords
+                                .join("\n")
+                        && self.pin_keyword_text
+                            == self
+                                .snapshot
+                                .settings
+                                .overlay
+                                .behavior
+                                .pin_keywords
+                                .join("\n")
                         && self.reserved_areas_text
                             == reserved_areas_text(&self.snapshot.settings.overlay.reserved_areas)
                     {
                         self.overlay_draft = snapshot.settings.overlay.clone();
-                        self.blocked_keyword_text = snapshot.settings.overlay.behavior.blocked_keywords.join("\n");
-                        self.blocked_user_text = snapshot.settings.overlay.behavior.blocked_users.join("\n");
-                        self.highlight_keyword_text = snapshot.settings.overlay.behavior.highlight_keywords.join("\n");
-                        self.pin_keyword_text = snapshot.settings.overlay.behavior.pin_keywords.join("\n");
+                        self.blocked_keyword_text = snapshot
+                            .settings
+                            .overlay
+                            .behavior
+                            .blocked_keywords
+                            .join("\n");
+                        self.blocked_user_text =
+                            snapshot.settings.overlay.behavior.blocked_users.join("\n");
+                        self.highlight_keyword_text = snapshot
+                            .settings
+                            .overlay
+                            .behavior
+                            .highlight_keywords
+                            .join("\n");
+                        self.pin_keyword_text =
+                            snapshot.settings.overlay.behavior.pin_keywords.join("\n");
                         self.reserved_areas_text =
                             reserved_areas_text(&snapshot.settings.overlay.reserved_areas);
                     }
@@ -1560,7 +1751,9 @@ impl Launcher {
                             snapshot.settings.playback.potplayer_extra_args.join("\n");
                     }
                     for platform in Platform::ALL {
-                        if self.snapshot.credentials.imported_for(platform) != snapshot.credentials.imported_for(platform) {
+                        if self.snapshot.credentials.imported_for(platform)
+                            != snapshot.credentials.imported_for(platform)
+                        {
                             self.invalidate_login_health(platform);
                             self.search_cache.clear();
                             self.cancel_search();
@@ -1672,34 +1865,12 @@ impl Launcher {
                     if id != self.search_generation {
                         continue;
                     }
-                    self.searching = false;
-                    self.verification_pending = false;
-                    let pending = self
-                        .search_pending_cache
-                        .take()
-                        .filter(|(pending_id, _)| *pending_id == id)
-                        .map(|(_, cached)| cached)
-                        .unwrap_or_default();
+                    let Some(batch) = self.search_batch.as_mut() else {
+                        continue;
+                    };
                     let now = health_now();
-                    let mut fresh = responses;
-                    let mut merged = Vec::new();
-                    let mut cached_times: BTreeMap<Platform, u64> = BTreeMap::new();
-                    for platform in Platform::ALL {
-                        if let Some((candidates, at)) = pending.get(&platform) {
-                            cached_times.insert(platform, *at);
-                            merged.push((platform, Ok(candidates.clone())));
-                            continue;
-                        }
-                        if let Some(index) = fresh.iter().position(|(value, _)| *value == platform)
-                        {
-                            merged.push(fresh.remove(index));
-                        }
-                    }
-                    for (platform, result) in &merged {
-                        if cached_times.contains_key(platform) {
-                            continue;
-                        }
-                        if let Ok(candidates) = result {
+                    for (platform, result) in responses {
+                        if let Ok(candidates) = &result {
                             if !candidates.is_empty() {
                                 self.search_cache.insert(
                                     query.cache_key(&platform.to_string()),
@@ -1708,6 +1879,27 @@ impl Launcher {
                                 );
                             }
                         }
+                        batch.fresh.insert(platform, result);
+                    }
+                    let done = batch.cached.len() + batch.fresh.len() == Platform::ALL.len();
+                    self.searching = !done;
+                    let fresh = &batch.fresh;
+                    let pending = &batch.cached;
+                    let mut merged = Vec::new();
+                    let mut cached_times: BTreeMap<Platform, u64> = BTreeMap::new();
+                    for platform in Platform::ALL {
+                        if let Some((candidates, at)) = pending.get(&platform) {
+                            cached_times.insert(platform, *at);
+                            merged.push((platform, Ok(candidates.clone())));
+                            continue;
+                        }
+                        if let Some(result) = fresh.get(&platform) {
+                            merged.push((platform, result.clone()));
+                        }
+                    }
+                    if done {
+                        self.search_batch = None;
+                        self.search_cancel = None;
                     }
                     let mut bundle = crate::search::combine(&query, merged, true);
                     for outcome in &mut bundle.outcomes {
@@ -1728,7 +1920,7 @@ impl Launcher {
                         .count();
                     let any_cached = bundle.outcomes.iter().any(|outcome| outcome.cached);
                     let total = bundle.candidates.len();
-                    let results = bundle.candidates;
+                    let mut results = bundle.candidates;
                     let outcomes = bundle.outcomes;
                     self.search_cached_at = if any_cached {
                         outcomes
@@ -1739,16 +1931,52 @@ impl Launcher {
                     } else {
                         Some(now)
                     };
-                    self.clear_lookup_selection();
-                    self.search_next_pages = outcomes.iter().filter_map(|outcome| {
-                        if !outcome.success { Some((outcome.platform, 1)) }
-                        else if outcome.candidates > 0 { Some((outcome.platform, 2)) }
-                        else { None }
-                    }).collect();
-                    self.search_has_more = !self.search_next_pages.is_empty();
+                    // A slower platform must not move the selection to a different row
+                    // or discard a verification already completed on a visible result.
+                    if let Some(previous) = self
+                        .lookup_selected
+                        .and_then(|index| self.search_results.get(index))
+                    {
+                        if let Some(index) = results
+                            .iter()
+                            .position(|candidate| same_search_candidate(candidate, previous))
+                        {
+                            self.lookup_selected = Some(index);
+                        } else {
+                            self.clear_lookup_selection();
+                        }
+                    }
+                    for candidate in &mut results {
+                        if let Some(previous) = self.search_results.iter().find(|previous| {
+                            previous.verified_at > 0 && same_search_candidate(candidate, previous)
+                        }) {
+                            *candidate = previous.clone();
+                        }
+                    }
+                    self.search_next_pages = outcomes
+                        .iter()
+                        .filter_map(|outcome| {
+                            if !outcome.success {
+                                Some((outcome.platform, 1))
+                            } else if outcome.candidates > 0 {
+                                Some((outcome.platform, 2))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    self.search_has_more = done && !self.search_next_pages.is_empty();
                     self.search_results = results;
                     self.search_outcomes = outcomes;
                     self.search_caption = search_all_caption(&query, &self.search_outcomes, total);
+                    if !done {
+                        let received = self.search_outcomes.len();
+                        self.set_status(
+                            format!("已显示 {received} 个平台的查询结果，正在等待其余平台…"),
+                            false,
+                        );
+                        continue;
+                    }
                     let empty = self.search_results.is_empty();
                     let douyin_blocked = self
                         .search_outcomes
@@ -1776,14 +2004,24 @@ impl Launcher {
                         false,
                     );
                 }
-                Event::SearchMore { id, page, requested_pages, responses } => {
-                    if id != self.search_generation { continue; }
+                Event::SearchMore {
+                    id,
+                    page,
+                    requested_pages,
+                    responses,
+                } => {
+                    if id != self.search_generation {
+                        continue;
+                    }
+                    self.search_cancel = None;
                     self.searching = false;
                     self.clear_lookup_selection();
                     let mut rows = Vec::new();
                     let mut errors = 0;
                     for (platform, result) in responses {
-                        let Some(&requested) = requested_pages.get(&platform) else { continue; };
+                        let Some(&requested) = requested_pages.get(&platform) else {
+                            continue;
+                        };
                         match result {
                             Ok(mut page_rows) => {
                                 self.search_page = self.search_page.max(requested);
@@ -1793,7 +2031,7 @@ impl Launcher {
                                     self.search_next_pages.insert(platform, requested + 1);
                                 }
                                 rows.append(&mut page_rows);
-                            },
+                            }
                             Err(_) => {
                                 // Retry this platform's exact failed page. A successful
                                 // peer must not advance its cursor and skip candidates.
@@ -1804,10 +2042,26 @@ impl Launcher {
                     }
                     let returned = rows.len();
                     let added = crate::search::append_candidates(&mut self.search_results, rows);
-                    self.search_has_more = !self.search_next_pages.is_empty() && self.search_results.len() < 400;
-                    self.search_caption = format!("已加载至第{}页 · {}个候选", self.search_page, self.search_results.len());
-                    self.set_status(format!("第{page}页新增{added}个候选；{errors}个平台未完成。{}",
-                        if errors > 0 { "受阻平台下次重试原页。" } else if returned == 0 { "平台未返回更多结果。" } else { "新候选仍须平台核验。" }), errors > 0);
+                    self.search_has_more =
+                        !self.search_next_pages.is_empty() && self.search_results.len() < 400;
+                    self.search_caption = format!(
+                        "已加载至第{}页 · {}个候选",
+                        self.search_page,
+                        self.search_results.len()
+                    );
+                    self.set_status(
+                        format!(
+                            "第{page}页新增{added}个候选；{errors}个平台未完成。{}",
+                            if errors > 0 {
+                                "受阻平台下次重试原页。"
+                            } else if returned == 0 {
+                                "平台未返回更多结果。"
+                            } else {
+                                "新候选仍须平台核验。"
+                            }
+                        ),
+                        errors > 0,
+                    );
                 }
                 Event::ShareResolved { id, result } => {
                     if id != self.search_generation {
@@ -1895,13 +2149,22 @@ impl Launcher {
                             }
                         },
                         LoginUpdate::Progress(message) => self.login_message = message,
-                        LoginUpdate::BrowserRows { search_id, search_text, rows } => {
+                        LoginUpdate::BrowserRows {
+                            search_id,
+                            search_text,
+                            rows,
+                        } => {
                             self.web_assist_pending = false;
-                            if search_id != self.search_generation || self.search_input.trim() != search_text { continue; }
+                            if search_id != self.search_generation
+                                || self.search_input.trim() != search_text
+                            {
+                                continue;
+                            }
                             let count = rows.len();
                             if count > 0 {
                                 self.clear_lookup_selection();
-                                self.search_results.retain(|row| row.platform != Platform::Douyin);
+                                self.search_results
+                                    .retain(|row| row.platform != Platform::Douyin);
                                 self.search_results.extend(rows);
                                 self.lookup_filter = None;
                             }
@@ -1909,7 +2172,9 @@ impl Launcher {
                         }
                         LoginUpdate::Saved(health) => {
                             self.search_cache.clear();
-                            if self.searching { self.cancel_search(); }
+                            if self.searching {
+                                self.cancel_search();
+                            }
                             self.login_health.insert(platform, health.clone());
                             self.health_attempts.insert(platform, health.checked_at);
                             self.send_store(StoreAction::Refresh);
@@ -1923,6 +2188,7 @@ impl Launcher {
                         }
                         LoginUpdate::Done { message, error } => {
                             self.login_busy = false;
+                            self.login_active = None;
                             self.login_qr = None;
                             self.login_image = None;
                             self.login_message = message.clone();
@@ -2031,7 +2297,21 @@ impl Launcher {
     /// caller that owns visible feedback (for example the AI dialog) can show
     /// the failure instead of only relying on the footer status line.
     fn send_store(&mut self, action: StoreAction) -> bool {
-        if let StoreAction::CredentialImport(platform, _) | StoreAction::CredentialRemove(platform) | StoreAction::ClearBrowserProfiles(platform) = &action {
+        let exiting = if let StoreAction::AccountLogout(platform) = &action {
+            if self.account_exit_pending.contains(platform) {
+                self.set_status("该平台的退出操作正在进行。", false);
+                return false;
+            }
+            if self.login_active == Some(*platform) {
+                self.cancel_login();
+            }
+            Some(*platform)
+        } else {
+            None
+        };
+        if let StoreAction::CredentialImport(platform, _) | StoreAction::AccountLogout(platform) =
+            &action
+        {
             self.invalidate_login_health(*platform);
             self.search_cache.clear();
             self.cancel_search();
@@ -2039,6 +2319,9 @@ impl Launcher {
         match self.store_sender.send(action) {
             Ok(()) => {
                 self.storage_pending += 1;
+                if let Some(platform) = exiting {
+                    self.account_exit_pending.insert(platform);
+                }
                 true
             }
             Err(_) => {
@@ -2108,12 +2391,19 @@ impl Launcher {
     fn add_current_favorite(&mut self) {
         match self.current_target() {
             Ok(target) => {
-                let name = self.snapshot.favorites.iter()
+                let name = self
+                    .snapshot
+                    .favorites
+                    .iter()
                     .find(|entry| crate::core::same_room(&entry.target, &target))
                     .map(|entry| entry.name.clone())
-                    .or_else(|| self.snapshot.history.iter()
-                        .find(|entry| crate::core::same_room(&entry.target, &target))
-                        .map(|entry| entry.name.clone()))
+                    .or_else(|| {
+                        self.snapshot
+                            .history
+                            .iter()
+                            .find(|entry| crate::core::same_room(&entry.target, &target))
+                            .map(|entry| entry.name.clone())
+                    })
                     .unwrap_or_else(|| target.to_string());
                 self.favorite_editor = Some(Favorite { name, target });
             }
@@ -2157,13 +2447,22 @@ impl Launcher {
     }
 
     fn selected_lookup_candidate(&self) -> Option<&platforms::LookupCandidate> {
-        self.lookup_selected.and_then(|index| self.search_results.get(index))
-            .filter(|candidate| self.lookup_filter.is_none_or(|platform| platform == candidate.platform))
+        self.lookup_selected
+            .and_then(|index| self.search_results.get(index))
+            .filter(|candidate| {
+                self.lookup_filter
+                    .is_none_or(|platform| platform == candidate.platform)
+            })
     }
 
     fn lookup_can_add(&self) -> bool {
-        !self.searching && !self.verification_pending && self.storage_pending == 0
-            && self.selected_lookup_candidate().is_some_and(|candidate| candidate.verified_at > 0 && Target::new(candidate.platform, candidate.room.clone()).is_ok())
+        !self.searching
+            && !self.verification_pending
+            && self.storage_pending == 0
+            && self.selected_lookup_candidate().is_some_and(|candidate| {
+                candidate.verified_at > 0
+                    && Target::new(candidate.platform, candidate.room.clone()).is_ok()
+            })
     }
 
     fn cancel_search(&mut self) {
@@ -2171,7 +2470,10 @@ impl Launcher {
         self.search_generation = self.search_generation.wrapping_add(1);
         self.searching = false;
         self.verification_pending = false;
-        self.search_pending_cache = None;
+        self.search_batch = None;
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(cancel) = self.ai_cancel.take() {
             cancel.cancel();
         }
@@ -2190,7 +2492,7 @@ impl Launcher {
         self.ai_result = None;
         self.searching = false;
         self.verification_pending = false;
-        self.search_pending_cache = None;
+        self.search_batch = None;
         self.search_results = vec![candidate.clone()];
         self.search_outcomes.clear();
         self.search_cached_at = None;
@@ -2229,7 +2531,7 @@ impl Launcher {
         self.ai_busy = false;
         self.ai_result = None;
         self.verification_pending = false;
-        self.search_pending_cache = None;
+        self.search_batch = None;
         self.searching = true;
         self.search_results.clear();
         self.search_outcomes.clear();
@@ -2247,8 +2549,8 @@ impl Launcher {
         let sender = self.event_sender.clone();
         let context = context.clone();
         thread::spawn(move || {
-            let result = crate::search::resolve_douyin_share(&url)
-                .map_err(|error| format!("{error:#}"));
+            let result =
+                crate::search::resolve_douyin_share(&url).map_err(|error| format!("{error:#}"));
             let _ = sender.send(Event::ShareResolved { id, result });
             context.request_repaint();
         });
@@ -2328,7 +2630,10 @@ impl Launcher {
             self.searching = false;
             self.search_has_more = !candidates.is_empty();
             self.search_next_pages = if self.search_all {
-                Platform::ALL.into_iter().map(|platform| (platform, 2)).collect()
+                Platform::ALL
+                    .into_iter()
+                    .map(|platform| (platform, 2))
+                    .collect()
             } else if candidates.is_empty() {
                 BTreeMap::new()
             } else {
@@ -2371,11 +2676,11 @@ impl Launcher {
             query.text()
         );
         self.set_status("正在查询平台公开搜索接口…", false);
-        let sender = self.event_sender.clone();
-        let context = context.clone();
         let root = self.snapshot.root.clone();
+        let cancel = login::Cancellation::new();
+        self.search_cancel = Some(cancel.clone());
         if self.search_all {
-            let pending: BTreeMap<Platform, (Vec<platforms::LookupCandidate>, u64)> = if refresh {
+            let cached: BTreeMap<_, _> = if refresh {
                 BTreeMap::new()
             } else {
                 Platform::ALL
@@ -2388,113 +2693,107 @@ impl Launcher {
                     })
                     .collect()
             };
-            let missing: Vec<Platform> = Platform::ALL
+            let missing: Vec<_> = Platform::ALL
                 .into_iter()
-                .filter(|platform| !pending.contains_key(platform))
+                .filter(|platform| !cached.contains_key(platform))
                 .collect();
-            self.search_pending_cache = Some((id, pending));
-            thread::spawn(move || {
-                let mut responses = match CookieVault::open(root.join("credentials")) {
-                    Ok(vault) => {
-                        crate::search::query_platforms(&missing, &query.platform_terms(), &vault)
-                    }
-                    Err(error) => missing
-                        .into_iter()
-                        .map(|platform| (platform, Err(format!("{error:#}"))))
-                        .collect(),
-                };
-                // One bounded retry for an empty/failed Douyin result: its web
-                // endpoint sometimes answers an empty user_list while the page is
-                // still rate limiting, and a transient failure must not stick as a
-                // cached zero. Other platforms have stable native search APIs.
-                if let Some(index) = responses
-                    .iter()
-                    .position(|(platform, _)| *platform == Platform::Douyin)
-                {
-                    let retry = match &responses[index].1 {
-                        Ok(candidates) => candidates.is_empty(),
-                        Err(_) => true,
-                    };
-                    if retry {
-                        thread::sleep(std::time::Duration::from_millis(350));
-                        if let Ok(vault) = CookieVault::open(root.join("credentials")) {
-                            responses[index].1 = platforms::search_authenticated(
-                                Platform::Douyin,
-                                &query.platform_terms(),
-                                &vault,
-                            )
-                            .map_err(|error| format!("{error:#}"));
-                        }
-                    }
-                }
-                for (platform, response) in &responses {
-                    match response {
-                        Ok(candidates) => crate::diag::log(
-                            "search",
-                            crate::diag::Level::Info,
-                            &format!(
-                                "all-search platform={platform:?} count={} keyword_chars={}",
-                                candidates.len(),
-                                query.platform_terms().chars().count()
-                            ),
-                        ),
-                        Err(error) => crate::diag::log(
-                            "search",
-                            crate::diag::Level::Warn,
-                            &format!("all-search platform={platform:?} error={error}"),
-                        ),
-                    }
-                }
-                let _ = sender.send(Event::SearchAll {
+            let show_cache = !cached.is_empty();
+            self.search_batch = Some(SearchBatch {
+                cached,
+                fresh: BTreeMap::new(),
+            });
+            if show_cache {
+                let _ = self.event_sender.send(Event::SearchAll {
                     id,
-                    query,
-                    responses,
+                    query: query.clone(),
+                    responses: Vec::new(),
                 });
                 context.request_repaint();
-            });
+            }
+            for platform in missing {
+                let sender = self.event_sender.clone();
+                let repaint = context.clone();
+                let task_root = root.clone();
+                let task_query = query.clone();
+                let task_cancel = cancel.clone();
+                if !self.search_workers.submit(move || {
+                    if task_cancel.is_cancelled() {
+                        return;
+                    }
+                    let result =
+                        run_platform_query(&task_root, platform, &task_query, 1, &task_cancel);
+                    if !task_cancel.is_cancelled() {
+                        let _ = sender.send(Event::SearchAll {
+                            id,
+                            query: task_query,
+                            responses: vec![(platform, result)],
+                        });
+                        repaint.request_repaint();
+                    }
+                }) {
+                    let _ = self.event_sender.send(Event::SearchAll {
+                        id,
+                        query: query.clone(),
+                        responses: vec![(platform, Err("平台查询队列繁忙，可稍后刷新。".into()))],
+                    });
+                    context.request_repaint();
+                }
+            }
         } else {
-            let worker_query = query.clone();
-            thread::spawn(move || {
-                let result = CookieVault::open(root.join("credentials"))
-                    .and_then(|vault| {
-                        platforms::search_authenticated(
-                            platform,
-                            &worker_query.platform_terms(),
-                            &vault,
-                        )
-                    })
-                    .map_err(|error| format!("{error:#}"));
-                match &result {
-                    Ok(candidates) => crate::diag::log(
-                        "search",
-                        crate::diag::Level::Info,
-                        &format!(
-                            "search platform={platform:?} count={} keyword_chars={}",
-                            candidates.len(),
-                            worker_query.platform_terms().chars().count()
-                        ),
-                    ),
-                    Err(error) => crate::diag::log(
-                        "search",
-                        crate::diag::Level::Warn,
-                        &format!("search platform={platform:?} error={error}"),
-                    ),
+            let sender = self.event_sender.clone();
+            let repaint = context.clone();
+            let task_key = key.clone();
+            let task_query = query.clone();
+            if !self.search_workers.submit(move || {
+                if cancel.is_cancelled() {
+                    return;
                 }
-                let _ = sender.send(Event::Search {
-                    id,
-                    platform,
-                    query: worker_query,
-                    key,
-                    result,
-                });
-                context.request_repaint();
-            });
+                let result = run_platform_query(&root, platform, &task_query, 1, &cancel);
+                if !cancel.is_cancelled() {
+                    let _ = sender.send(Event::Search {
+                        id,
+                        platform,
+                        query: task_query,
+                        key: task_key,
+                        result,
+                    });
+                    repaint.request_repaint();
+                }
+            }) {
+                self.searching = false;
+                self.search_cancel = None;
+                self.set_status("平台查询队列繁忙，可稍后刷新。", true);
+            }
         }
     }
 
+    fn search_can_load_more(&self) -> bool {
+        !self.searching
+            && self.search_has_more
+            && !self.search_next_pages.is_empty()
+            && self
+                .search_page_query
+                .as_ref()
+                .is_some_and(|(query, all, platform)| {
+                    *all == self.search_all
+                        && (*all || *platform == self.platform)
+                        && *query
+                            == crate::search::SearchQuery::new(
+                                &self.search_input,
+                                &self.search_game,
+                                &self.search_identity,
+                                &self.search_alias,
+                            )
+                })
+    }
+
     fn search_next_page(&mut self, context: &egui::Context) {
-        if self.searching || !self.search_has_more || self.search_next_pages.is_empty() { return; }
-        let Some((query, _, _)) = self.search_page_query.clone() else { return; };
+        if !self.search_can_load_more() {
+            return;
+        }
+        let Some((query, _, _)) = self.search_page_query.clone() else {
+            return;
+        };
         self.cancel_search();
         let id = self.search_generation;
         let requested_pages = self.search_next_pages.clone();
@@ -2502,26 +2801,51 @@ impl Launcher {
         self.searching = true;
         self.set_status(format!("正在加载第{page}页…"), false);
         let root = self.snapshot.root.clone();
-        let sender = self.event_sender.clone();
-        let context = context.clone();
-        thread::spawn(move || {
-            let responses = match CookieVault::open(root.join("credentials")) {
-                Ok(vault) => thread::scope(|scope| {
-                    let jobs: Vec<_> = requested_pages.iter().map(|(&platform, &page)| {
-                        let vault = &vault;
-                        let query = &query;
-                        (platform, scope.spawn(move || platforms::search_authenticated_page(
-                            platform, &query.platform_terms(), vault, page
-                        ).map_err(|error| format!("{error:#}"))))
-                    }).collect();
-                    jobs.into_iter().map(|(platform, job)| (platform, job.join()
-                        .unwrap_or_else(|_| Err("平台查询工作线程异常".into())))).collect()
-                }),
-                Err(error) => requested_pages.keys().map(|&p| (p, Err(error.to_string()))).collect(),
+        let cancel = login::Cancellation::new();
+        self.search_cancel = Some(cancel.clone());
+        let responses = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for (&platform, &requested_page) in &requested_pages {
+            let sender = self.event_sender.clone();
+            let repaint = context.clone();
+            let task_root = root.clone();
+            let task_query = query.clone();
+            let task_cancel = cancel.clone();
+            let pages = requested_pages.clone();
+            let received = Arc::clone(&responses);
+            let complete = move |result| {
+                let mut received = received
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                received.push((platform, result));
+                if received.len() == pages.len() {
+                    let _ = sender.send(Event::SearchMore {
+                        id,
+                        page,
+                        requested_pages: pages,
+                        responses: std::mem::take(&mut *received),
+                    });
+                    repaint.request_repaint();
+                }
             };
-            let _ = sender.send(Event::SearchMore { id, page, requested_pages, responses });
-            context.request_repaint();
-        });
+            let fallback = complete.clone();
+            if !self.search_workers.submit(move || {
+                if task_cancel.is_cancelled() {
+                    return;
+                }
+                let result = run_platform_query(
+                    &task_root,
+                    platform,
+                    &task_query,
+                    requested_page,
+                    &task_cancel,
+                );
+                if !task_cancel.is_cancelled() {
+                    complete(result);
+                }
+            }) {
+                fallback(Err("平台查询队列繁忙，可稍后刷新。".into()));
+            }
+        }
     }
 
     fn start_verification(
@@ -2578,10 +2902,24 @@ impl eframe::App for Launcher {
         // The screenshot driver is temporarily moved out of self so it can
         // receive a mutable launcher without aliasing the field it lives in.
         if self.updater.enabled {
-            let (close, notice) = self.updater.poll(&self.snapshot.root, || !self.login_busy && !self.tool_setup_busy &&
-                self.sessions.snapshots().iter().all(|s| s.phase.is_terminal()));
-            if let Some(text) = notice { self.set_status(text, false); }
-            if close { context.send_viewport_cmd(egui::ViewportCommand::Close); }
+            let (close, notice) = self.updater.poll(&self.snapshot.root, || {
+                !self.login_busy
+                    && !self.tool_setup_busy
+                    && self.storage_pending == 0
+                    && !self.data_cleanup_pending
+                    && !self.favorites_export_pending
+                    && self
+                        .sessions
+                        .snapshots()
+                        .iter()
+                        .all(|s| s.phase.is_terminal())
+            });
+            if let Some(text) = notice {
+                self.set_status(text, false);
+            }
+            if close {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             context.request_repaint_after(std::time::Duration::from_secs(2));
         }
         let mut shot = self.ui_shot.take();
@@ -2593,6 +2931,63 @@ impl eframe::App for Launcher {
             driver.end_frame(self, context);
         }
         self.ui_shot = shot;
+        if self.update_health.is_some() {
+            if self.rendered_first_frame {
+                if let Some((path, ticket)) = self.update_health.take() {
+                    thread::spawn(move || {
+                        let _ = updater::acknowledge_health(&path, &ticket);
+                    });
+                }
+            } else {
+                self.rendered_first_frame = true;
+                context.request_repaint();
+            }
+        }
+    }
+}
+
+fn same_search_candidate(a: &platforms::LookupCandidate, b: &platforms::LookupCandidate) -> bool {
+    a.platform == b.platform
+        && ((!a.room.is_empty() && a.room == b.room)
+            || (a.profile_url.as_ref().is_some_and(|url| !url.is_empty())
+                && a.profile_url == b.profile_url
+                && a.name == b.name))
+}
+
+fn run_platform_query(
+    root: &Path,
+    platform: Platform,
+    query: &crate::search::SearchQuery,
+    page: u32,
+    cancel: &login::Cancellation,
+) -> crate::search::PlatformSearchResult {
+    let query = query.platform_terms();
+    let vault =
+        CookieVault::open(root.join("credentials")).map_err(|error| format!("{error:#}"))?;
+    let request = || {
+        platforms::search_authenticated_page(platform, &query, &vault, page)
+            .map_err(|error| format!("{error:#}"))
+    };
+    if cancel.is_cancelled() {
+        return Err("已取消平台查询。".into());
+    }
+    let first = request();
+    if platform != Platform::Douyin
+        || page != 1
+        || first.as_ref().is_ok_and(|rows| !rows.is_empty())
+    {
+        return first;
+    }
+    for _ in 0..7 {
+        if cancel.is_cancelled() {
+            return first;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if cancel.is_cancelled() {
+        first
+    } else {
+        request()
     }
 }
 
@@ -2607,55 +3002,10 @@ fn target_from_input(input: &str, platform: Platform, quality: Quality) -> Resul
     Ok(target)
 }
 
-/// Window/taskbar icon drawn from the launcher accent colour so the native
-/// window does not keep eframe's placeholder icon. Pure and testable: no files,
-/// no native window, no system state.
+/// Shared icon for the native window and the in-app brand mark.
 pub fn app_icon() -> egui::IconData {
-    const SIZE: u32 = 64;
-    const CORNER: f32 = 14.0;
-    let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            if !inside_rounded_square(px, py, SIZE as f32, CORNER) {
-                continue;
-            }
-            let (r, g, b) = if point_in_triangle(px, py, (24.0, 17.0), (24.0, 47.0), (49.0, 32.0)) {
-                (30, 24, 20) // dark play mark on the accent plate
-            } else {
-                (244, 137, 67) // ACCENT
-            };
-            let index = ((y * SIZE + x) * 4) as usize;
-            rgba[index..index + 4].copy_from_slice(&[r, g, b, 255]);
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: SIZE,
-        height: SIZE,
-    }
-}
-
-fn inside_rounded_square(x: f32, y: f32, size: f32, radius: f32) -> bool {
-    let nearest_x = x.clamp(radius, size - radius);
-    let nearest_y = y.clamp(radius, size - radius);
-    let dx = x - nearest_x;
-    let dy = y - nearest_y;
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let sign = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| -> f32 {
-        (p.0 - r.0) * (q.1 - r.1) - (q.0 - r.0) * (p.1 - r.1)
-    };
-    let point = (px, py);
-    let d1 = sign(point, a, b);
-    let d2 = sign(point, b, c);
-    let d3 = sign(point, c, a);
-    let has_negative = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_positive = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_negative && has_positive)
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/live-hub.png"))
+        .expect("valid embedded live-hub.png")
 }
 
 pub(crate) fn install_fonts(context: &egui::Context) {
@@ -3042,7 +3392,12 @@ fn credential_state(data_root: &Path) -> CredentialState {
 ///
 /// The overlay process decides on its own whether it should become visible; the
 /// launcher only creates it and reports the outcome without blocking playback.
-fn launch_overlay(target: &Target, player: Player, player_pid: u32, data_root: &Path) -> OverlayLaunch {
+fn launch_overlay(
+    target: &Target,
+    player: Player,
+    player_pid: u32,
+    data_root: &Path,
+) -> OverlayLaunch {
     if !cfg!(windows) {
         return OverlayLaunch::UnsupportedSystem;
     }
@@ -3081,7 +3436,11 @@ fn spawn_overlay_child(executable: &Path, arguments: &[OsString], player: Player
 }
 
 #[cfg(not(windows))]
-fn spawn_overlay_child(_executable: &Path, _arguments: &[OsString], _player: Player) -> OverlayLaunch {
+fn spawn_overlay_child(
+    _executable: &Path,
+    _arguments: &[OsString],
+    _player: Player,
+) -> OverlayLaunch {
     OverlayLaunch::UnsupportedSystem
 }
 
@@ -3114,6 +3473,10 @@ fn spawn_store_worker(
     thread::spawn(move || {
         while let Ok(action) = receiver.recv() {
             let quiet = matches!(&action, StoreAction::RecordPlay(_, _));
+            let exiting = match &action {
+                StoreAction::AccountLogout(platform) => Some(*platform),
+                _ => None,
+            };
             let result: std::result::Result<String, String> = match action {
                 StoreAction::AddFavorite(name, target) => store
                     .add_favorite(name, target)
@@ -3127,8 +3490,8 @@ fn spawn_store_worker(
                     .record_play(name, target)
                     .map(|_| "播放历史已更新。".to_owned())
                     .map_err(|error| format!("更新播放历史失败：{error:#}")),
-                StoreAction::SaveSettings(settings) => store
-                    .save_player_paths(settings)
+                StoreAction::SavePlayerPath(tool, path) => store
+                    .save_tool_paths([(tool, path)])
                     .map(|_| "播放器路径已保存。下次播放使用新设置。".to_owned())
                     .map_err(|error| format!("保存设置失败：{error:#}")),
                 StoreAction::SaveFont(key, percent) => store.save_launcher_font(key, percent)
@@ -3182,27 +3545,25 @@ fn spawn_store_worker(
                         )
                     })
                     .map_err(|error| format!("导入凭据失败：{error:#}")),
-                StoreAction::CredentialRemove(platform) => {
-                    CookieVault::open(store.root().join("credentials"))
-                        .and_then(|vault| vault.remove(platform))
-                        .map(|()| format!("已清除 {} 的凭据。", platform.label()))
-                        .map_err(|error| format!("清除凭据失败：{error:#}"))
-                }
-                StoreAction::ClearBrowserProfiles(platform) => {
-                    // Only this platform's dedicated browser-assist directories are
-                    // removed; other profiles and unrelated files are left untouched.
-                    crate::login::browser::remove_platform_profiles(
+                StoreAction::AccountLogout(platform) => (|| -> Result<String> {
+                    let vault = CookieVault::open(store.root().join("credentials"))?;
+                    vault.remove(platform)?;
+                    let verification_retired = if platform == Platform::Douyin {
+                        crate::douyin_guard::retire_logged_out_profile(&vault)?
+                    } else {
+                        true
+                    };
+                    let removed = crate::login::browser::remove_platform_profiles(
                         &store.root().join("browser-login"),
                         platform,
-                    )
-                    .map(|removed| {
-                        format!(
-                            "已清理 {} 的独立浏览器辅助资料目录 {removed} 个。",
-                            platform.label()
-                        )
-                    })
-                    .map_err(|error| format!("清理网页辅助资料失败：{error:#}"))
-                }
+                    )?;
+                    let name = platform.label();
+                    if verification_retired {
+                        Ok(format!("已退出 {name}，清理独立浏览器辅助资料目录 {removed} 个。"))
+                    } else {
+                        Ok(format!("已退出 {name}。验证资料正在使用，自动恢复旧登录已停用。稍后可重新退出以完成资料隔离。"))
+                    }
+                })().map_err(|error| format!("退出流程未全部完成：{error:#}")),
                 StoreAction::SaveAi(config, mut key) => {
                     let result = crate::ai::AiVault::new(store.root().join("ai"))
                         .save(config, &key)
@@ -3229,6 +3590,9 @@ fn spawn_store_worker(
                 .is_err()
             {
                 break;
+            }
+            if let Some(platform) = exiting {
+                let _ = sender.send(Event::AccountLogoutFinished(platform));
             }
             context.request_repaint();
         }
@@ -3330,7 +3694,11 @@ mod tests {
         assert_eq!(app.search_results.len(), 1);
         assert_eq!(app.search_results[0].room, "123456");
         assert_eq!(app.search_results[0].verified_at, 0);
-        assert!(app.search_caption.contains("AI研究"), "{}", app.search_caption);
+        assert!(
+            app.search_caption.contains("AI研究"),
+            "{}",
+            app.search_caption
+        );
         // R05: a replaced list must not keep the previous index/name selection.
         assert!(app.lookup_selected.is_none());
         assert!(app.favorite_name.is_empty());
@@ -3376,9 +3744,11 @@ mod tests {
         assert_eq!(app.search_results.len(), 1);
         assert_eq!(app.search_results[0].room, "7");
         assert!(app.status.contains("保留"), "{}", app.status);
-        assert!(app.status_error, "an empty AI answer is reported as a warning");
+        assert!(
+            app.status_error,
+            "an empty AI answer is reported as a warning"
+        );
     }
-
 
     #[test]
     fn a_second_page_appends_without_clearing_successful_results() {
@@ -3449,7 +3819,10 @@ mod tests {
             })
             .unwrap();
         app.poll_events();
-        assert!(app.search_has_more, "an all-failed page must stay retryable");
+        assert!(
+            app.search_has_more,
+            "an all-failed page must stay retryable"
+        );
         assert_eq!(app.search_results.len(), 2);
     }
 
@@ -3464,21 +3837,35 @@ mod tests {
         app.select_lookup_candidate(0);
         assert_eq!(app.search_generation, 7);
         assert!(app.ai_busy && app.searching);
-        app.event_sender.send(Event::Verification {
-            id: stale_verification,
-            selected: Default::default(),
-            result: Err("stale verification".into()),
-        }).unwrap();
-        app.event_sender.send(Event::Ai {
-            id: 7, optimize: false, result: Err("synthetic cancelled service".into()),
-        }).unwrap();
-        app.event_sender.send(Event::SearchMore {
-            id: 7, page: 2,
-            requested_pages: BTreeMap::from([(Platform::Bili, 2)]),
-            responses: vec![(Platform::Bili, Ok(vec![platforms::LookupCandidate {
-                platform: Platform::Bili, room: "123".into(), ..Default::default()
-            }]))],
-        }).unwrap();
+        app.event_sender
+            .send(Event::Verification {
+                id: stale_verification,
+                selected: Default::default(),
+                result: Err("stale verification".into()),
+            })
+            .unwrap();
+        app.event_sender
+            .send(Event::Ai {
+                id: 7,
+                optimize: false,
+                result: Err("synthetic cancelled service".into()),
+            })
+            .unwrap();
+        app.event_sender
+            .send(Event::SearchMore {
+                id: 7,
+                page: 2,
+                requested_pages: BTreeMap::from([(Platform::Bili, 2)]),
+                responses: vec![(
+                    Platform::Bili,
+                    Ok(vec![platforms::LookupCandidate {
+                        platform: Platform::Bili,
+                        room: "123".into(),
+                        ..Default::default()
+                    }]),
+                )],
+            })
+            .unwrap();
         app.poll_events();
         assert!(!app.ai_busy && !app.searching);
         assert_eq!(app.search_results.len(), 1);
@@ -3490,19 +3877,35 @@ mod tests {
         let (mut app, _directory) = synthetic_context_launcher();
         app.search_generation = 9;
         app.search_next_pages = BTreeMap::from([(Platform::Bili, 2), (Platform::Huya, 2)]);
-        app.event_sender.send(Event::SearchMore {
-            id: 9, page: 2, requested_pages: app.search_next_pages.clone(),
-            responses: vec![(Platform::Bili, Ok(Vec::new())), (Platform::Huya, Err("retry".into()))],
-        }).unwrap();
+        app.event_sender
+            .send(Event::SearchMore {
+                id: 9,
+                page: 2,
+                requested_pages: app.search_next_pages.clone(),
+                responses: vec![
+                    (Platform::Bili, Ok(Vec::new())),
+                    (Platform::Huya, Err("retry".into())),
+                ],
+            })
+            .unwrap();
         app.poll_events();
         assert!(app.search_has_more);
         assert_eq!(app.search_next_pages, BTreeMap::from([(Platform::Huya, 2)]));
-        app.event_sender.send(Event::SearchMore {
-            id: 9, page: 2, requested_pages: app.search_next_pages.clone(),
-            responses: vec![(Platform::Huya, Ok(vec![platforms::LookupCandidate {
-                platform: Platform::Huya, room: "456".into(), ..Default::default()
-            }]))],
-        }).unwrap();
+        app.event_sender
+            .send(Event::SearchMore {
+                id: 9,
+                page: 2,
+                requested_pages: app.search_next_pages.clone(),
+                responses: vec![(
+                    Platform::Huya,
+                    Ok(vec![platforms::LookupCandidate {
+                        platform: Platform::Huya,
+                        room: "456".into(),
+                        ..Default::default()
+                    }]),
+                )],
+            })
+            .unwrap();
         app.poll_events();
         assert_eq!(app.search_next_pages, BTreeMap::from([(Platform::Huya, 3)]));
         assert_eq!(app.search_results[0].room, "456");
@@ -3555,7 +3958,10 @@ mod tests {
             }],
         );
         app.lookup_selected = Some(0);
-        assert!(!app.lookup_can_add(), "an unverified candidate cannot be saved");
+        assert!(
+            !app.lookup_can_add(),
+            "an unverified candidate cannot be saved"
+        );
         app.verification_pending = true;
         app.search_results[0].verified_at = 1;
         assert!(!app.lookup_can_add(), "verification must have completed");
@@ -3565,7 +3971,6 @@ mod tests {
         app.lookup_filter = Some(Platform::Douyin);
         assert!(!app.lookup_can_add());
     }
-
 
     #[test]
     fn an_automatic_health_result_never_overwrites_a_newer_login_flow() {
@@ -3920,6 +4325,31 @@ mod tests {
     }
 
     #[test]
+    fn session_overlay_attaches_on_owned_player_start_and_history_waits_for_media() {
+        let mut effects = SessionEffects::default();
+        assert_eq!(
+            effects.observe("current", SessionPhase::AwaitingMedia, None, true),
+            (None, false)
+        );
+        assert_eq!(
+            effects.observe("current", SessionPhase::AwaitingMedia, Some(9), true),
+            (Some(9), false)
+        );
+        assert_eq!(
+            effects.observe("current", SessionPhase::Playing, Some(9), true),
+            (None, true)
+        );
+        assert_eq!(
+            effects.observe("current", SessionPhase::Playing, Some(9), true),
+            (None, false)
+        );
+        assert_eq!(
+            effects.observe("stopped", SessionPhase::AwaitingMedia, Some(10), false),
+            (None, false)
+        );
+    }
+
+    #[test]
     fn credential_text_reader_accepts_synthetic_text_and_rejects_bad_files() {
         let directory = tempfile::tempdir().unwrap();
         let valid = directory.path().join("cookies.txt");
@@ -4068,13 +4498,29 @@ mod tests {
         let (mut app, _directory) = synthetic_context_launcher();
         app.mpv_path = "synthetic-old-selection".into();
         app.tool_setup_generation = 2;
-        for (id, original, cancelled) in [(1, "synthetic-old-selection", false), (2, "edited-draft", false), (2, "synthetic-old-selection", true)] {
+        for (id, original, cancelled) in [
+            (1, "synthetic-old-selection", false),
+            (2, "edited-draft", false),
+            (2, "synthetic-old-selection", true),
+        ] {
             app.tool_cancel.store(cancelled, Ordering::Release);
-            app.event_sender.send(Event::ToolSetup { id, tool: ToolKind::Mpv, original: original.into(),
-                result: Ok((PathBuf::from("synthetic-new-executable"), "synthetic capability report".into())) }).unwrap();
+            app.event_sender
+                .send(Event::ToolSetup {
+                    id,
+                    tool: ToolKind::Mpv,
+                    original: original.into(),
+                    result: Ok((
+                        PathBuf::from("synthetic-new-executable"),
+                        "synthetic capability report".into(),
+                    )),
+                })
+                .unwrap();
             app.poll_events();
             assert_eq!(app.mpv_path, "synthetic-old-selection");
-            assert_eq!(app.storage_pending, 0, "stale work must not queue a settings write");
+            assert_eq!(
+                app.storage_pending, 0,
+                "stale work must not queue a settings write"
+            );
         }
     }
 
@@ -4307,7 +4753,10 @@ mod tests {
         assert_eq!(app.badge_label(&other), Some("直播中"));
         assert!(!app.badge_notes.contains_key(&other_key));
         let confirmed_at = app.badge_times[&other_key];
-        for failure in [Ok(crate::room_state::RoomState::Unknown), Err("网络请求失败")] {
+        for failure in [
+            Ok(crate::room_state::RoomState::Unknown),
+            Err("网络请求失败"),
+        ] {
             app.apply_badge_result(other_key.clone(), failure);
             assert_eq!(app.badge_label(&other), Some("状态待确认"));
             assert_eq!(
@@ -4352,6 +4801,71 @@ mod tests {
             platform: Platform::Douyin,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pagination_does_not_continue_a_renamed_or_rescoped_query() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        app.search_input = "synthetic".into();
+        app.search_has_more = true;
+        app.search_all = false;
+        app.platform = Platform::Bili;
+        app.search_next_pages = BTreeMap::from([(Platform::Bili, 2)]);
+        app.search_page_query = Some((
+            crate::search::SearchQuery::from_input("synthetic"),
+            false,
+            Platform::Bili,
+        ));
+        assert!(app.search_can_load_more());
+        app.platform = Platform::Huya;
+        assert!(!app.search_can_load_more());
+        app.platform = Platform::Bili;
+        app.search_input = "other".into();
+        assert!(!app.search_can_load_more());
+    }
+
+    #[test]
+    fn all_platform_search_displays_partial_results_and_discards_cancelled_replies() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        let query = crate::search::SearchQuery::from_input("synthetic");
+        let id = app.search_generation;
+        app.searching = true;
+        app.search_batch = Some(SearchBatch {
+            cached: BTreeMap::new(),
+            fresh: BTreeMap::new(),
+        });
+        let fast = platforms::LookupCandidate {
+            platform: Platform::Bili,
+            room: "123".into(),
+            name: "synthetic fast".into(),
+            ..Default::default()
+        };
+        app.event_sender
+            .send(Event::SearchAll {
+                id,
+                query: query.clone(),
+                responses: vec![(Platform::Bili, Ok(vec![fast.clone()]))],
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(app.searching);
+        assert_eq!(app.search_results, [fast]);
+
+        let cancel = login::Cancellation::new();
+        app.search_cancel = Some(cancel.clone());
+        app.cancel_search();
+        assert!(cancel.is_cancelled());
+        let before = app.search_results.clone();
+        app.event_sender
+            .send(Event::SearchAll {
+                id,
+                query,
+                responses: vec![(Platform::Huya, Err("stale".into()))],
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(!app.searching);
+        assert_eq!(app.search_results, before);
     }
 
     #[test]
@@ -4439,11 +4953,21 @@ mod tests {
         app.search_results.push(peer.clone());
         let result = synthetic_search_candidate();
         for (id, text) in [(6, "合成主播"), (7, "旧搜索词"), (7, "合成主播")] {
-            app.event_sender.send(Event::Login { id: 3, platform: Platform::Douyin,
-                update: LoginUpdate::BrowserRows { search_id: id, search_text: text.into(), rows: vec![result.clone()] }
-            }).unwrap();
+            app.event_sender
+                .send(Event::Login {
+                    id: 3,
+                    platform: Platform::Douyin,
+                    update: LoginUpdate::BrowserRows {
+                        search_id: id,
+                        search_text: text.into(),
+                        rows: vec![result.clone()],
+                    },
+                })
+                .unwrap();
             app.poll_events();
-            if id != 7 || text != "合成主播" { assert_eq!(app.search_results, [peer.clone()]); }
+            if id != 7 || text != "合成主播" {
+                assert_eq!(app.search_results, [peer.clone()]);
+            }
         }
         assert_eq!(app.search_results, [peer, result]);
         assert!(!app.search_refresh_after_login);
@@ -4462,7 +4986,7 @@ mod tests {
         std::fs::write(douyin.join("Preferences"), "synthetic").unwrap();
         let context = egui::Context::default();
         let mut app = Launcher::from_context(&context, store);
-        app.send_store(StoreAction::ClearBrowserProfiles(Platform::Douyin));
+        app.send_store(StoreAction::AccountLogout(Platform::Douyin));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while app.storage_pending > 0 && std::time::Instant::now() < deadline {
             app.poll_events();
@@ -4540,8 +5064,12 @@ mod tests {
             StoreAction::SaveEnhancement(Enhancement::High),
         ] {
             actions.send(action).unwrap();
-            let Event::Storage { message, .. } = replies.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
-            else { panic!("missing settings reply") };
+            let Event::Storage { message, .. } = replies
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("missing settings reply")
+            };
             assert!(message.is_ok(), "{message:?}");
         }
         let saved = Store::open(root).unwrap();

@@ -108,10 +108,8 @@ impl Driver {
         }
         self.pixels_per_point = ctx.pixels_per_point();
         if self.started.elapsed() > TOTAL_TIMEOUT {
-            self.failures.push(format!(
-                "整轮截图超过 {} 秒未完成",
-                TOTAL_TIMEOUT.as_secs()
-            ));
+            self.failures
+                .push(format!("整轮截图超过 {} 秒未完成", TOTAL_TIMEOUT.as_secs()));
             self.finish(ctx);
             return;
         }
@@ -213,7 +211,8 @@ impl Driver {
         }
         self.finished = true;
         if let Err(error) = self.write_report() {
-            self.failures.push(format!("capture.json 写入失败：{error}"));
+            self.failures
+                .push(format!("capture.json 写入失败：{error}"));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -282,7 +281,9 @@ fn push_unique(pages: &mut Vec<String>, page: &str) {
 
 fn write_png(path: &Path, image: &egui::ColorImage) -> std::io::Result<()> {
     use image::ImageEncoder;
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = std::fs::File::create(path)?;
     let bytes: Vec<u8> = image
         .pixels

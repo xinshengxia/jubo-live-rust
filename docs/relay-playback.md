@@ -27,8 +27,10 @@ a real player window, contacts a live platform or reads real user data.
   early and the ninth socket was served instead of rejected.
 - The relay forwards complete FLV tags only; a truncated upstream tag is dropped
   with that upstream response, never spliced into the next one.
-  `flv::ReconnectTimeline` rebases upstream clocks that restart at zero and
-  drops only the overlap seen after a reconnect (per audio/video track).
+  `flv::ReconnectTimeline` rebases upstream clocks that restart at zero or rewind
+  by more than 10 s, even when the new source starts above zero. Short overlap
+  is discarded per track. A continuous response without advancing forwarded
+  media timestamps for 12 s is re-opened under the normal retry budget.
 - In-response timeline discontinuities are rebased too. A live CDN can drop its
   own queued data and resume at the live edge inside one HTTP response (measured:
   +114.5 s audio+video jump with `upstream_attempts=1`, `reconnects=0`);
@@ -42,7 +44,8 @@ a real player window, contacts a live platform or reads real user data.
   clears earlier failures only after forwarding at least 24 non-codec media
   tags, 8 KiB of media payload and 1 s of timestamp advancement on an audio or
   video track. A 200 response, FLV/script/codec headers or static/tiny media do
-  not count as recovery. Every reconnect still waits `retry_delay` (at least
+  not count as recovery. Recovery counters commit after a successful downstream
+  write. Every reconnect still waits `retry_delay` (at least
   5 ms even when a fixture requests zero); the production default is 1 s for a
   failed attempt. A segment that ended after forwarding stable media is a normal
   CDN boundary instead of a failure, so it only waits
@@ -62,6 +65,11 @@ a real player window, contacts a live platform or reads real user data.
   refresh gate also applies its own single-flight/cooldown. A network/unknown
   error is not silently classified as offline. The player disconnect is checked
   during waits.
+- A relay allows at most eight concurrent resolver jobs including calls whose
+  player has disconnected. Waiters have a 35 s deadline and send cancellation
+  to the resolver. Blocking platform calls retain their permits until they end.
+  Room resolution coalesces concurrent successful lookups and respects cached
+  authoritative wait deadlines across player reconnects.
 - Production media redirects are followed for at most five hops. Every target
   must independently pass the syntax/literal-address policy, the bounded DNS
   lookup, the public/TUN-address filter and pinned address selection with normal
@@ -119,19 +127,16 @@ a real player window, contacts a live platform or reads real user data.
 
 ## Known limitations / TODO
 
-- Post-launch relay failure cannot be surfaced through `LaunchOutcome` (the GUI
-  contract has no status channel); the supervisor only reaps the children. A
-  user-visible "relay died while playing" indicator would need an API change.
-- The immediate `READY` check is best effort, followed by the acknowledged
-  registration round trip. Failure before that acknowledgement fails launch and
-  cleans up both children. A relay failure after a successful registration still
-  needs a separate user-visible status channel.
-- mpv title/relay OSD: the original launcher's Lua helpers
-  (`assets/lua/live-title.lua`, `live-resync.lua`) are loaded when the packaged
-  assets exist next to the executable; base/media title hints and relay state
-  (ONLINE / RECONNECTING / OFFLINE / REPLAY-UNAVAILABLE) are written per session.
-  Room-state hints for direct Bili playback, bitrate and anchor hints are not
-  wired yet.
+- The session workbench reports a relay process exit and distinguishes a started
+  player from confirmed playback. mpv reports `playback-restart` through its
+  packaged Lua metrics. PotPlayer uses its available native state and playback
+  position. When these signals are unavailable, the session continues to display
+  that the player process has started.
+- PotPlayer window titles use the room title and any bitrate already returned by
+  the platform. The workbench shows resolution, frame rate, codec and bitrate
+  reported by the media connection. Starting playback requires no separate title
+  probe. mpv's packaged Lua scripts update its window title and relay messages as
+  observations arrive.
 - Real mpv/PotPlayer launches and live platforms are outside this offline
   document; see docs/validation.md for the recorded production acceptance.
 - Independent process-handle supervision is currently implemented for Windows;

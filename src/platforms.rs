@@ -19,11 +19,12 @@ use std::{
     collections::{BTreeMap, HashSet},
     hash::{Hash, Hasher},
     io::Read,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, mpsc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -46,7 +47,10 @@ pub trait CookieSource: Send + Sync {
     /// External tools need the original cookie scopes, not a global Cookie
     /// header. A source without that metadata must fail rather than silently
     /// downgrade an authenticated resolve to an anonymous external request.
-    fn temporary_cookie_file(&self, _platform: Platform) -> Result<Option<crate::auth::TemporaryCookieFile>> {
+    fn temporary_cookie_file(
+        &self,
+        _platform: Platform,
+    ) -> Result<Option<crate::auth::TemporaryCookieFile>> {
         bail!("此凭据来源不支持保留作用域的外部解析，请使用原生取流或重新登录")
     }
 }
@@ -55,7 +59,10 @@ impl CookieSource for CookieVault {
     fn header_for_url(&self, platform: Platform, url: &str) -> Result<Option<String>> {
         CookieVault::header_for_url(self, platform, url)
     }
-    fn temporary_cookie_file(&self, platform: Platform) -> Result<Option<crate::auth::TemporaryCookieFile>> {
+    fn temporary_cookie_file(
+        &self,
+        platform: Platform,
+    ) -> Result<Option<crate::auth::TemporaryCookieFile>> {
         CookieVault::temporary_cookie_file(self, platform)
     }
 }
@@ -124,7 +131,9 @@ pub fn search_authenticated_page(
     vault: &CookieVault,
     page: u32,
 ) -> Result<Vec<LookupCandidate>> {
-    with_authenticated_session(platform, vault, || search_page_with_cookie(platform, keyword, None, page))
+    with_authenticated_session(platform, vault, || {
+        search_page_with_cookie(platform, keyword, None, page)
+    })
 }
 
 pub fn verify_authenticated(
@@ -319,14 +328,12 @@ pub fn candidate_live_status(platform: Platform, row: &Value) -> Option<String> 
                 _ => return None,
             },
         },
-        Platform::Douyu => {
-            match number(&["show_status", "isLive", "roomStatus"]) {
-                Some(1) => "live",
-                Some(0 | 2) if number(&["videoLoop"]) == Some(1) => "replay",
-                Some(0 | 2) => "offline",
-                _ => return None,
-            }
-        }
+        Platform::Douyu => match number(&["show_status", "isLive", "roomStatus"]) {
+            Some(1) => "live",
+            Some(0 | 2) if number(&["videoLoop"]) == Some(1) => "replay",
+            Some(0 | 2) => "offline",
+            _ => return None,
+        },
         Platform::Douyin => match number(&["live_status", "status"]) {
             Some(2) => "live",
             Some(4) => "offline",
@@ -487,13 +494,26 @@ pub fn huya_page_replay(page: &str) -> bool {
 pub(crate) fn huya_page_state(page: &str) -> crate::room_state::RoomState {
     use crate::room_state::RoomState;
     static CLASS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?is)<[a-z][a-z0-9:-]*\b[^<>]*?\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+        regex::Regex::new(r#"(?is)<[a-z][a-z0-9:-]*\b[^<>]*?\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+            .unwrap()
     });
     for found in CLASS.captures_iter(page) {
-        for class in found.get(1).or_else(|| found.get(2)).unwrap().as_str().split_ascii_whitespace() {
-            if class.eq_ignore_ascii_case("liveStatus-replay") { return RoomState::Replay; }
-            if class.eq_ignore_ascii_case("liveStatus-off") { return RoomState::Offline; }
-            if class.eq_ignore_ascii_case("liveStatus-on") { return RoomState::Unknown; }
+        for class in found
+            .get(1)
+            .or_else(|| found.get(2))
+            .unwrap()
+            .as_str()
+            .split_ascii_whitespace()
+        {
+            if class.eq_ignore_ascii_case("liveStatus-replay") {
+                return RoomState::Replay;
+            }
+            if class.eq_ignore_ascii_case("liveStatus-off") {
+                return RoomState::Offline;
+            }
+            if class.eq_ignore_ascii_case("liveStatus-on") {
+                return RoomState::Unknown;
+            }
         }
     }
     RoomState::Unknown
@@ -688,7 +708,10 @@ fn safe_media_host_name(host: &str) -> String {
 /// launcher could still play them.
 pub(crate) fn media_host_is_known_family(host: &str) -> bool {
     let host = safe_media_host_name(host);
-    !host.is_empty() && MEDIA_HOST_FAMILIES.iter().any(|domain| suffix(&host, domain))
+    !host.is_empty()
+        && MEDIA_HOST_FAMILIES
+            .iter()
+            .any(|domain| suffix(&host, domain))
 }
 
 fn media_host_is_reserved(host: &str) -> bool {
@@ -698,15 +721,13 @@ fn media_host_is_reserved(host: &str) -> bool {
 
 /// Bounded system lookup for the initial-address public-answer check.
 fn system_media_dns(host: &str) -> Option<Vec<IpAddr>> {
-    let name = host.to_owned();
-    let (sender, receiver) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let result = (name.as_str(), 0u16)
-            .to_socket_addrs()
-            .map(|answers| answers.map(|answer| answer.ip()).collect::<Vec<IpAddr>>());
-        let _ = sender.send(result);
-    });
-    receiver.recv_timeout(Duration::from_secs(4)).ok()?.ok()
+    Some(
+        crate::network::resolve_addresses(host, 0, Duration::from_secs(4))
+            .ok()?
+            .into_iter()
+            .map(|address| address.ip())
+            .collect(),
+    )
 }
 
 /// Full initial-address policy: syntax plus a public-answer check for hosts that
@@ -909,32 +930,34 @@ fn endpoint_host(url: &Url) -> Result<&str> {
 /// Pinned-address client: resolve once, check every answer, then dial exactly
 /// those addresses. no_proxy keeps requests off HTTP proxy environment settings.
 pub(crate) fn endpoint_client(url: &Url) -> Result<Client> {
+    endpoint_client_with_deadline(url, None)
+}
+
+fn endpoint_client_with_deadline(url: &Url, deadline: Option<Instant>) -> Result<Client> {
     let host = endpoint_host(url)?;
+    let remaining = |normal: Duration| {
+        deadline.map_or(normal, |at| {
+            normal.min(at.saturating_duration_since(Instant::now()))
+        })
+    };
     // Pin the same public addresses that were checked; do not validate one DNS answer
     // and let the HTTP client silently resolve a different one.
-    let owned_host = host.to_owned();
-    let (send, receive) = mpsc::channel();
-    thread::spawn(move || {
-        let result = (owned_host.as_str(), 443)
-            .to_socket_addrs()
-            .map(|addresses| addresses.collect::<Vec<_>>());
-        let _ = send.send(result);
-    });
-    let addresses: Vec<SocketAddr> = receive
-        .recv_timeout(Duration::from_secs(4))
-        .map_err(|_| AdapterError::Transport)?
-        .map_err(|_| AdapterError::Transport)?
-        .into_iter()
-        .filter(|address| is_public(address.ip()) || is_proxy_fake_ip(address.ip()))
-        .filter(|address| host != "live.douyin.com" || address.is_ipv4())
-        .collect();
+    let addresses: Vec<SocketAddr> =
+        crate::network::resolve_addresses(host, 443, remaining(Duration::from_secs(4)))
+            .map_err(|_| AdapterError::Transport)?
+            .into_iter()
+            .filter(|address| is_public(address.ip()) || is_proxy_fake_ip(address.ip()))
+            .filter(|address| host != "live.douyin.com" || address.is_ipv4())
+            .collect();
     ensure!(!addresses.is_empty(), "平台域名没有可用的公网地址");
+    let timeout = remaining(Duration::from_secs(12));
+    ensure!(!timeout.is_zero(), "平台请求预算已用完");
     Client::builder()
         .no_proxy()
         .user_agent(USER_AGENT)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
         .build()
@@ -1423,9 +1446,8 @@ fn normalize_proxy_address(value: &str) -> Option<String> {
 /// fixed endpoint host allowlist still bounds every request.
 fn endpoint_client_system_proxy(url: &Url) -> Result<Client> {
     let host = endpoint_host(url)?;
-    let address = windows_proxy_for(host).ok_or_else(|| -> anyhow::Error {
-        DouyinPathUnavailable.into()
-    })?;
+    let address =
+        windows_proxy_for(host).ok_or_else(|| -> anyhow::Error { DouyinPathUnavailable.into() })?;
     let proxy = reqwest::Proxy::all(&address).map_err(|_| AdapterError::Transport)?;
     Client::builder()
         .user_agent(USER_AGENT)
@@ -1776,7 +1798,8 @@ fn douyin_cached_page(room: &str, credential: u64, now_ms: u64) -> Option<String
     let mut cache = DOUYIN_ROOM_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    cache.retain(|(_, entry)| now_ms.saturating_sub(entry.cached_at_ms) <= DOUYIN_ROOM_CACHE_TTL_MS);
+    cache
+        .retain(|(_, entry)| now_ms.saturating_sub(entry.cached_at_ms) <= DOUYIN_ROOM_CACHE_TTL_MS);
     cache
         .iter()
         .find(|(key, entry)| key == room && entry.credential == credential)
@@ -1839,8 +1862,14 @@ fn douyin_room_page_fresh_with(
     let deadline = Instant::now() + DOUYIN_PAGE_DEADLINE;
     let mut failures: Vec<DouyinPageFailure> = Vec::new();
     let needs_proxy = DOUYIN_NEEDS_PROXY.load(Ordering::Acquire);
-    if let Some(page) = douyin_read_routes(transport, room, cookie, needs_proxy, deadline, &mut failures)
-    {
+    if let Some(page) = douyin_read_routes(
+        transport,
+        room,
+        cookie,
+        needs_proxy,
+        deadline,
+        &mut failures,
+    ) {
         douyin_note_page_ok();
         return Ok(page);
     }
@@ -1858,13 +1887,13 @@ fn douyin_room_page_fresh_with(
             "douyin room page returned an empty roomStore shell; retrying once after a short pause",
         );
         let jitter_ms = u64::from(
-            room.bytes()
-                .fold(0u32, |sum, byte| {
-                    sum.wrapping_mul(31).wrapping_add(u32::from(byte))
-                })
-                % 200,
+            room.bytes().fold(0u32, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u32::from(byte))
+            }) % 200,
         );
-        thread::sleep(Duration::from_millis(DOUYIN_PAGE_SHELL_RETRY_MS + jitter_ms));
+        thread::sleep(Duration::from_millis(
+            DOUYIN_PAGE_SHELL_RETRY_MS + jitter_ms,
+        ));
         let retry_needs_proxy = DOUYIN_NEEDS_PROXY.load(Ordering::Acquire);
         let mut retry_failures: Vec<DouyinPageFailure> = Vec::new();
         if let Some(page) = douyin_read_routes(
@@ -2019,8 +2048,17 @@ fn reset_douyin_fetch_state_for_test() {
 }
 
 pub(crate) fn get(url: Url, referer: &str, cookie: Option<&str>) -> Result<String> {
+    get_with_deadline(url, referer, cookie, None)
+}
+
+fn get_with_deadline(
+    url: Url,
+    referer: &str,
+    cookie: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<String> {
     let request_cookie = cookie_for_request(&url, cookie)?;
-    let client = endpoint_client(&url)?;
+    let client = endpoint_client_with_deadline(&url, deadline)?;
     let mut request = client.get(url).header("Referer", referer);
     if let Some(cookie) = request_cookie {
         request = request.header("Cookie", cookie);
@@ -2167,7 +2205,8 @@ pub fn resolve_with_hints(
                     )
                 ) && settings.yt_dlp.is_some() =>
             {
-                resolve_ytdlp(target, settings, cookie).map(|stream| (stream, StreamHints::default()))
+                resolve_ytdlp(target, settings, cookie)
+                    .map(|stream| (stream, StreamHints::default()))
             }
             Err(error) => Err(error),
         },
@@ -2311,55 +2350,94 @@ pub fn huya_title_from_json(root: &Value) -> Option<String> {
     join_title(nick, name)
 }
 
-fn bili_playback_titles(room: &str, cookie: Option<&str>) -> (Option<String>, Option<String>) {
+fn title_json(url: Url, referer: &str, deadline: Instant) -> Option<Value> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let body = get_with_deadline(url, referer, None, Some(deadline)).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+fn bili_playback_titles(room: &str, deadline: Instant) -> (Option<String>, Option<String>) {
     let info = endpoint(
         "https://api.live.bilibili.com/room/v1/Room/get_info",
         &[("room_id", room.into())],
     )
     .ok()
-    .and_then(|url| json_get_with_cookie(url, "https://live.bilibili.com/", cookie).ok());
+    .and_then(|url| title_json(url, "https://live.bilibili.com/", deadline));
     let anchor = endpoint(
         "https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room",
         &[("roomid", room.into())],
     )
     .ok()
-    .and_then(|url| json_get_with_cookie(url, "https://live.bilibili.com/", cookie).ok());
+    .and_then(|url| title_json(url, "https://live.bilibili.com/", deadline));
     (
         anchor.as_ref().and_then(bili_anchor_from_info),
         info.as_ref().and_then(bili_title_from_info),
     )
 }
 
-fn huya_playback_titles(room: &str) -> (Option<String>, Option<String>) {
+fn huya_playback_titles(room: &str, deadline: Instant) -> (Option<String>, Option<String>) {
     // Huya alias rooms (e.g. a16789 / clkimmy) are not accepted by the profile
     // API. Resolve the public alias page to its numeric profileRoom first so the
     // title still starts with the anchor instead of the generic "虎牙直播".
     let numeric = if room.bytes().all(|byte| byte.is_ascii_digit()) {
         room.to_owned()
     } else {
-        match huya_alias_room(room) {
-            Ok(numeric) => numeric,
-            Err(_) => return (None, None),
-        }
+        let Some(numeric) = Url::parse(&format!("https://www.huya.com/{room}"))
+            .ok()
+            .and_then(|url| {
+                get_with_deadline(url, "https://www.huya.com/", None, Some(deadline)).ok()
+            })
+            .and_then(|page| extract_huya_profile_room(&page))
+        else {
+            return (None, None);
+        };
+        numeric
     };
     let Some(root) = Url::parse(&format!(
         "https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid={numeric}"
     ))
     .ok()
-    .and_then(|url| json_get(url, "https://www.huya.com/").ok()) else {
+    .and_then(|url| title_json(url, "https://www.huya.com/", deadline)) else {
         return (None, None);
     };
     huya_title_parts_from_json(&root)
 }
 
-fn douyu_playback_titles(room: &str) -> (Option<String>, Option<String>) {
+fn douyu_playback_titles(room: &str, deadline: Instant) -> (Option<String>, Option<String>) {
     let Some(root) = Url::parse(&format!("https://www.douyu.com/betard/{room}"))
         .ok()
-        .and_then(|url| json_get(url, "https://www.douyu.com/").ok())
+        .and_then(|url| title_json(url, "https://www.douyu.com/", deadline))
     else {
         return (None, None);
     };
     douyu_title_parts_from_json(&root)
+}
+
+/// On-demand enrichment after opening a player. Never on the media resolver's
+/// critical path or a relay reconnect. Short-lived results belong to the caller.
+pub(crate) fn playback_title_hints(target: &Target, vault: Option<&CookieVault>) -> StreamHints {
+    let read = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (anchor, room_title) = match target.platform {
+            Platform::Bili => bili_playback_titles(&target.room, deadline),
+            Platform::Huya => huya_playback_titles(&target.room, deadline),
+            Platform::Douyu => douyu_playback_titles(&target.room, deadline),
+            Platform::Douyin => (None, None),
+        };
+        Ok(StreamHints {
+            anchor,
+            room_title,
+            bitrate_kbps: None,
+        })
+    };
+    match vault {
+        Some(vault) if target.platform == Platform::Bili => {
+            with_authenticated_session(target.platform, vault, read).unwrap_or_default()
+        }
+        _ => read().unwrap_or_default(),
+    }
 }
 
 fn resolve_bili(target: &Target, cookie: Option<&str>) -> Result<(ResolvedStream, StreamHints)> {
@@ -2388,8 +2466,8 @@ fn resolve_bili(target: &Target, cookie: Option<&str>) -> Result<(ResolvedStream
         Quality::High => "400",
         Quality::Low => "250",
     };
-    // Fetch the display title before the play-info request consumes the room string.
-    let (anchor, room_title) = bili_playback_titles(&room, cookie);
+    let anchor = clean_title(&str_field(&init["data"], "uname"));
+    let room_title = clean_title(&str_field(&init["data"], "title"));
     let title = join_title(anchor.clone(), room_title.clone())
         .unwrap_or_else(|| format!("B站 · {}", target.room));
     let data = json_get_with_cookie(
@@ -2480,12 +2558,18 @@ fn resolver_cookie_file(cookie: Option<&str>) -> Result<Option<crate::auth::Temp
     match source {
         Some((Platform::Bili, source)) => source.temporary_cookie_file(Platform::Bili),
         Some(_) => bail!("外部B站解析不接受其他平台的登录态"),
-        None => cookie.map(|header| crate::auth::TemporaryCookieFile::from_header(Platform::Bili, header))
-            .transpose().map(Option::flatten),
+        None => cookie
+            .map(|header| crate::auth::TemporaryCookieFile::from_header(Platform::Bili, header))
+            .transpose()
+            .map(Option::flatten),
     }
 }
 
-fn ytdlp_command(binary: &std::path::Path, target: &Target, cookie_path: Option<&std::path::Path>) -> Command {
+fn ytdlp_command(
+    binary: &std::path::Path,
+    target: &Target,
+    cookie_path: Option<&std::path::Path>,
+) -> Command {
     let room_url = format!("https://live.bilibili.com/{}", target.room);
     let tiers = match target.quality {
         Quality::Best => ["source", "blue_ray", "ultra_high_res"],
@@ -2498,7 +2582,10 @@ fn ytdlp_command(binary: &std::path::Path, target: &Target, cookie_path: Option<
             selectors.push(format!("best[format_id^={tier}]{suffix}"));
         }
     }
-    let format = format!("{}/best[ext=flv][vcodec^=avc]/best[ext=flv]/best", selectors.join("/"));
+    let format = format!(
+        "{}/best[ext=flv][vcodec^=avc]/best[ext=flv]/best",
+        selectors.join("/")
+    );
     let mut command = Command::new(binary);
     command
         .args([
@@ -2528,14 +2615,22 @@ fn ytdlp_command(binary: &std::path::Path, target: &Target, cookie_path: Option<
     command
 }
 
-fn resolve_ytdlp(target: &Target, settings: &Settings, cookie: Option<&str>) -> Result<ResolvedStream> {
-    let binary = settings.yt_dlp.as_ref().ok_or_else(|| anyhow!("未设置 yt-dlp 路径"))?;
+fn resolve_ytdlp(
+    target: &Target,
+    settings: &Settings,
+    cookie: Option<&str>,
+) -> Result<ResolvedStream> {
+    let binary = settings
+        .yt_dlp
+        .as_ref()
+        .ok_or_else(|| anyhow!("未设置 yt-dlp 路径"))?;
     // This guard is created before the child so every exit path reaps the child
     // first and then removes the jar. Only its random filename reaches argv.
     let cookies = resolver_cookie_file(cookie)?;
     let mut command = ytdlp_command(binary, target, cookies.as_ref().map(|jar| jar.path()));
     let mut child = ResolverChild(command.spawn().context("无法启动指定的 yt-dlp")?);
-    let stdout = child.0
+    let stdout = child
+        .0
         .stdout
         .take()
         .ok_or_else(|| anyhow!("yt-dlp 输出不可用"))?;
@@ -2595,8 +2690,12 @@ const HUYA_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
     let url = Url::parse(&format!("https://www.huya.com/{}", target.room))?;
     let page = get(url, "https://www.huya.com/", None)?;
-    let candidates = match parse_huya_candidates(&page, &target.quality, epoch_millis(), 12_345_678)
-    {
+    let (candidates, hints) = match parse_huya_candidates_with_hints(
+        &page,
+        &target.quality,
+        epoch_millis(),
+        12_345_678,
+    ) {
         Ok(candidates) => candidates,
         Err(error) => {
             // A page that explicitly announces a replay is not "offline": report a
@@ -2619,7 +2718,8 @@ fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
             failures.push("探测时间预算已用完".into());
             break;
         }
-        match crate::relay::probe_media_stream(candidate) {
+        let budget = probe_deadline.saturating_duration_since(Instant::now());
+        match crate::relay::probe_media_stream_with_timeout(candidate, budget) {
             Ok(()) => {
                 chosen = Some(candidate.clone());
                 break;
@@ -2641,7 +2741,7 @@ fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
             }
         }
     }
-    let mut result = match chosen {
+    let result = match chosen {
         Some(result) => result,
         None => {
             if huya_page_replay(&page) {
@@ -2653,20 +2753,7 @@ fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
             ));
         }
     };
-    let (anchor, room_title) = huya_playback_titles(&target.room);
-    if let Some(title) = join_title(anchor.clone(), room_title.clone()) {
-        result.title = title;
-    }
-    Ok((
-        result,
-        StreamHints {
-            anchor,
-            room_title,
-            // Huya streams carry demux-bitrate inside mpv, so the legacy launcher
-            // never wrote a bitrate hint for this platform.
-            bitrate_kbps: None,
-        },
-    ))
+    Ok((result, hints))
 }
 fn extract_object(text: &str, start: usize) -> Option<&str> {
     let bytes = text.as_bytes();
@@ -2724,6 +2811,15 @@ pub fn parse_huya_candidates(
     timestamp_ms: u64,
     uid: u64,
 ) -> Result<Vec<ResolvedStream>> {
+    Ok(parse_huya_candidates_with_hints(page, quality, timestamp_ms, uid)?.0)
+}
+
+fn parse_huya_candidates_with_hints(
+    page: &str,
+    quality: &Quality,
+    timestamp_ms: u64,
+    uid: u64,
+) -> Result<(Vec<ResolvedStream>, StreamHints)> {
     let config = page
         .find("hyPlayerConfig")
         .ok_or(AdapterError::InvalidResponse(
@@ -2778,9 +2874,11 @@ pub fn parse_huya_candidates(
     entries.sort_by_key(|entry| !str_field(entry, "sFlvUrl").contains("hs."));
     let mut candidates = Vec::new();
     let mut last_error = None;
+    let (anchor, room_title) = huya_title_parts_from_json(&first["gameLiveInfo"]);
+    let title = join_title(anchor.clone(), room_title.clone()).unwrap_or_else(|| "虎牙直播".into());
     for entry in entries {
         match huya_signed_url(entry, bitrate, timestamp_ms, uid)
-            .and_then(|url| stream(url, "虎牙直播".into(), "https://www.huya.com/"))
+            .and_then(|url| stream(url, title.clone(), "https://www.huya.com/"))
         {
             Ok(candidate) => candidates.push(candidate),
             // Keep the concrete rejection (for example an unlisted CDN family)
@@ -2793,7 +2891,14 @@ pub fn parse_huya_candidates(
             AdapterError::InvalidResponse("虎牙没有可用的 FLV 地址或签名参数").into()
         }));
     }
-    Ok(candidates)
+    Ok((
+        candidates,
+        StreamHints {
+            anchor,
+            room_title,
+            bitrate_kbps: None,
+        },
+    ))
 }
 
 pub fn huya_signed_url(entry: &Value, bitrate: u64, timestamp_ms: u64, uid: u64) -> Result<String> {
@@ -2903,6 +3008,35 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
     .1
 }
 
+fn douyu_unavailable(state: crate::room_state::RoomState) -> AdapterError {
+    use crate::room_state::RoomState;
+    match state {
+        RoomState::Replay => AdapterError::ReplayUnavailable,
+        RoomState::Offline => AdapterError::Offline,
+        RoomState::Live => AdapterError::InvalidResponse("斗鱼直播中，但当前线路未返回可用视频"),
+        RoomState::Unknown => AdapterError::InvalidResponse("斗鱼取流不可用，房态待确认"),
+    }
+}
+
+#[test]
+fn douyu_unavailable_only_classifies_confirmed_room_states_as_terminal() {
+    use crate::room_state::RoomState;
+    assert!(matches!(
+        douyu_unavailable(RoomState::Offline),
+        AdapterError::Offline
+    ));
+    assert!(matches!(
+        douyu_unavailable(RoomState::Replay),
+        AdapterError::ReplayUnavailable
+    ));
+    for state in [RoomState::Live, RoomState::Unknown] {
+        assert!(matches!(
+            douyu_unavailable(state),
+            AdapterError::InvalidResponse(_)
+        ));
+    }
+}
+
 fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
     let did = "10000000000000000000000000001501"; // Synthetic anonymous protocol value, not a device identifier.
     let encryption = public_json_get(
@@ -2942,13 +3076,12 @@ fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
     ))?;
     // Only used on the failure path: one official read decides whether the room is
     // a looping recording instead of an offline room.
-    let replay_room = || -> bool {
+    let room_state = || -> crate::room_state::RoomState {
         Url::parse(&format!("https://www.douyu.com/betard/{}", target.room))
             .ok()
             .and_then(|url| public_json_get(url, "https://www.douyu.com/").ok())
-            .is_some_and(|root| {
-                let (show_status, video_loop) = douyu_room_flags(&root);
-                douyu_replay_from_flags(show_status, video_loop)
+            .map_or(crate::room_state::RoomState::Unknown, |root| {
+                crate::room_state::parse_douyu(&root).state
             })
     };
     let fetch = |rate: i64| -> Result<Value> {
@@ -2971,12 +3104,7 @@ fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
         )?;
         match int_field(&root, "error") {
             Some(0) => Ok(root["data"].clone()),
-            Some(102) | Some(104) => {
-                if replay_room() {
-                    return Err(AdapterError::ReplayUnavailable.into());
-                }
-                Err(AdapterError::Offline.into())
-            }
+            Some(102) | Some(104) => Err(douyu_unavailable(room_state()).into()),
             _ => Err(AdapterError::InvalidResponse("斗鱼取流失败，可能需要登录或网页验证").into()),
         }
     };
@@ -2992,12 +3120,10 @@ fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
     let base = str_field(&play, "rtmp_url");
     let path = str_field(&play, "rtmp_live");
     if base.is_empty() || path.is_empty() {
-        if replay_room() {
-            return Err(AdapterError::ReplayUnavailable.into());
-        }
-        bail!("斗鱼没有返回直播流，房间可能未开播");
+        return Err(douyu_unavailable(room_state()).into());
     }
-    let (anchor, room_title) = douyu_playback_titles(&target.room);
+    let anchor = clean_title(&str_field(&play, "nickname"));
+    let room_title = clean_title(&str_field(&play, "room_name"));
     let title = join_title(anchor.clone(), room_title.clone())
         .unwrap_or_else(|| format!("斗鱼 · {}", target.room));
     let stream = stream(
@@ -3182,19 +3308,16 @@ pub fn parse_douyin_page_with_hints(
                 .map(|urls| {
                     urls.iter()
                         .filter_map(|(key, value)| {
-                            value.as_str().map(|address| {
-                                (key.to_ascii_uppercase(), address.to_owned())
-                            })
+                            value
+                                .as_str()
+                                .map(|address| (key.to_ascii_uppercase(), address.to_owned()))
                         })
                         .collect()
                 })
                 .unwrap_or_default();
             let mut last_error = None;
             for name in order {
-                if let Some((_, address)) = flv_addresses
-                    .iter()
-                    .find(|(key, _)| key == name)
-                {
+                if let Some((_, address)) = flv_addresses.iter().find(|(key, _)| key == name) {
                     match stream(
                         address.clone(),
                         stream_title.clone(),
@@ -3971,7 +4094,7 @@ struct DouyinPageRoom {
 /// legacy launcher's account-alias path even when the anchor is offline: the
 /// page SSR still carries the room object, and reflow then yields the web_rid.
 fn douyin_page_room(page: &str, sec: &str) -> Option<DouyinPageRoom> {
-    let mut fallback = DouyinPageRoom {
+    let fallback = DouyinPageRoom {
         session: extract_douyin_session_room(page),
         web_rid: extract_douyin_web_rid(page),
     };
@@ -4097,8 +4220,10 @@ pub fn verify_candidate(
 ) -> Result<LookupCandidate> {
     if candidate.provider == "input" && !candidate.room.is_empty() {
         let canonical = platform_room_page(candidate.platform, &candidate.room);
-        ensure!(candidate.profile_url.is_none() || candidate.profile_url == canonical,
-            "输入候选的官方直播间地址与房间号不一致");
+        ensure!(
+            candidate.profile_url.is_none() || candidate.profile_url == canonical,
+            "输入候选的官方直播间地址与房间号不一致"
+        );
         if candidate.platform == Platform::Douyin {
             // Direct room links use the same gated reader as playback so shell
             // pages are retried once and a risk-control cooldown is respected.
@@ -4112,11 +4237,17 @@ pub fn verify_candidate(
             if candidate.platform == Platform::Bili {
                 return verify_bili_account(candidate);
             }
-            let owner = candidate.account_id.as_deref().and_then(valid_room)
+            let owner = candidate
+                .account_id
+                .as_deref()
+                .and_then(valid_room)
                 .context("候选缺少稳定账号标识，请提供官方房间链接")?;
             let rows = search(candidate.platform, &candidate.name)?;
-            let matched = rows.iter().find(|row| row.account_id.as_deref() == Some(&owner)
-                && valid_room(&row.room).is_some())
+            let matched = rows
+                .iter()
+                .find(|row| {
+                    row.account_id.as_deref() == Some(&owner) && valid_room(&row.room).is_some()
+                })
                 .context("平台搜索尚未返回该账号关联的数字房间，可稍后重试")?;
             let mut resolved = candidate.clone();
             resolved.room = matched.room.clone();
@@ -4262,15 +4393,25 @@ pub fn verify_candidate(
 /// explicit UID before the normal room verifier and then check the room owner;
 /// a similarly named account is never sufficient evidence for binding a room.
 fn verify_bili_account(candidate: &LookupCandidate) -> Result<LookupCandidate> {
-    let uid = candidate.account_id.as_deref()
+    let uid = candidate
+        .account_id
+        .as_deref()
         .filter(|uid| !uid.is_empty() && uid.len() <= 24 && uid.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| anyhow!("B站候选缺少有效 UID，请提供官方账号主页或 uid:数字"))?;
     ensure!(uid != "0", "B站 UID 必须大于零");
     let profile = format!("https://space.bilibili.com/{uid}");
-    ensure!(candidate.profile_url.as_deref().is_none_or(|url| url == profile),
-        "B站账号主页与 UID 不一致，未关联直播间");
+    ensure!(
+        candidate
+            .profile_url
+            .as_deref()
+            .is_none_or(|url| url == profile),
+        "B站账号主页与 UID 不一致，未关联直播间"
+    );
     let root = json_get(
-        endpoint("https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld", &[("mid", uid.into())])?,
+        endpoint(
+            "https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld",
+            &[("mid", uid.into())],
+        )?,
         "https://live.bilibili.com/",
     )?;
     let room = bili_account_room(&root)?;
@@ -4281,7 +4422,10 @@ fn verify_bili_account(candidate: &LookupCandidate) -> Result<LookupCandidate> {
 }
 
 fn bili_account_room(root: &Value) -> Result<String> {
-    ensure!(int_field(root, "code") == Some(0), "B站账号查询受阻，已保留账号线索");
+    ensure!(
+        int_field(root, "code") == Some(0),
+        "B站账号查询受阻，已保留账号线索"
+    );
     numeric(str_field(&root["data"], "roomid"))
         .filter(|room| room != "0")
         .ok_or_else(|| anyhow!("已保留B站账号，平台暂未返回数字直播间"))
@@ -4292,15 +4436,24 @@ fn bili_account_room(root: &Value) -> Result<String> {
 fn bili_room_identity(candidate: &LookupCandidate, root: &Value) -> Result<(String, String)> {
     ensure!(int_field(root, "code") == Some(0), "B站未确认此房间");
     let data = &root["data"];
-    let canonical = numeric(str_field(data, "room_id")).filter(|room| room != "0")
+    let canonical = numeric(str_field(data, "room_id"))
+        .filter(|room| room != "0")
         .ok_or_else(|| anyhow!("B站未返回标准房间号"))?;
     let short = str_field(data, "short_id");
-    ensure!(candidate.room == canonical || candidate.room == short,
-        "B站返回了不同房间，候选未采用");
-    let owner = numeric(str_field(data, "uid")).filter(|uid| uid != "0")
+    ensure!(
+        candidate.room == canonical || candidate.room == short,
+        "B站返回了不同房间，候选未采用"
+    );
+    let owner = numeric(str_field(data, "uid"))
+        .filter(|uid| uid != "0")
         .ok_or_else(|| anyhow!("B站未返回可核验的主播 UID"))?;
-    ensure!(candidate.account_id.as_deref().is_none_or(|uid| uid == owner),
-        "B站直播间所属 UID 与候选账号不一致，未关联房间");
+    ensure!(
+        candidate
+            .account_id
+            .as_deref()
+            .is_none_or(|uid| uid == owner),
+        "B站直播间所属 UID 与候选账号不一致，未关联房间"
+    );
     Ok((canonical, owner))
 }
 
@@ -4327,23 +4480,35 @@ fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
             (root["data"].clone(), name, room, owner)
         }
         Platform::Huya => {
-            let page = get(Url::parse(&format!("https://www.huya.com/{}", target.room))?,
-                "https://www.huya.com/", None)?;
+            let page = get(
+                Url::parse(&format!("https://www.huya.com/{}", target.room))?,
+                "https://www.huya.com/",
+                None,
+            )?;
             let (mut profile, details) = huya_identity_objects(&page)?;
-            let value = |first, second| valid_room(&str_field(&profile, first))
-                .or_else(|| valid_room(&str_field(&details, second)));
+            let value = |first, second| {
+                valid_room(&str_field(&profile, first))
+                    .or_else(|| valid_room(&str_field(&details, second)))
+            };
             let room = value("profileRoom", "profileRoom").context("虎牙未返回数字房号")?;
             let owner = value("lp", "id").context("虎牙未返回房主账号")?;
             if valid_room(&target.room).is_some() {
                 ensure!(target.room == room, "虎牙返回了不同房间");
             }
             let name = str_field(&profile, "nick");
-            let mobile = endpoint("https://mp.huya.com/cache.php", &[
-                ("m", "Live".into()), ("do", "profileRoom".into()), ("roomid", room.clone())
-            ])?;
+            let mobile = endpoint(
+                "https://mp.huya.com/cache.php",
+                &[
+                    ("m", "Live".into()),
+                    ("do", "profileRoom".into()),
+                    ("roomid", room.clone()),
+                ],
+            )?;
             if let Ok(reply) = json_get(mobile, "https://www.huya.com/")
                 && int_field(&reply, "status") == Some(200)
-                && let (Some(metadata), Some(extra)) = (profile.as_object_mut(), reply["data"].as_object()) {
+                && let (Some(metadata), Some(extra)) =
+                    (profile.as_object_mut(), reply["data"].as_object())
+            {
                 for (key, value) in extra {
                     metadata.entry(key).or_insert_with(|| value.clone());
                 }
@@ -4359,8 +4524,11 @@ fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
             let room = valid_room(&str_field(row, "room_id")).context("斗鱼未返回有效房号")?;
             ensure!(target.room == room, "斗鱼返回了不同房间");
             let owner = valid_room(&str_field(row, "owner_uid")).context("斗鱼未返回房主账号")?;
-            let name = row["nickname"].as_str().or_else(|| row["owner_name"].as_str())
-                .unwrap_or_default().to_owned();
+            let name = row["nickname"]
+                .as_str()
+                .or_else(|| row["owner_name"].as_str())
+                .unwrap_or_default()
+                .to_owned();
             (row.clone(), name, room, owner)
         }
         Platform::Douyin => unreachable!(),
@@ -4369,11 +4537,18 @@ fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
         !name.trim().is_empty(),
         "平台没有返回可核验的主播名称，候选未采用"
     );
-    ensure!(candidate.account_id.as_ref().is_none_or(|uid| uid == &owner),
-        "房间所属账号与所选候选不同，未关联直播间");
     ensure!(
-        candidate.account_id.is_some() || candidate.provider == "input" || clean_label(&name).trim().to_lowercase()
-            == clean_label(&candidate.name).trim().to_lowercase(),
+        candidate
+            .account_id
+            .as_ref()
+            .is_none_or(|uid| uid == &owner),
+        "房间所属账号与所选候选不同，未关联直播间"
+    );
+    ensure!(
+        candidate.account_id.is_some()
+            || candidate.provider == "input"
+            || clean_label(&name).trim().to_lowercase()
+                == clean_label(&candidate.name).trim().to_lowercase(),
         "平台实际主播名称与候选不同，未自动关联同名或错误账号"
     );
     let mut result = candidate.clone();
@@ -4414,7 +4589,10 @@ fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
 fn huya_identity_objects(page: &str) -> Result<(Value, Value)> {
     let assigned = |marker: &str| -> Option<Value> {
         page.match_indices(marker).find_map(|(index, _)| {
-            let body = page[index + marker.len()..].trim_start().strip_prefix('=')?.trim_start();
+            let body = page[index + marker.len()..]
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start();
             serde_json::from_str(extract_object(body, 0)?).ok()
         })
     };
@@ -4425,28 +4603,67 @@ fn huya_identity_objects(page: &str) -> Result<(Value, Value)> {
 fn verify_douyin_direct_room(candidate: &LookupCandidate, page: &str) -> Result<LookupCandidate> {
     Target::new(Platform::Douyin, candidate.room.clone())?;
     for payload in pace_payloads(page) {
-        let json = payload.find(':').filter(|index| payload[..*index].chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        let json = payload
+            .find(':')
+            .filter(|index| {
+                payload[..*index]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
             .map_or(payload.as_str(), |index| &payload[index + 1..]);
-        let Ok(root) = serde_json::from_str::<Value>(json) else { continue };
-        let entries: Vec<&Value> = root.as_array().map(|items| items.iter().collect()).unwrap_or_else(|| vec![&root]);
+        let Ok(root) = serde_json::from_str::<Value>(json) else {
+            continue;
+        };
+        let entries: Vec<&Value> = root
+            .as_array()
+            .map(|items| items.iter().collect())
+            .unwrap_or_else(|| vec![&root]);
         for entry in entries {
-            let Some(info) = entry.pointer("/state/roomStore/roomInfo") else { continue };
-            let Some(room) = info.get("room").filter(|r| r.is_object()) else { continue };
-            let owner = room.get("owner").or_else(|| room.get("anchor")).unwrap_or(&Value::Null);
-            let web = numeric(str_field(info, "web_rid")).or_else(|| numeric(str_field(owner, "web_rid")))
+            let Some(info) = entry.pointer("/state/roomStore/roomInfo") else {
+                continue;
+            };
+            let Some(room) = info.get("room").filter(|r| r.is_object()) else {
+                continue;
+            };
+            let owner = room
+                .get("owner")
+                .or_else(|| room.get("anchor"))
+                .unwrap_or(&Value::Null);
+            let web = numeric(str_field(info, "web_rid"))
+                .or_else(|| numeric(str_field(owner, "web_rid")))
                 .or_else(|| numeric(str_field(room, "web_rid")));
-            ensure!(web.as_deref().is_none_or(|web| web == candidate.room), "网页房间号与输入不一致");
+            ensure!(
+                web.as_deref().is_none_or(|web| web == candidate.room),
+                "网页房间号与输入不一致"
+            );
             let name = clean_label(&str_field(owner, "nickname"));
-            ensure!(!name.trim().is_empty(), "官方直播间未返回主播名，未自动确认");
-            let mut result = candidate.clone(); result.name = name;
+            ensure!(
+                !name.trim().is_empty(),
+                "官方直播间未返回主播名，未自动确认"
+            );
+            let mut result = candidate.clone();
+            result.name = name;
             result.title = clean_label(&str_field(room, "title"));
             result.sec_uid = Some(str_field(owner, "sec_uid")).filter(|v| valid_sec_uid(v));
             result.avatar_url = candidate_avatar(owner);
-            let status = match int_field(room, "status") { Some(2) => Some("live".into()), Some(4) => Some("offline".into()), _ => None };
-            return Ok(with_verification(result, "platform_verify", "官方直播间已确认房间及主播名称", status,
-                LookupSource { url: format!("https://live.douyin.com/{}", candidate.room), title: "抖音官方直播间".into(),
-                    retrieved_at: retrieval_timestamp(), supports: vec!["房间号".into(), "主播名".into()], ..Default::default() }));
+            let status = match int_field(room, "status") {
+                Some(2) => Some("live".into()),
+                Some(4) => Some("offline".into()),
+                _ => None,
+            };
+            return Ok(with_verification(
+                result,
+                "platform_verify",
+                "官方直播间已确认房间及主播名称",
+                status,
+                LookupSource {
+                    url: format!("https://live.douyin.com/{}", candidate.room),
+                    title: "抖音官方直播间".into(),
+                    retrieved_at: retrieval_timestamp(),
+                    supports: vec!["房间号".into(), "主播名".into()],
+                    ..Default::default()
+                },
+            ));
         }
     }
     if douyin_page_is_captcha(&page) {
@@ -5002,24 +5219,42 @@ mod session_tests {
     #[test]
     fn empty_huya_stream_data_needs_an_explicit_offline_marker() {
         let page = r#"hyPlayerConfig = { stream: {"data":[]} }"#;
-        for (marker, offline) in [("", false), ("liveStatus-on", false), ("liveStatus-off", true)] {
+        for (marker, offline) in [
+            ("", false),
+            ("liveStatus-on", false),
+            ("liveStatus-off", true),
+        ] {
             let html = format!(r#"<div class="{marker}"></div>{page}"#);
             let error = parse_huya_candidates(&html, &Quality::Best, 0, 1).unwrap_err();
-            assert_eq!(matches!(error.downcast_ref::<AdapterError>(), Some(AdapterError::Offline)), offline);
+            assert_eq!(
+                matches!(
+                    error.downcast_ref::<AdapterError>(),
+                    Some(AdapterError::Offline)
+                ),
+                offline
+            );
         }
     }
 
     #[test]
     fn bili_uid_binding_checks_canonical_room_alias_and_owner_identity() {
-        assert_eq!(bili_account_room(&serde_json::json!({"code":0,"data":{"roomid":123}})).unwrap(), "123");
+        assert_eq!(
+            bili_account_room(&serde_json::json!({"code":0,"data":{"roomid":123}})).unwrap(),
+            "123"
+        );
         assert!(bili_account_room(&serde_json::json!({"code":0,"data":{"roomid":0}})).is_err());
         assert!(bili_account_room(&serde_json::json!({"code":-1,"data":{"roomid":123}})).is_err());
         let mut candidate = LookupCandidate {
-            platform: Platform::Bili, room: "123".into(), account_id: Some("456".into()),
+            platform: Platform::Bili,
+            room: "123".into(),
+            account_id: Some("456".into()),
             ..Default::default()
         };
         let root = serde_json::json!({"code":0,"data":{"room_id":12345,"short_id":123,"uid":456}});
-        assert_eq!(bili_room_identity(&candidate, &root).unwrap(), ("12345".into(), "456".into()));
+        assert_eq!(
+            bili_room_identity(&candidate, &root).unwrap(),
+            ("12345".into(), "456".into())
+        );
         candidate.room = "12345".into();
         assert!(bili_room_identity(&candidate, &root).is_ok());
         candidate.account_id = Some("457".into());
@@ -5029,20 +5264,43 @@ mod session_tests {
         assert!(bili_room_identity(&candidate, &root).is_err());
         candidate.room = "123".into();
         assert!(bili_room_identity(&candidate, &serde_json::json!({"code":-1})).is_err());
-        assert!(bili_room_identity(&candidate, &serde_json::json!({"code":0,"data":{"room_id":123,"uid":0}})).is_err());
+        assert!(
+            bili_room_identity(
+                &candidate,
+                &serde_json::json!({"code":0,"data":{"room_id":123,"uid":0}})
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn external_resolver_arguments_only_carry_jar_path_and_ignore_ambient_configuration() {
         let target = Target::new(Platform::Bili, "12345").unwrap();
         let jar = std::path::Path::new("synthetic-private-jar.cookies");
-        let command = ytdlp_command(std::path::Path::new("synthetic-yt-dlp.exe"), &target, Some(jar));
-        let args: Vec<_> = command.get_args().map(|value| value.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(2).any(|pair| pair == ["--cookies", "synthetic-private-jar.cookies"]));
+        let command = ytdlp_command(
+            std::path::Path::new("synthetic-yt-dlp.exe"),
+            &target,
+            Some(jar),
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--cookies", "synthetic-private-jar.cookies"])
+        );
         assert!(args.iter().any(|arg| arg == "--ignore-config"));
         assert!(args.iter().any(|arg| arg == "--no-cache-dir"));
-        assert!(!args.iter().any(|arg| arg == "--add-header" || arg == "--cookies-from-browser"));
-        assert_eq!(args.last().map(String::as_str), Some("https://live.bilibili.com/12345"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--add-header" || arg == "--cookies-from-browser")
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://live.bilibili.com/12345")
+        );
         let _guard = SessionGuard::enter(Platform::Bili, Arc::new(BrokenCookies));
         assert!(resolver_cookie_file(Some("synthetic=must-not-fallback")).is_err());
     }
@@ -5050,11 +5308,24 @@ mod session_tests {
     #[test]
     fn bili_ytdlp_uses_extractor_quality_names_for_every_tier() {
         let mut target = Target::new(Platform::Bili, "12345").unwrap();
-        for (quality, prefix) in [(Quality::Best, "source"), (Quality::High, "blue_ray"), (Quality::Low, "ultra_high_res")] {
+        for (quality, prefix) in [
+            (Quality::Best, "source"),
+            (Quality::High, "blue_ray"),
+            (Quality::Low, "ultra_high_res"),
+        ] {
             target.quality = quality;
-            let command = ytdlp_command(std::path::Path::new("synthetic-yt-dlp.exe"), &target, None);
-            let selector = command.get_args().skip_while(|arg| *arg != "-f").nth(1).unwrap().to_str().unwrap();
-            assert!(selector.starts_with(&format!("best[format_id^={prefix}][ext=flv][vcodec^=avc]/")));
+            let command =
+                ytdlp_command(std::path::Path::new("synthetic-yt-dlp.exe"), &target, None);
+            let selector = command
+                .get_args()
+                .skip_while(|arg| *arg != "-f")
+                .nth(1)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                selector.starts_with(&format!("best[format_id^={prefix}][ext=flv][vcodec^=avc]/"))
+            );
         }
     }
 
@@ -5103,16 +5374,17 @@ mod session_tests {
         .expect("observed Douyin redirect CDN");
         assert_eq!(url.host_str(), Some("rt2016n.jomodns.com"));
         // Unknown-but-public CDNs are accepted; only a private answer is refused.
-        assert!(validate_media_url_with_resolver(
-            "https://rt2016n.attacker.invalid/live.flv",
-            &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
-        )
-        .is_ok());
-        let private = validate_media_url_detailed_with(
-            "https://rt2016n.attacker.invalid/live.flv",
-            &|_| Some(vec!["127.0.0.1".parse().unwrap()]),
-        )
-        .expect_err("private answer");
+        assert!(
+            validate_media_url_with_resolver("https://rt2016n.attacker.invalid/live.flv", &|_| {
+                Some(vec!["8.8.8.8".parse().unwrap()])
+            },)
+            .is_ok()
+        );
+        let private =
+            validate_media_url_detailed_with("https://rt2016n.attacker.invalid/live.flv", &|_| {
+                Some(vec!["127.0.0.1".parse().unwrap()])
+            })
+            .expect_err("private answer");
         assert_eq!(private.rule, "media-host-not-public");
     }
 
@@ -5126,16 +5398,20 @@ mod session_tests {
             url.host_str(),
             Some("3edc55ba2a75e6efb8adc1bd58417fc8.v.smtcdns.net")
         );
-        assert!(validate_media_url_with_resolver(
-            "https://smtcdns.net.attacker.invalid/live.flv",
-            &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
-        )
-        .is_ok());
-        assert!(validate_media_url_detailed_with(
-            "https://smtcdns.net.attacker.invalid/live.flv",
-            &|_| Some(vec!["10.0.0.7".parse().unwrap()]),
-        )
-        .is_err());
+        assert!(
+            validate_media_url_with_resolver(
+                "https://smtcdns.net.attacker.invalid/live.flv",
+                &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_media_url_detailed_with(
+                "https://smtcdns.net.attacker.invalid/live.flv",
+                &|_| Some(vec!["10.0.0.7".parse().unwrap()]),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5332,16 +5608,21 @@ mod session_tests {
         }
         // A new public CDN is accepted; an unknown host that resolves into the
         // private range is still refused, and the record never carries the query.
-        assert!(validate_media_url_with_resolver(
-            "https://media.attacker.invalid/live.flv?token=synthetic",
-            &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
-        )
-        .is_ok());
-        assert!(validate_media_url_with_resolver(
-            "https://media.attacker.invalid/live.flv?token=synthetic",
-            &|_| None,
-        )
-        .is_ok(), "unresolvable hosts stay a connection error, not a policy one");
+        assert!(
+            validate_media_url_with_resolver(
+                "https://media.attacker.invalid/live.flv?token=synthetic",
+                &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_media_url_with_resolver(
+                "https://media.attacker.invalid/live.flv?token=synthetic",
+                &|_| None,
+            )
+            .is_ok(),
+            "unresolvable hosts stay a connection error, not a policy one"
+        );
         let rejection = validate_media_url_detailed_with(
             "https://media.attacker.invalid/live.flv?token=synthetic",
             &|_| Some(vec!["192.168.1.9".parse().unwrap()]),
@@ -5366,8 +5647,9 @@ mod session_tests {
                 .expect_err("embedded credentials");
         assert_eq!(credentials.rule, "media-credentials");
         assert_eq!(credentials.host.as_deref(), Some("v26-web.douyinvod.com"));
-        let fragment = validate_media_url_detailed("https://v26-web.douyinvod.com/live.flv#synthetic")
-            .expect_err("fragment");
+        let fragment =
+            validate_media_url_detailed("https://v26-web.douyinvod.com/live.flv#synthetic")
+                .expect_err("fragment");
         assert_eq!(fragment.rule, "media-fragment");
     }
 
@@ -5460,7 +5742,10 @@ mod session_tests {
         assert!(douyin_page_missing_room(&page(serde_json::json!({}))));
         let mixed = page(serde_json::json!({"room":null}))
             + &page(serde_json::json!({"room":{"status":2,"title":"synthetic"}}));
-        assert_eq!(crate::room_state::parse_douyin_page(&mixed).state, crate::room_state::RoomState::Live);
+        assert_eq!(
+            crate::room_state::parse_douyin_page(&mixed).state,
+            crate::room_state::RoomState::Live
+        );
         assert!(!douyin_page_missing_room(&page(
             serde_json::json!({"room":{"status":2,"title":"synthetic"}})
         )));
@@ -5493,7 +5778,10 @@ mod douyin_fetch_tests {
     impl FakeDouyinTransport {
         fn new(
             delay: Duration,
-            respond: impl Fn(DouyinPagePath, usize) -> Result<DouyinPageResponse> + Send + Sync + 'static,
+            respond: impl Fn(DouyinPagePath, usize) -> Result<DouyinPageResponse>
+            + Send
+            + Sync
+            + 'static,
         ) -> Self {
             Self {
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -5551,7 +5839,10 @@ mod douyin_fetch_tests {
 
     fn room_page(status: i64) -> String {
         let room = serde_json::json!({"room":{"status":status,"title":"synthetic","stream_url":{"flv_pull_url":{"FULL_HD1":"https://pull-flv-l1.douyincdn.com/synthetic.flv"}}}});
-        let payload = format!("7:{}", serde_json::json!({"state":{"roomStore":{"roomInfo":room}}}));
+        let payload = format!(
+            "7:{}",
+            serde_json::json!({"state":{"roomStore":{"roomInfo":room}}})
+        );
         format!(
             "self.__pace_f.push([1,{}])</script>",
             serde_json::to_string(&payload).unwrap()
@@ -5600,20 +5891,36 @@ mod douyin_fetch_tests {
     #[test]
     fn douyin_room_page_classifies_exhausted_routes() {
         let _guard = lock_douyin_tests();
-        let captcha = FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &captcha_page())));
+        let captcha =
+            FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &captcha_page())));
         let error = douyin_room_page_fresh_with(&captcha, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::VerificationRequired)));
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::VerificationRequired)
+        ));
         assert_eq!(captcha.calls(), 3, "at most three routes per read");
 
         reset_douyin_fetch_state_for_test();
-        let shell = FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &shell_page())));
+        let shell =
+            FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &shell_page())));
         let error = douyin_room_page_fresh_with(&shell, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::RateLimited)));
-        assert_eq!(shell.calls(), 6, "one bounded shell retry over three routes");
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::RateLimited)
+        ));
+        assert_eq!(
+            shell.calls(),
+            6,
+            "one bounded shell retry over three routes"
+        );
         // The retry armed the risk-control cooldown: the next read must not send.
-        let after = FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &room_page(2))));
+        let after =
+            FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &room_page(2))));
         let error = douyin_room_page_fresh_with(&after, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::RateLimited)));
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::RateLimited)
+        ));
         assert_eq!(after.calls(), 0, "cooldown must suppress the request");
 
         reset_douyin_fetch_state_for_test();
@@ -5631,11 +5938,13 @@ mod douyin_fetch_tests {
         );
 
         reset_douyin_fetch_state_for_test();
-        let network = FakeDouyinTransport::new(Duration::ZERO, |_, _| {
-            Err(AdapterError::Transport.into())
-        });
+        let network =
+            FakeDouyinTransport::new(Duration::ZERO, |_, _| Err(AdapterError::Transport.into()));
         let error = douyin_room_page_fresh_with(&network, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::Transport)));
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::Transport)
+        ));
         assert_eq!(network.calls(), 3);
 
         reset_douyin_fetch_state_for_test();
@@ -5648,7 +5957,10 @@ mod douyin_fetch_tests {
         });
         let error = douyin_room_page_fresh_with(&mixed, "123", None).unwrap_err();
         assert!(
-            matches!(adapter_kind(&error), Some(AdapterError::VerificationRequired)),
+            matches!(
+                adapter_kind(&error),
+                Some(AdapterError::VerificationRequired)
+            ),
             "a captcha observed on any route must offer the recovery path; the silent-refresh gate bounds the cost"
         );
     }
@@ -5719,14 +6031,20 @@ mod douyin_fetch_tests {
             Ok(redirect(302, "http://live.douyin.com/123"))
         });
         let error = douyin_room_page_fresh_with(&http_redirect, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::InvalidResponse(_))));
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::InvalidResponse(_))
+        ));
 
         reset_douyin_fetch_state_for_test();
         let looping = FakeDouyinTransport::new(Duration::ZERO, |_, _| {
             Ok(redirect(302, "https://live.douyin.com/123"))
         });
         let error = douyin_room_page_fresh_with(&looping, "123", None).unwrap_err();
-        assert!(matches!(adapter_kind(&error), Some(AdapterError::InvalidResponse(_))));
+        assert!(matches!(
+            adapter_kind(&error),
+            Some(AdapterError::InvalidResponse(_))
+        ));
     }
 
     #[test]
@@ -5755,7 +6073,8 @@ mod douyin_fetch_tests {
     #[test]
     fn douyin_shared_page_cache_expires_and_follows_credential_changes() {
         let _guard = lock_douyin_tests();
-        let transport = FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &room_page(2))));
+        let transport =
+            FakeDouyinTransport::new(Duration::ZERO, |_, _| Ok(response(200, &room_page(2))));
         douyin_room_page_shared_with(&transport, "888", Some("synthetic=a")).unwrap();
         assert_eq!(transport.calls(), 1);
         douyin_room_page_shared_with(&transport, "888", Some("synthetic=a")).unwrap();
@@ -5798,11 +6117,20 @@ mod douyin_fetch_tests {
         assert_eq!(proxy_server_for_scheme("socks=1.2.3.4:1080", true), None);
         assert_eq!(proxy_server_for_scheme("127.0.0.1:0", true), None);
         assert!(windows_proxy_bypassed(&["*".into()], "live.douyin.com"));
-        assert!(!windows_proxy_bypassed(&["<local>".into()], "live.douyin.com"));
+        assert!(!windows_proxy_bypassed(
+            &["<local>".into()],
+            "live.douyin.com"
+        ));
         assert!(windows_proxy_bypassed(&["<local>".into()], "intranet"));
-        assert!(windows_proxy_bypassed(&["*.douyin.com".into()], "live.douyin.com"));
+        assert!(windows_proxy_bypassed(
+            &["*.douyin.com".into()],
+            "live.douyin.com"
+        ));
         assert!(windows_proxy_bypassed(&["10.*".into()], "10.1.2.3"));
-        assert!(!windows_proxy_bypassed(&["*.example.com".into()], "live.douyin.com"));
+        assert!(!windows_proxy_bypassed(
+            &["*.example.com".into()],
+            "live.douyin.com"
+        ));
     }
 
     /// Explicit live acceptance for the system-proxy connection route (opt-in):
@@ -5847,8 +6175,14 @@ mod douyin_fetch_tests {
         let _guard = lock_douyin_tests();
         assert_eq!(classify_douyin_page(&room_page(2)), DouyinPageClass::Room);
         assert_eq!(classify_douyin_page(&shell_page()), DouyinPageClass::Shell);
-        assert_eq!(classify_douyin_page(&captcha_page()), DouyinPageClass::Captcha);
-        assert_eq!(classify_douyin_page("<html>unexpected</html>"), DouyinPageClass::Unknown);
+        assert_eq!(
+            classify_douyin_page(&captcha_page()),
+            DouyinPageClass::Captcha
+        );
+        assert_eq!(
+            classify_douyin_page("<html>unexpected</html>"),
+            DouyinPageClass::Unknown
+        );
         // A large format-change page that merely mentions captcha/verify in its
         // scripts must not be read as a captcha page (that would open a browser).
         let large_format_change = format!(
@@ -5865,6 +6199,9 @@ mod douyin_fetch_tests {
             "<script>sec_sdk_build/captcha/index.js verifyFp</script>{}",
             room_page(2)
         );
-        assert_eq!(classify_douyin_page(&room_with_script), DouyinPageClass::Room);
+        assert_eq!(
+            classify_douyin_page(&room_with_script),
+            DouyinPageClass::Room
+        );
     }
 }

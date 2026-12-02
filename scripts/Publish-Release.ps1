@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('lite', 'full', 'both')]
-    [string]$Variant = 'both',
+    [string]$Variant = 'lite',
     # Optional already-built preview directory. When omitted, New-Preview.ps1
     # builds a fresh verified preview into a temporary staging directory.
     [string]$PreviewDirectory = '',
@@ -22,6 +22,7 @@ param(
     [string]$CertificatePfx = '',
     [string]$TimestampUrl = '',
     [switch]$RequireSignature,
+    [switch]$AllowUncommittedPreview,
     # Fixture tests for the gates (no package output).
     [switch]$SelfTest
 )
@@ -361,7 +362,15 @@ function Test-ReleaseZip([string]$ZipPath, [string]$PackageRoot) {
     if ($manifestHash -ne $declared) { throw 'release manifest checksum file does not match the manifest' }
     return [ordered]@{ entries = $seen.Count; manifestSha256 = $manifestHash; listedFiles = $expected.Count }
 }
-function New-PackageFromPreview([string]$PreviewPath, [string]$PackageVariant, [string]$StagingRoot, [string]$Version) {
+function Assert-UpdaterPackage([string]$ZipPath, [string]$Version, [string]$StagingRoot) {
+    $Product = 'rust'
+    $variant = 'lite'
+    . (Join-Path $repoPath 'assets/updater/Core.ps1')
+    $asset = @{ size = (Get-Item -LiteralPath $ZipPath).Length; sha256 = (Get-Sha256 $ZipPath) }
+    $null = Expand-VerifiedPackage $ZipPath (Join-Path $StagingRoot 'verified-update-package') $asset $Version
+}
+
+function New-PackageFromPreview([string]$PreviewPath, [string]$PackageVariant, [string]$StagingRoot, [string]$Version, [string]$SourceState) {
     $packageRoot = Join-Path $StagingRoot ('package-' + $PackageVariant)
     Copy-Tree $PreviewPath $packageRoot
     if ($PackageVariant -eq 'full') { Add-MpvBundle $packageRoot $MpvDirectory $MpvLicenseFile }
@@ -369,13 +378,23 @@ function New-PackageFromPreview([string]$PreviewPath, [string]$PackageVariant, [
     Assert-NoForbiddenPlayers $packageRoot -AllowPotPlayer:$AllowPotPlayer -AllowYtDlp:$AllowYtDlp
     $binary = Join-Path $packageRoot 'live-hub-rust.exe'
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw '打包内容缺少 live-hub-rust.exe' }
+    $previewManifest = Get-Content -LiteralPath (Join-Path $packageRoot 'manifest.json') -Raw | ConvertFrom-Json
+    if ($previewManifest.version -cne $Version -or $previewManifest.sourceState -cne $SourceState) {
+        throw 'Preview version or source revision differs from the source checkout.'
+    }
+    $versionOut = Join-Path $StagingRoot "version-$PackageVariant.out"
+    $versionProbe = Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionOut
+    if ($versionProbe.ExitCode -ne 0 -or ([IO.File]::ReadAllText($versionOut)).Trim() -cne ('live-hub-rust ' + $Version)) {
+        throw 'Executable version differs from the release version.'
+    }
     # 便携标记：与 C# 绿色包语义一致（full/lite 都按便携布局运行，数据写包内
     # data\ 而不是 %LOCALAPPDATA%）；full 还靠 bin/mpv/mpv.exe 判定，lite 只有它。
     Set-Content -LiteralPath (Join-Path $packageRoot 'portable.marker') -Value ('livehub-rust ' + $PackageVariant + ' portable package') -Encoding ascii
     Write-Step ('便携布局离线自检: ' + $PackageVariant)
     $selfTestOut = Join-Path $StagingRoot ('selftest-' + $PackageVariant + '.out')
     $selfTestErr = Join-Path $StagingRoot ('selftest-' + $PackageVariant + '.err')
-    $selfTest = Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList 'self-test' -Wait -PassThru -RedirectStandardOutput $selfTestOut -RedirectStandardError $selfTestErr
+    $selfTestData = Join-Path $StagingRoot ('data-' + $PackageVariant)
+    $selfTest = Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList @('--data-dir', ('"' + $selfTestData + '"'), 'self-test') -Wait -PassThru -RedirectStandardOutput $selfTestOut -RedirectStandardError $selfTestErr
     if ($selfTest.ExitCode -ne 0) {
         $detail = [string](Get-Content -LiteralPath $selfTestOut -Raw) + [string](Get-Content -LiteralPath $selfTestErr -Raw)
         throw ('便携布局离线自检失败：' + $detail)
@@ -393,13 +412,28 @@ function New-PackageFromPreview([string]$PreviewPath, [string]$PackageVariant, [
         portableSelfTest = 'ok'
         signatureStatus = $signature.status
     }
-    $manifest = Write-ReleaseManifest $packageRoot $Version $PackageVariant $signature $gates
-    $zipName = 'live-hub-rust-' + $Version + '-' + $PackageVariant + '.zip'
+    if ($PackageVariant -eq 'lite') {
+        & (Join-Path $PSScriptRoot 'Write-PreviewManifest.ps1') -Path $packageRoot -Version $Version | Out-Null
+        & (Join-Path $PSScriptRoot 'Test-Preview.ps1') -Path $packageRoot -ToolchainRoot $ToolchainRoot | Out-Null
+        $zipName = "jubo-live-rust-$Version-win-x64-lite.zip"
+    } else {
+        $manifest = Write-ReleaseManifest $packageRoot $Version $PackageVariant $signature $gates
+        $zipName = "live-hub-rust-$Version-full.zip"
+    }
+    if ($AllowUncommittedPreview) { $zipName = 'preview-' + $zipName }
     $zipPath = Join-Path $OutputDirectory $zipName
     Write-Step ('生成 ZIP: ' + $zipName)
     New-ReleaseZip $packageRoot $zipPath
     Write-Step ('校验 ZIP: ' + $zipName)
-    $zipReport = Test-ReleaseZip $zipPath $packageRoot
+    if ($PackageVariant -eq 'lite') {
+        Assert-UpdaterPackage $zipPath $Version $StagingRoot
+        $manifestPath = Join-Path $packageRoot 'manifest.json'
+        $manifest = @{
+            entries = (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).files
+            hash = Get-Sha256 $manifestPath
+        }
+        $zipReport = @{ entries = $manifest.entries.Count + 2 }
+    } else { $zipReport = Test-ReleaseZip $zipPath $packageRoot }
     $zipHash = Get-Sha256 $zipPath
     ($zipHash + '  ' + $zipName) | Set-Content -LiteralPath ($zipPath + '.sha256') -Encoding ascii
     return [ordered]@{
@@ -481,6 +515,14 @@ function Invoke-PublishSelfTest {
 # main
 # ---------------------------------------------------------------------------
 if ($SelfTest) { Invoke-PublishSelfTest; exit 0 }
+$version = Read-Version
+if ($version -notmatch '^\d{1,8}\.\d{1,8}\.\d{1,8}$') { throw 'Expected a stable release version.' }
+$revision = & git -C $repoPath rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0) { throw 'A release must be built from a Git checkout.' }
+$changes = & git -C $repoPath status --porcelain
+if ($LASTEXITCODE -ne 0) { throw 'Cannot verify checkout status.' }
+$sourceState = if ($changes) { 'uncommitted-development-preview' } else { 'clean-git:' + $revision }
+if (-not $AllowUncommittedPreview -and $changes) { throw 'Release requires a clean Git checkout.' }
 if (-not $OutputDirectory) { throw 'Provide -OutputDirectory for the release ZIPs.' }
 $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
 if ((Test-Path -LiteralPath $outputPath) -and @(Get-ChildItem -LiteralPath $outputPath -Force).Count) {
@@ -527,12 +569,11 @@ try {
         $summary.preview.source = $previewPath
         $summary.preview.verified = $true
     }
-    $version = Read-Version
     $summary.version = $version
     $summary.buildTimeUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     foreach ($packageVariant in $variants) {
         Write-Step ('打包 ' + $packageVariant)
-        $package = New-PackageFromPreview $previewPath $packageVariant $stagingRoot $version
+        $package = New-PackageFromPreview $previewPath $packageVariant $stagingRoot $version $sourceState
         $summary.packages += $package
         if ($package.signature.status -ne 'signed') {
             $summary.notes += ($packageVariant + ' 包未签名：用户需自备代码签名证书（-CertificateThumbprint/-CertificatePfx + LIVE_HUB_PFX_PASSWORD，并安装 Windows SDK signtool）')

@@ -235,7 +235,11 @@ pub fn build_snapshot(
             category,
             count: files.len(),
             unit: category.unit(files.len()),
-            location: if category == DataCategory::Logs { "runtime/ 与 logs/".into() } else { "runtime/ 与 avatars/".into() },
+            location: if category == DataCategory::Logs {
+                "runtime/ 与 logs/".into()
+            } else {
+                "runtime/ 与 avatars/".into()
+            },
             bytes: files.iter().map(|file| file.bytes).sum(),
             modified: files.iter().filter_map(|file| file.modified).max(),
             rows,
@@ -283,9 +287,23 @@ pub fn build_snapshot(
 }
 
 fn owned_component_log(name: &str) -> bool {
-    matches!(name, "relay.log" | "overlay.log" | "panic.log" | "search.log" | "login.log" |
-        "window.log" | "playback.log" | "network.log" | "auth.log" | "flv.log" | "sync.log" |
-        "avsync.log" | "live-hub-rust.log" | "live-hub-rust.log.1")
+    matches!(
+        name,
+        "relay.log"
+            | "overlay.log"
+            | "panic.log"
+            | "search.log"
+            | "login.log"
+            | "window.log"
+            | "playback.log"
+            | "network.log"
+            | "auth.log"
+            | "flv.log"
+            | "sync.log"
+            | "avsync.log"
+            | "live-hub-rust.log"
+            | "live-hub-rust.log.1"
+    )
 }
 
 /// Avatar cache files written by avatars.rs: index.json plus
@@ -315,25 +333,55 @@ fn scan_runtime(root: &Path) -> (Vec<DataFile>, Vec<DataFile>, Option<String>) {
     let mut visited = 0;
     for (folder, kind) in [("runtime", 0), ("logs", 1), ("avatars", 2)] {
         let directory = root.join(folder);
-        let Ok(dir_meta) = fs::symlink_metadata(&directory) else { continue; };
-        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() { continue; }
-        let Ok(entries) = fs::read_dir(&directory) else { continue; };
+        let Ok(dir_meta) = fs::symlink_metadata(&directory) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            if visited >= MAX_DATA_FILES { warning = Some("运行文件较多，仅显示前200个；未修改任何文件。".into()); break; }
+            if visited >= MAX_DATA_FILES {
+                warning = Some("运行文件较多，仅显示前200个；未修改任何文件。".into());
+                break;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
-            if protected_name(&name) || (kind == 1 && !owned_component_log(&name)) || (kind == 2 && !owned_avatar_cache(&name)) { continue; }
+            if protected_name(&name)
+                || (kind == 1 && !owned_component_log(&name))
+                || (kind == 2 && !owned_avatar_cache(&name))
+            {
+                continue;
+            }
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else { continue; };
-            if !metadata.is_file() || metadata.file_type().is_symlink() { continue; }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                continue;
+            }
             visited += 1;
             let is_log = kind == 1 || name.ends_with(".log");
-            let file = DataFile { name: if kind == 0 { name } else { format!("{folder}/{name}") },
-                bytes: metadata.len(), modified: modified_secs(&metadata), path };
-            if is_log { logs.push(file); } else { cache.push(file); }
+            let file = DataFile {
+                name: if kind == 0 {
+                    name
+                } else {
+                    format!("{folder}/{name}")
+                },
+                bytes: metadata.len(),
+                modified: modified_secs(&metadata),
+                path,
+            };
+            if is_log {
+                logs.push(file);
+            } else {
+                cache.push(file);
+            }
         }
     }
-    cache.sort_by(|a,b| a.name.cmp(&b.name));
-    logs.sort_by(|a,b| a.name.cmp(&b.name));
+    cache.sort_by(|a, b| a.name.cmp(&b.name));
+    logs.sort_by(|a, b| a.name.cmp(&b.name));
     (cache, logs, warning)
 }
 
@@ -691,6 +739,30 @@ pub struct DiagnosticLog {
     root: PathBuf,
 }
 
+fn plain_metadata(path: &Path, directory: bool) -> Result<Option<std::fs::Metadata>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut is_link = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_link |= metadata.file_attributes() & 0x400 != 0;
+    }
+    anyhow::ensure!(!is_link, "拒绝访问链接或重解析点");
+    anyhow::ensure!(
+        if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        },
+        "数据路径类型不符"
+    );
+    Ok(Some(metadata))
+}
+
 impl DiagnosticLog {
     pub fn new(root: &Path) -> Self {
         Self {
@@ -709,10 +781,12 @@ impl DiagnosticLog {
         }
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let path = self.path();
-        let Some(directory) = path.parent().map(Path::to_owned) else {
-            return;
-        };
-        if fs::create_dir_all(&directory).is_err() {
+        let directory = runtime_dir(&self.root);
+        if plain_metadata(&self.root, true).is_err()
+            || plain_metadata(&directory, true).is_err()
+            || fs::create_dir_all(&directory).is_err()
+            || plain_metadata(&path, false).is_err()
+        {
             return;
         }
         let entry = format!("[{timestamp}] {line}\n");
@@ -734,8 +808,10 @@ impl DiagnosticLog {
 
     pub fn preview(&self) -> String {
         let path = self.path();
-        if !path.is_file() {
-            return "尚无诊断日志。应用在遇到错误时才会写入本地日志。".to_owned();
+        match self.available_log(&path) {
+            Ok(true) => {}
+            Ok(false) => return "尚无诊断日志。应用在遇到错误时才会写入本地日志。".to_owned(),
+            Err(_) => return "诊断日志位置不可用。".to_owned(),
         }
         let text = read_tail_text(&path, MAX_LOG_PREVIEW_BYTES);
         if text.is_empty() {
@@ -756,8 +832,20 @@ impl DiagnosticLog {
         output
     }
 
+    fn available_log(&self, path: &Path) -> Result<bool> {
+        if plain_metadata(&self.root, true)?.is_none()
+            || plain_metadata(&runtime_dir(&self.root), true)?.is_none()
+        {
+            return Ok(false);
+        }
+        Ok(plain_metadata(path, false)?.is_some())
+    }
+
     pub fn clear(&self) -> Result<()> {
         let path = self.path();
+        if !self.available_log(&path)? {
+            return Ok(());
+        }
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -805,40 +893,48 @@ fn disposable_runtime_names() -> [&'static str; 4] {
 
 /// Deletes only the launcher's own cache/log files. Returns freed bytes.
 pub fn cleanup_runtime(root: &Path) -> Result<u64> {
-    let directory = runtime_dir(root);
-    let mut freed = 0_u64;
-    for name in disposable_runtime_names() {
-        let path = directory.join(name);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
-            freed += metadata.len();
-        }
+    if plain_metadata(root, true)?.is_none() {
+        return Ok(0);
     }
-    for (folder, allow) in [
-        ("logs", owned_component_log as fn(&str) -> bool),
-        ("avatars", owned_avatar_cache as fn(&str) -> bool),
+    let runtime = runtime_dir(root);
+    let logs = root.join("logs");
+    let avatars = root.join("avatars");
+    let mut candidates = Vec::new();
+    if plain_metadata(&runtime, true)?.is_some() {
+        candidates.extend(
+            disposable_runtime_names()
+                .into_iter()
+                .map(|name| runtime.join(name)),
+        );
+    }
+    for (directory, allow) in [
+        (&logs, owned_component_log as fn(&str) -> bool),
+        (&avatars, owned_avatar_cache as fn(&str) -> bool),
     ] {
-        let directory = root.join(folder);
-        let Ok(meta) = fs::symlink_metadata(&directory) else { continue; };
-        if !meta.is_dir() || meta.file_type().is_symlink() { continue; }
-        let Ok(entries) = fs::read_dir(&directory) else { continue; };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !allow(&name) || protected_name(&name) { continue; }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                fs::remove_file(&path).with_context(|| format!("无法清理{folder}中的自有缓存/日志"))?;
-                freed += meta.len();
+        if plain_metadata(directory, true)?.is_none() {
+            continue;
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if allow(&name) && !protected_name(&name) {
+                candidates.push(entry.path());
             }
         }
     }
-
+    // Validate the entire bounded set before deleting anything.
+    let mut verified = Vec::new();
+    for path in candidates {
+        if let Some(metadata) = plain_metadata(&path, false)? {
+            verified.push((path, metadata.len()));
+        }
+    }
+    let mut freed = 0_u64;
+    for (path, size) in verified {
+        fs::remove_file(&path).context("无法清理应用的运行缓存或日志")?;
+        freed = freed.saturating_add(size);
+    }
     Ok(freed)
 }
 
@@ -878,13 +974,48 @@ pub fn executable_modified() -> Option<std::time::SystemTime> {
 
 impl Launcher {
     pub(super) fn refresh_data_snapshot(&mut self) {
-        self.data_snapshot = Some(build_snapshot(
-            &self.snapshot.root,
-            &self.snapshot.favorites,
-            &self.snapshot.history,
-            &self.snapshot.settings,
-        ));
-        self.data_log_index = None;
+        if self.data_snapshot_pending {
+            return;
+        }
+        let root = self.snapshot.root.clone();
+        let favorites = self.snapshot.favorites.clone();
+        let history = self.snapshot.history.clone();
+        let settings = self.snapshot.settings.clone();
+        let sender = self.event_sender.clone();
+        let context = self.gui_context.clone();
+        self.data_snapshot_pending = self.file_jobs.submit(move || {
+            let snapshot = build_snapshot(&root, &favorites, &history, &settings);
+            let _ = sender.send(super::Event::DataSnapshot(snapshot));
+            context.request_repaint();
+        });
+    }
+
+    pub(super) fn refresh_diagnostic_preview(&mut self) {
+        if self.data_log_preview_pending {
+            return;
+        }
+        let log = self.diagnostics.clone();
+        let sender = self.event_sender.clone();
+        let context = self.gui_context.clone();
+        self.data_log_preview_pending = self.file_jobs.submit(move || {
+            let _ = sender.send(super::Event::DataLogPreview(log.preview()));
+            context.request_repaint();
+        });
+    }
+
+    pub(super) fn record_diagnostic(&self, message: String) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dropped = self.dropped_diagnostics.clone();
+        let log = self.diagnostics.clone();
+        if !self.file_jobs.submit(move || {
+            let skipped = dropped.swap(0, Relaxed);
+            if skipped > 0 {
+                log.record(&format!("上次队列繁忙，跳过 {skipped} 条诊断写入。"));
+            }
+            log.record(&message);
+        }) {
+            self.dropped_diagnostics.fetch_add(1, Relaxed);
+        }
     }
 
     pub(super) fn record_observation(
@@ -898,27 +1029,36 @@ impl Launcher {
         if !self.observations.record(platform, stage, state, at, room) {
             return;
         }
-        if let Err(error) = self.observations.save(&self.snapshot.root) {
-            self.diagnostics
-                .record(&format!("运行观测记录保存失败：{error:#}"));
+        let observations = self.observations.clone();
+        let root = self.snapshot.root.clone();
+        let diagnostics = self.diagnostics.clone();
+        if !self.file_jobs.submit(move || {
+            if let Err(error) = observations.save(&root) {
+                diagnostics.record(&format!("运行观测记录保存失败：{error:#}"));
+            }
+        }) {
+            self.dropped_diagnostics
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     pub(super) fn cleanup_cache(&mut self) {
-        let result = cleanup_runtime(&self.snapshot.root)
-            .and_then(|freed| self.diagnostics.clear().map(|()| freed));
-        match result {
-            Ok(freed) => {
-                self.refresh_data_snapshot();
-                self.set_status(
-                    format!(
-                        "已清理本程序的缓存与日志（{}）。收藏、历史、配置和登录资料保持不变。",
-                        size_text(freed)
-                    ),
-                    false,
-                );
-            }
-            Err(error) => self.set_status(format!("清理未完成：{error:#}"), true),
+        if self.data_cleanup_pending {
+            return;
+        }
+        let root = self.snapshot.root.clone();
+        let log = self.diagnostics.clone();
+        let sender = self.event_sender.clone();
+        let context = self.gui_context.clone();
+        self.data_cleanup_pending = self.file_jobs.submit(move || {
+            let result = cleanup_runtime(&root)
+                .and_then(|freed| log.clear().map(|()| freed))
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(super::Event::DataCleanup(result));
+            context.request_repaint();
+        });
+        if !self.data_cleanup_pending {
+            self.set_status("文件任务较多，请稍后重试清理。", true);
         }
     }
 
@@ -932,7 +1072,6 @@ impl Launcher {
                 .clicked()
             {
                 self.refresh_data_snapshot();
-                self.set_status("已重新读取本地数据清单；未修改任何文件。", false);
             }
             if ui.button("查看本地数据").clicked() {
                 self.data_detail = true;
@@ -1183,18 +1322,17 @@ impl Launcher {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "确认退出 {} 并清除该平台凭据？播放/弹幕会话请先手动关闭。",
+                            "确认退出 {} 并清理该平台凭据和专属登录资料？请先关闭正在使用该账号的播放会话。",
                             self.platform.label()
                         ))
                         .color(ACCENT),
                     );
-                    if ui.button("确认退出登录").clicked() {
-                        let platform = self.platform;
+                    let platform = self.platform;
+                    if ui.button("确认退出登录").clicked()
+                        && self.send_store(StoreAction::AccountLogout(platform))
+                    {
                         self.logout_confirm = None;
-                        self.invalidate_login_health(platform);
-                        self.send_store(StoreAction::CredentialRemove(platform));
-                        self.diagnostics
-                            .record(&format!("已请求清除 {} 的登录凭据。", platform.label()));
+                        self.record_diagnostic(format!("已请求清除 {} 的登录凭据。", platform.label()));
                         self.set_status(
                             format!(
                                 "已请求清除 {} 的凭据；现有播放会话请手动关闭。",

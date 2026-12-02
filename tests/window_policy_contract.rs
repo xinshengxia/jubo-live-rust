@@ -85,7 +85,10 @@ fn topmost_mode_obeys_hide_when_not_foreground() {
         &state,
         area(),
     );
-    assert!(ours.visible, "clicking our own overlay/tray menu must keep it visible");
+    assert!(
+        ours.visible,
+        "clicking our own overlay/tray menu must keep it visible"
+    );
 }
 
 #[test]
@@ -121,8 +124,16 @@ fn hidden_reasons_cover_player_lifecycle() {
 fn invalid_areas_and_off_screen_origins() {
     let policy = policy_default();
     let state = player();
-    assert!(decide(policy, &state, Some(ClientArea::new(0, 0, 10, 10))).hide_reason.is_some());
-    assert!(decide(policy, &state, Some(ClientArea::new(0, 0, 20000, 720))).hide_reason.is_some());
+    assert!(
+        decide(policy, &state, Some(ClientArea::new(0, 0, 10, 10)))
+            .hide_reason
+            .is_some()
+    );
+    assert!(
+        decide(policy, &state, Some(ClientArea::new(0, 0, 20000, 720)))
+            .hide_reason
+            .is_some()
+    );
 
     let off_screen = Some(ClientArea::new(-4000, -300, 1600, 900));
     assert!(decide(policy, &state, off_screen).visible);
@@ -136,8 +147,20 @@ fn exit_grace_matches_legacy_window_policy() {
     // missing-window timeout either.
     assert!(should_exit_after_missing_window(Some(false), 0));
     assert!(!should_exit_after_missing_window(None, 0));
-    assert!(!should_exit_after_missing_window(None, WINDOW_MISSING_GRACE_MS - 1));
-    assert!(should_exit_after_missing_window(None, WINDOW_MISSING_GRACE_MS));
-    assert!(!should_exit_after_missing_window(Some(true), WINDOW_MISSING_GRACE_MS - 1));
-    assert!(should_exit_after_missing_window(Some(true), WINDOW_MISSING_GRACE_MS));
+    assert!(!should_exit_after_missing_window(
+        None,
+        WINDOW_MISSING_GRACE_MS - 1
+    ));
+    assert!(should_exit_after_missing_window(
+        None,
+        WINDOW_MISSING_GRACE_MS
+    ));
+    assert!(!should_exit_after_missing_window(
+        Some(true),
+        WINDOW_MISSING_GRACE_MS - 1
+    ));
+    assert!(should_exit_after_missing_window(
+        Some(true),
+        WINDOW_MISSING_GRACE_MS
+    ));
 }

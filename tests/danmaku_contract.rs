@@ -25,7 +25,7 @@ fn chat(text: &str) -> DanmakuMessage {
 }
 
 #[test]
-fn bounded_queue_drops_without_blocking_and_reports_disconnection() {
+fn bounded_queue_keeps_latest_chat_and_reports_disconnection() {
     let (sender, receiver) = bounded_channel(1);
     assert_eq!(
         emit(&sender, DanmakuEvent::Message(chat("first"))),
@@ -33,11 +33,12 @@ fn bounded_queue_drops_without_blocking_and_reports_disconnection() {
     );
     assert_eq!(
         emit(&sender, DanmakuEvent::Message(chat("second"))),
-        Delivery::Dropped
+        Delivery::Sent
     );
+    assert_eq!(receiver.dropped_count(), 1);
     assert_eq!(
         receiver.try_recv().unwrap(),
-        DanmakuEvent::Message(chat("first"))
+        DanmakuEvent::Message(chat("second"))
     );
     drop(receiver);
     assert_eq!(
@@ -162,7 +163,10 @@ fn douyu_checks_repeated_length_and_decodes_nested_superchat_once() {
     );
     let acknowledgement = douyu_packet("type@=loginres/", true).unwrap();
     assert_eq!(
-        DouyuDecoder::default().push(&acknowledgement).unwrap().events,
+        DouyuDecoder::default()
+            .push(&acknowledgement)
+            .unwrap()
+            .events,
         vec![DanmakuEvent::Status(
             "斗鱼弹幕服务器已连接，等待新消息".into()
         )]
@@ -361,11 +365,7 @@ fn scheduler_uses_multiple_lanes_then_waits_for_the_entry_gap_and_expires() {
             .lane,
         0
     );
-    assert!(
-        narrow
-            .push_measured(chat("too soon"), 100.0, 0.0)
-            .is_none()
-    );
+    assert!(narrow.push_measured(chat("too soon"), 100.0, 0.0).is_none());
     // 1.5s only travels 112.5 points of the required 114.
     assert!(
         narrow

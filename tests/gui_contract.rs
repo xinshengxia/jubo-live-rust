@@ -17,42 +17,40 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
-fn window_icon_is_a_self_contained_accent_play_mark() {
-    // The native window must not keep eframe's placeholder icon: the launcher
-    // supplies a 64x64 RGBA icon generated from pure arithmetic, without files.
+fn window_icon_uses_the_embedded_brand_resource() {
     let icon = app_icon();
-    assert_eq!((icon.width, icon.height), (64, 64));
-    assert_eq!(icon.rgba.len(), 64 * 64 * 4);
-    // Rounded corners stay transparent instead of painting a full square.
+    let expected = image::load_from_memory(include_bytes!("../assets/live-hub.png"))
+        .unwrap()
+        .into_rgba8();
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!((icon.width, icon.height), expected.dimensions());
+    assert_eq!(icon.rgba, expected.into_raw());
+    assert_eq!(icon.rgba[3], 0, "top-left margin is transparent");
     assert_eq!(
-        &icon.rgba[0..4],
-        &[0, 0, 0, 0],
-        "top-left corner must be transparent"
+        icon.rgba[((128 * 256 + 128) * 4) + 3],
+        255,
+        "center is opaque"
     );
-    let mut opaque = 0_usize;
-    let mut accent = 0_usize;
-    let mut play_mark = 0_usize;
-    for pixel in icon.rgba.chunks_exact(4) {
-        if pixel[3] == 255 {
-            opaque += 1;
-        }
-        if pixel[3] == 255 && pixel[0] == 244 && pixel[1] == 137 && pixel[2] == 67 {
-            accent += 1;
-        }
-        if pixel[3] == 255 && pixel[0] == 30 && pixel[1] == 24 && pixel[2] == 20 {
-            play_mark += 1;
-        }
+}
+
+#[test]
+fn windows_icon_contains_small_large_and_high_dpi_entries() {
+    let icon = include_bytes!("../assets/live-hub.ico");
+    assert_eq!(&icon[..4], &[0, 0, 1, 0]);
+    let count = u16::from_le_bytes([icon[4], icon[5]]) as usize;
+    let sizes: Vec<_> = icon[6..6 + count * 16]
+        .chunks_exact(16)
+        .map(|entry| {
+            if entry[0] == 0 {
+                256
+            } else {
+                u16::from(entry[0])
+            }
+        })
+        .collect();
+    for size in [16, 24, 32, 48, 256] {
+        assert!(sizes.contains(&size), "missing {size}px Windows icon");
     }
-    assert!(
-        opaque > (64 * 64) / 2,
-        "icon plate must cover most of the canvas"
-    );
-    assert!(accent > 1_000, "accent plate missing: {accent}");
-    assert!(play_mark > 100, "play mark missing: {play_mark}");
-    assert!(
-        accent + play_mark < 64 * 64,
-        "the icon must keep transparent margins"
-    );
 }
 
 #[test]
@@ -223,9 +221,8 @@ fn format_help_dialog_text_documents_every_supported_room_form() {
         "https://www.douyu.com/12345",
         "https://live.douyin.com/12345",
     ] {
-        Target::parse(example).unwrap_or_else(|error| {
-            panic!("documented example must parse, {example}: {error:#}")
-        });
+        Target::parse(example)
+            .unwrap_or_else(|error| panic!("documented example must parse, {example}: {error:#}"));
     }
 }
 
@@ -690,8 +687,12 @@ fn replay_classification_uses_platform_wording_and_never_claims_offline() {
     };
     assert!(huya_page_replay(r#"<div class="liveStatus-replay">"#));
     assert!(!huya_page_replay(r#"<div class="liveStatus-on">"#));
-    assert!(!huya_page_replay(r#"<style>.liveStatus-replay{color:gray}</style><div class="liveStatus-on">"#));
-    assert!(!huya_page_replay(r#"<div class="other-liveStatus-replay">"#));
+    assert!(!huya_page_replay(
+        r#"<style>.liveStatus-replay{color:gray}</style><div class="liveStatus-on">"#
+    ));
+    assert!(!huya_page_replay(
+        r#"<div class="other-liveStatus-replay">"#
+    ));
     assert_eq!(
         douyu_room_flags(&serde_json::json!({"room":{"show_status":0,"videoLoop":1}})),
         (Some(0), 1)
@@ -702,8 +703,14 @@ fn replay_classification_uses_platform_wording_and_never_claims_offline() {
     assert!(!douyu_replay_from_flags(Some(1), 1));
     assert!(!douyu_replay_from_flags(Some(0), 0));
     assert!(!douyu_replay_from_flags(Some(99), 1));
-    assert_eq!(live_hub_rust::platforms::candidate_live_status(Platform::Douyu,
-        &serde_json::json!({"show_status":1,"videoLoop":1})).as_deref(), Some("live"));
+    assert_eq!(
+        live_hub_rust::platforms::candidate_live_status(
+            Platform::Douyu,
+            &serde_json::json!({"show_status":1,"videoLoop":1})
+        )
+        .as_deref(),
+        Some("live")
+    );
     for (platform, expected) in [
         (Platform::Bili, "轮播"),
         (Platform::Huya, "重播"),

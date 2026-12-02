@@ -99,8 +99,7 @@ fn chat_frame(text: &str, nickname: &str) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 const STUB: &str = "704f436b2558b0d7a1c7e758527dd8f1";
-const SIGN_ALPHABET: &str =
-    "Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe";
+const SIGN_ALPHABET: &str = "Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe";
 
 #[test]
 fn signing_matches_the_two_public_upstream_vectors() {
@@ -114,7 +113,11 @@ fn signing_matches_the_two_public_upstream_vectors() {
     );
     // The signature alphabet deliberately contains + and /, so the join URL
     // must percent-encode it (covered below).
-    assert!(sign_with_values(STUB, 0, false, 0, 6).unwrap().contains('+'));
+    assert!(
+        sign_with_values(STUB, 0, false, 0, 6)
+            .unwrap()
+            .contains('+')
+    );
 }
 
 #[test]
@@ -123,9 +126,20 @@ fn online_signing_is_short_alphabet_bounded_and_never_cached() {
     let second = sign(STUB).unwrap();
     assert_eq!(first.chars().count(), 16);
     assert_eq!(second.chars().count(), 16);
-    assert!(first.chars().all(|character| SIGN_ALPHABET.contains(character)));
-    assert!(second.chars().all(|character| SIGN_ALPHABET.contains(character)));
-    assert_ne!(first, second, "counter/random values must change each signature");
+    assert!(
+        first
+            .chars()
+            .all(|character| SIGN_ALPHABET.contains(character))
+    );
+    assert!(
+        second
+            .chars()
+            .all(|character| SIGN_ALPHABET.contains(character))
+    );
+    assert_ne!(
+        first, second,
+        "counter/random values must change each signature"
+    );
 }
 
 #[test]
@@ -207,17 +221,54 @@ fn join_url_rejects_unsafe_hosts_and_ids() {
         cursor_random: 0,
         wrds_random: 0,
     };
-    assert!(build_join_url(&JoinRequest { host: "evil.example", ..base }).is_err());
     assert!(
-        build_join_url(&JoinRequest { host: "webcast.douyin.com.evil.com", ..base }).is_err()
+        build_join_url(&JoinRequest {
+            host: "evil.example",
+            ..base
+        })
+        .is_err()
     );
-    assert!(build_join_url(&JoinRequest { room_id: "room-1", ..base }).is_err());
-    assert!(build_join_url(&JoinRequest { user_unique_id: "", ..base }).is_err());
-    assert!(build_join_url(&JoinRequest { signature: "bad signature", ..base }).is_err());
-    assert!(build_join_url(&JoinRequest { signature: "", ..base }).is_err());
+    assert!(
+        build_join_url(&JoinRequest {
+            host: "webcast.douyin.com.evil.com",
+            ..base
+        })
+        .is_err()
+    );
+    assert!(
+        build_join_url(&JoinRequest {
+            room_id: "room-1",
+            ..base
+        })
+        .is_err()
+    );
+    assert!(
+        build_join_url(&JoinRequest {
+            user_unique_id: "",
+            ..base
+        })
+        .is_err()
+    );
+    assert!(
+        build_join_url(&JoinRequest {
+            signature: "bad signature",
+            ..base
+        })
+        .is_err()
+    );
+    assert!(
+        build_join_url(&JoinRequest {
+            signature: "",
+            ..base
+        })
+        .is_err()
+    );
     assert_eq!(WEBCAST_HOSTS.len(), 3);
     for host in WEBCAST_HOSTS {
-        assert!(build_join_url(&JoinRequest { host, ..base }).is_ok(), "{host}");
+        assert!(
+            build_join_url(&JoinRequest { host, ..base }).is_ok(),
+            "{host}"
+        );
     }
 }
 
@@ -230,7 +281,9 @@ fn heartbeat_and_ack_packets_match_the_legacy_wire_layout() {
     assert_eq!(heartbeat_packet(), vec![0x3A, 0x02, 0x68, 0x62]);
     assert_eq!(
         ack_packet(0x1234, "x"),
-        vec![0x10, 0xB4, 0x24, 0x3A, 0x03, 0x61, 0x63, 0x6B, 0x42, 0x01, 0x78]
+        vec![
+            0x10, 0xB4, 0x24, 0x3A, 0x03, 0x61, 0x63, 0x6B, 0x42, 0x01, 0x78
+        ]
     );
     let ack = ack_packet(77, "ext|value");
     let parsed = parse_push_frame(&ack).unwrap();
@@ -315,7 +368,10 @@ fn ack_internal_ext_and_log_id_are_exposed_for_the_ack_packet() {
     let frame = encode_push_frame(987_654_321, "msg", &[], &gzip(&body));
     let inspection = inspect_frame(&frame).unwrap();
     assert_eq!(inspection.log_id, 987_654_321);
-    assert_eq!(inspection.internal_ext.as_deref(), Some("internal_src:dim|seq:1"));
+    assert_eq!(
+        inspection.internal_ext.as_deref(),
+        Some("internal_src:dim|seq:1")
+    );
     assert_eq!(inspection.events.len(), 1);
     let ack = ack_packet(
         inspection.log_id,
@@ -546,7 +602,11 @@ fn gift_count_prefers_repeat_count_and_falls_back_to_combo_count() {
             _ => None,
         })
         .collect();
-    assert_eq!(counts, vec![4, 9, 1], "repeat_count wins, combo_count backs it up, never 0");
+    assert_eq!(
+        counts,
+        vec![4, 9, 1],
+        "repeat_count wins, combo_count backs it up, never 0"
+    );
 }
 
 #[test]
@@ -716,13 +776,23 @@ fn room_response_classification_separates_login_risk_and_transport() {
     assert_eq!(classify_room_response(429, None, ""), Some(RiskControl));
     // Observed 2026-10-29: a non-browser User-Agent got HTTP 200,
     // application/json and a 0-byte body instead of the room page.
-    assert_eq!(classify_room_response(200, Some("application/json"), ""), Some(RiskControl));
     assert_eq!(
-        classify_room_response(200, Some("application/json; charset=utf-8"), "{\"status_code\":0}"),
+        classify_room_response(200, Some("application/json"), ""),
+        Some(RiskControl)
+    );
+    assert_eq!(
+        classify_room_response(
+            200,
+            Some("application/json; charset=utf-8"),
+            "{\"status_code\":0}"
+        ),
         Some(RiskControl)
     );
     // A normal page or a server-side error is not risk control.
-    assert_eq!(classify_room_response(200, Some("text/html"), "<html>room</html>"), None);
+    assert_eq!(
+        classify_room_response(200, Some("text/html"), "<html>room</html>"),
+        None
+    );
     assert_eq!(classify_room_response(500, None, ""), None);
     assert!(LoginRequired.message().contains("登录"));
     assert!(LoginRequired.message().contains("auth import"));
@@ -761,7 +831,12 @@ fn room_page_classification_tells_empty_shell_rate_limit_from_format_change() {
         &format!("<script>var verifyFp='verify_'; // captcha {padding}</script>"),
     );
     assert_eq!(parse_room_page_classified(&big_shell), Err(RiskControl));
-    assert!(parse_room_page("<html>captcha 验证码</html>").unwrap_err().to_string().contains("验证"));
+    assert!(
+        parse_room_page("<html>captcha 验证码</html>")
+            .unwrap_err()
+            .to_string()
+            .contains("验证")
+    );
     // Genuinely changed/unrecognised page.
     assert_eq!(
         parse_room_page_classified("<html><body>totally new layout</body></html>"),
@@ -789,6 +864,9 @@ fn cookie_value_extracts_ttwid() {
         cookie_value("other=1; ttwid=xyz", "ttwid").as_deref(),
         Some("xyz")
     );
-    assert_eq!(cookie_value("TTWID=upper", "ttwid").as_deref(), Some("upper"));
+    assert_eq!(
+        cookie_value("TTWID=upper", "ttwid").as_deref(),
+        Some("upper")
+    );
     assert!(cookie_value("nope=1", "ttwid").is_none());
 }

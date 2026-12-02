@@ -130,7 +130,7 @@ impl Launcher {
             rect,
             10.0,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if error {
                     with_alpha(pal.danger, 0.6)
                 } else {
@@ -793,7 +793,12 @@ impl Launcher {
                 if let Some(position) = context.input(|i| i.pointer.latest_pos()) {
                     for rect in [player_card, tools_card] {
                         if rect.contains(position) {
-                            rounded_stroke(ui.painter(), rect, 10.0, Stroke::new(2.0, pal.accent));
+                            rounded_stroke(
+                                ui.painter(),
+                                rect,
+                                10.0,
+                                Stroke::new(2.0_f32, pal.accent),
+                            );
                         }
                     }
                 }
@@ -893,7 +898,7 @@ impl Launcher {
 
 fn setup_panel(ui: &Ui, rect: Rect, pal: &Pal) {
     rounded(ui.painter(), rect, 12.0, pal.card);
-    rounded_stroke(ui.painter(), rect, 12.0, Stroke::new(1.0, pal.border));
+    rounded_stroke(ui.painter(), rect, 12.0, Stroke::new(1.0_f32, pal.border));
 }
 
 fn setup_file_summary(

@@ -103,15 +103,57 @@ fn douyin_page_url(room: &str) -> String {
     }
 }
 
-/// The exact persistent profile directory shared by silent and user-visible
-/// verification: `<data dir>/douyin-verify-profile`, i.e. a sibling of the
-/// encrypted `credentials` directory owned by the vault.
+/// Silent and visible verification share the profile for the current login
+/// generation. An explicit logout rotates the generation immediately.
 pub(crate) fn verification_profile(vault: &CookieVault) -> Result<PathBuf> {
     let data_root = vault
         .root()
         .parent()
         .ok_or_else(|| anyhow!("凭据目录缺少数据根目录"))?;
-    Ok(data_root.join(VERIFY_PROFILE_DIR))
+    let directory = match vault.douyin_profile_generation()? {
+        Some(generation) => format!("{VERIFY_PROFILE_DIR}-{generation}"),
+        None => VERIFY_PROFILE_DIR.to_owned(),
+    };
+    Ok(data_root.join(directory))
+}
+
+/// Preserve previous app-owned profiles while removing them from the active
+/// verification path. If another process holds the lease, the old generation
+/// is already unusable and the rename can be retried later.
+pub(crate) fn retire_logged_out_profile(vault: &CookieVault) -> Result<bool> {
+    let current = verification_profile(vault)?;
+    let root = current.parent().context("抖音验证资料目录缺少数据根目录")?;
+    let Some(_lease) = ProfileLease::try_acquire(root)? else {
+        return Ok(false);
+    };
+    let current = verification_profile(vault)?;
+    let current_name = current.file_name().and_then(|name| name.to_str());
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let valid_generation = name
+            .strip_prefix("douyin-verify-profile-")
+            .is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if name != VERIFY_PROFILE_DIR && !valid_generation {
+            continue;
+        }
+        let path = entry.path();
+        if current_name.is_some_and(|active| active.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        browser::reject_profile_link(&path)?;
+        if entry.file_type()?.is_dir() {
+            let retired = root.join(format!(
+                "douyin-verify-retired-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::rename(&path, retired).context("无法隔离本程序的旧抖音验证资料")?;
+        }
+    }
+    Ok(true)
 }
 
 fn epoch_millis() -> u64 {
@@ -180,10 +222,7 @@ impl SilentGate {
 
     fn try_begin(self: &Arc<Self>, now_ms: u64, automatic: bool) -> Option<SilentPermit> {
         let cooldown = SILENT_COOLDOWN.as_millis().min(u64::MAX as u128) as u64;
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.in_flight || now_ms < state.cooldown_until_ms {
             return None;
         }
@@ -217,8 +256,7 @@ impl SilentPermit {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.cooldown_until_ms =
-                state.cooldown_until_ms.max(now_ms.saturating_add(cooldown));
+            state.cooldown_until_ms = state.cooldown_until_ms.max(now_ms.saturating_add(cooldown));
         }
     }
 }
@@ -297,8 +335,7 @@ impl ProfileLease {
     pub(crate) fn cooldown_remaining_ms(&self, now_ms: u64) -> u64 {
         match read_cooldown_stamp(&self.timestamp_path) {
             Some(stamp) if now_ms >= stamp.last_attempt_ms => {
-                backoff_ms(stamp.failure_streak)
-                    .saturating_sub(now_ms - stamp.last_attempt_ms)
+                backoff_ms(stamp.failure_streak).saturating_sub(now_ms - stamp.last_attempt_ms)
             }
             _ => 0,
         }
@@ -385,13 +422,15 @@ fn write_cooldown_stamp(path: &Path, last_attempt_ms: u64, failure_streak: u32) 
     }
     let _ = fs::write(
         path,
-        format!("{last_attempt_ms} {}", failure_streak.min(MAX_FAILURE_STREAK)),
+        format!(
+            "{last_attempt_ms} {}",
+            failure_streak.min(MAX_FAILURE_STREAK)
+        ),
     );
 }
 
 fn lock_is_busy(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == Some(33) // ERROR_LOCK_VIOLATION on Windows
+    error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33) // ERROR_LOCK_VIOLATION on Windows
 }
 
 fn reject_state_link(path: &Path) -> Result<()> {
@@ -541,7 +580,9 @@ where
     {
         return Ok(false);
     }
-    if cancel() { return Ok(false); }
+    if cancel() {
+        return Ok(false);
+    }
     import_verified_cookies(vault, &snapshot.cookies)?;
     note_verification_success();
     crate::diag::log(
@@ -562,6 +603,7 @@ pub(crate) struct DouyinBrowser {
     executable: PathBuf,
     profile: PathBuf,
     visible: bool,
+    vault: CookieVault,
     session: Option<browser::BrowserVerification>,
     /// Only the user-visible window takes the cross-process lease itself; the
     /// silent path already holds one for the whole refresh attempt (taking it
@@ -570,11 +612,17 @@ pub(crate) struct DouyinBrowser {
 }
 
 impl DouyinBrowser {
-    pub(crate) fn new(executable: PathBuf, profile: PathBuf, visible: bool) -> Self {
+    pub(crate) fn new(
+        executable: PathBuf,
+        profile: PathBuf,
+        visible: bool,
+        vault: &CookieVault,
+    ) -> Self {
         Self {
             executable,
             profile,
             visible,
+            vault: vault.clone(),
             session: None,
             lease: None,
         }
@@ -586,10 +634,19 @@ impl DouyinBrowser {
         <Self as VerificationBrowser>::open(self, "", cancel)
     }
 
-    pub(crate) fn capture_login(&mut self, vault: &CookieVault, cancel: &crate::login::Cancellation) -> Result<crate::login::LoginHealth> {
-        let session = self.session.as_mut().ok_or_else(|| anyhow!("专属窗口未打开，请取消后重新打开"))?;
+    pub(crate) fn capture_login(
+        &mut self,
+        vault: &CookieVault,
+        cancel: &crate::login::Cancellation,
+    ) -> Result<crate::login::LoginHealth> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| anyhow!("专属窗口未打开，请取消后重新打开"))?;
         let health = session.capture_and_verify(vault, cancel)?;
-        if health.is_valid() { note_verification_success(); }
+        if health.is_valid() {
+            note_verification_success();
+        }
         Ok(health)
     }
 
@@ -600,32 +657,34 @@ impl DouyinBrowser {
 
 impl VerificationBrowser for DouyinBrowser {
     fn open(&mut self, room: &str, cancel: &CancelProbe<'_>) -> Result<()> {
-        ensure!(
-            room.is_empty() || room_is_valid(room),
-            "抖音房间号格式无效"
-        );
+        ensure!(room.is_empty() || room_is_valid(room), "抖音房间号格式无效");
         let url = if self.visible && room.is_empty() {
             // Match the reference account-login entry. The same-origin browser
             // health check is available here; silent room recovery keeps live.*.
             crate::login::browser::login_url(Platform::Douyin).to_owned()
-        } else { douyin_page_url(room) };
+        } else {
+            douyin_page_url(room)
+        };
         if self.visible {
             let data_root = self
                 .profile
                 .parent()
                 .ok_or_else(|| anyhow!("抖音验证资料目录缺少数据根目录"))?;
-            self.lease = Some(ProfileLease::try_acquire(data_root)?.ok_or_else(|| {
-                anyhow!("另一进程正在使用抖音验证资料，请稍后重试")
-            })?);
+            self.lease = Some(
+                ProfileLease::try_acquire(data_root)?
+                    .ok_or_else(|| anyhow!("另一进程正在使用抖音验证资料，请稍后重试"))?,
+            );
         }
-        let session = browser::BrowserVerification::start(
-            Platform::Douyin,
-            &self.executable,
-            &self.profile,
-            &url,
-            self.visible,
-            cancel,
-        )?;
+        let session = self.vault.with_login_epoch(Platform::Douyin, || {
+            browser::BrowserVerification::start(
+                Platform::Douyin,
+                &self.executable,
+                &self.profile,
+                &url,
+                self.visible,
+                cancel,
+            )
+        })?;
         self.session = Some(session);
         Ok(())
     }
@@ -669,6 +728,9 @@ pub fn try_silent_refresh(
     if cancel() {
         return Ok(false);
     }
+    let Some(vault) = vault.for_automatic_verification()? else {
+        return Ok(false);
+    };
     if !room_is_valid(room) {
         crate::diag::log(
             "login",
@@ -689,7 +751,7 @@ pub fn try_silent_refresh(
             );
             return Ok(false);
         };
-        let profile = verification_profile(vault)?;
+        let profile = verification_profile(&vault)?;
         let data_root = profile
             .parent()
             .ok_or_else(|| anyhow!("抖音验证资料目录缺少数据根目录"))?;
@@ -703,6 +765,7 @@ pub fn try_silent_refresh(
             );
             return Ok(false);
         };
+        vault.verify_login_epoch(Platform::Douyin)?;
         if !lease.begin_automatic_attempt(now_ms()) {
             crate::diag::log(
                 "login",
@@ -711,8 +774,8 @@ pub fn try_silent_refresh(
             );
             return Ok(false);
         }
-        let mut window = DouyinBrowser::new(executable, profile, false);
-        let captured = refresh_core(&mut window, vault, room, cancel, &SystemClock)?;
+        let mut window = DouyinBrowser::new(executable, profile, false, &vault);
+        let captured = refresh_core(&mut window, &vault, room, cancel, &SystemClock)?;
         if captured {
             lease.note_success(now_ms());
         } else if !cancel() {
@@ -764,7 +827,9 @@ mod tests {
     }
     impl FakeClock {
         fn new(now: u64) -> Self {
-            Self { now: Cell::new(now) }
+            Self {
+                now: Cell::new(now),
+            }
         }
     }
     impl VerificationClock for FakeClock {
@@ -847,7 +912,10 @@ mod tests {
     #[test]
     fn verification_requires_a_room_title_and_the_device_cookie() {
         assert!(verification_passed("合成直播间标题", &[ttwid()]));
-        assert!(verification_passed("合成直播间标题", &[ttwid(), sessionid()]));
+        assert!(verification_passed(
+            "合成直播间标题",
+            &[ttwid(), sessionid()]
+        ));
         assert!(!verification_passed("验证码中间页", &[ttwid()]));
         assert!(!verification_passed("合成直播间标题", &[sessionid()]));
         assert!(!verification_passed("合成直播间标题", &[]));
@@ -951,10 +1019,53 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn logout_rotates_the_profile_while_another_process_still_holds_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = CookieVault::open(directory.path().join("credentials")).unwrap();
+        let old = verification_profile(&vault).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("Preferences"), "synthetic old profile").unwrap();
+        let unrelated = directory.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        let held = ProfileLease::try_acquire(directory.path())
+            .unwrap()
+            .unwrap();
+
+        vault.remove(Platform::Douyin).unwrap();
+        let fresh = verification_profile(&vault).unwrap();
+        assert_ne!(fresh, old);
+        assert!(!fresh.exists());
+        assert!(!retire_logged_out_profile(&vault).unwrap());
+        assert!(old.is_dir());
+
+        drop(held);
+        assert!(retire_logged_out_profile(&vault).unwrap());
+        assert!(!old.exists());
+        assert!(unrelated.is_dir());
+        let archived = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("douyin-verify-retired-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(archived.path().join("Preferences")).unwrap(),
+            "synthetic old profile"
+        );
+    }
+
     #[test]
     fn cross_process_cooldown_stamp_uses_60_120_300_backoff_and_success_resets_it() {
         let directory = tempfile::tempdir().unwrap();
-        let lease = ProfileLease::try_acquire(directory.path()).unwrap().unwrap();
+        let lease = ProfileLease::try_acquire(directory.path())
+            .unwrap()
+            .unwrap();
         // The first attempt is allowed; its start stamp gives the base 60 s window.
         assert!(lease.begin_automatic_attempt(1_000));
         assert!(
@@ -966,7 +1077,9 @@ mod tests {
         // The stamp survives the OS lock being released, so a different process
         // that acquires the lease later is throttled by the same state.
         drop(lease);
-        let lease = ProfileLease::try_acquire(directory.path()).unwrap().unwrap();
+        let lease = ProfileLease::try_acquire(directory.path())
+            .unwrap()
+            .unwrap();
         assert!(
             !lease.begin_automatic_attempt(69_000),
             "the persistent stamp must throttle a second process too"
@@ -991,7 +1104,11 @@ mod tests {
         assert!(!lease.begin_automatic_attempt(959_999));
         assert!(lease.begin_automatic_attempt(960_000));
         // A missing/corrupt stamp must never disable recovery forever.
-        std::fs::write(directory.path().join(VERIFY_COOLDOWN_FILE), "not-a-timestamp").unwrap();
+        std::fs::write(
+            directory.path().join(VERIFY_COOLDOWN_FILE),
+            "not-a-timestamp",
+        )
+        .unwrap();
         assert_eq!(lease.cooldown_remaining_ms(1_000_000), 0);
         assert!(lease.begin_automatic_attempt(1_000_000));
     }
@@ -1006,8 +1123,7 @@ mod tests {
         ]);
         let clock = FakeClock::new(5_000);
         let cancel = || false;
-        let captured =
-            refresh_core(&mut window, &vault, "123456789", &cancel, &clock).unwrap();
+        let captured = refresh_core(&mut window, &vault, "123456789", &cancel, &clock).unwrap();
         assert!(captured);
         assert_eq!(window.opens.get(), 1, "exactly one dedicated window");
         assert_eq!(window.closes.get(), 1, "the owned browser must be closed");
@@ -1044,8 +1160,7 @@ mod tests {
             let (_directory, vault) = temporary_vault();
             let mut window = FakeBrowser::new(snapshots);
             let clock = FakeClock::new(0);
-            let captured =
-                refresh_core(&mut window, &vault, "123456789", &cancel, &clock).unwrap();
+            let captured = refresh_core(&mut window, &vault, "123456789", &cancel, &clock).unwrap();
             assert!(!captured);
             assert_eq!(window.closes.get(), 1);
             assert!(
@@ -1060,11 +1175,8 @@ mod tests {
     fn cancellation_returns_within_two_seconds_and_closes_the_window_once() {
         let (_directory, vault) = temporary_vault();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut window = FakeBrowser::new(vec![(
-            "验证码中间页".into(),
-            vec![ttwid()],
-        )])
-        .cancel_after(cancel.clone(), 1);
+        let mut window = FakeBrowser::new(vec![("验证码中间页".into(), vec![ttwid()])])
+            .cancel_after(cancel.clone(), 1);
         let probe = {
             let cancel = cancel.clone();
             move || cancel.load(Ordering::Acquire)
@@ -1105,19 +1217,15 @@ mod tests {
     fn user_verification_capture_saves_only_after_the_page_passed() {
         let (directory, vault) = temporary_vault();
         let cancel = || false;
-        let mut captcha = FakeBrowser::new(vec![(
-            "验证码中间页".into(),
-            vec![ttwid(), sessionid()],
-        )]);
+        let mut captcha =
+            FakeBrowser::new(vec![("验证码中间页".into(), vec![ttwid(), sessionid()])]);
         assert!(!capture_visible(&mut captcha, &vault, &cancel).unwrap());
         assert!(!vault.has_credentials(Platform::Douyin).unwrap());
 
         // A stale failure backoff must be cleared by the verified credential write.
         std::fs::write(directory.path().join(VERIFY_COOLDOWN_FILE), "1 3").unwrap();
-        let mut verified = FakeBrowser::new(vec![(
-            "合成直播间标题".into(),
-            vec![ttwid(), sessionid()],
-        )]);
+        let mut verified =
+            FakeBrowser::new(vec![("合成直播间标题".into(), vec![ttwid(), sessionid()])]);
         assert!(capture_visible(&mut verified, &vault, &cancel).unwrap());
         let header = vault
             .header_for_url(Platform::Douyin, "https://live.douyin.com/")
@@ -1158,13 +1266,19 @@ mod tests {
         std::fs::create_dir_all(&data_root).expect("data root");
         let vault = CookieVault::open(data_root.join("credentials")).expect("vault");
         let refreshed = try_silent_refresh(&vault, &room, &|| false).expect("silent refresh run");
-        assert!(refreshed, "silent refresh did not capture a verified session");
+        assert!(
+            refreshed,
+            "silent refresh did not capture a verified session"
+        );
         let header = vault
             .header_for_url(Platform::Douyin, "https://live.douyin.com/")
             .expect("scoped header")
             .unwrap_or_default();
         // Do not print cookie values; only the device-cookie property is asserted.
         assert!(header.contains("ttwid="), "captured cookie set lacks ttwid");
-        assert!(!header.contains("sessionid="), "acceptance must not require a logged-in account");
+        assert!(
+            !header.contains("sessionid="),
+            "acceptance must not require a logged-in account"
+        );
     }
 }

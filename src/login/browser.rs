@@ -414,6 +414,7 @@ fn capture_verified(
     vault: &CookieVault,
     cancellation: &Cancellation,
 ) -> Result<LoginHealth> {
+    vault.verify_login_epoch(platform)?;
     let started = Instant::now();
     let cancel = CancelCheck::Token(cancellation);
     let endpoint = process.endpoint(cancel)?;
@@ -952,7 +953,8 @@ pub fn remove_platform_profiles(profile_root: &Path, platform: Platform) -> Resu
     };
     let prefix = format!("{platform}-");
     let mut wanted = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.context("无法读取网页辅助资料目录项")?;
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(suffix) = name.strip_prefix(&prefix) else {
             continue;
@@ -961,26 +963,21 @@ pub fn remove_platform_profiles(profile_root: &Path, platform: Platform) -> Resu
             continue;
         }
         let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        ensure!(
-            !metadata.file_type().is_symlink(),
-            "网页辅助资料路径不能是链接"
-        );
-        if metadata.is_dir() {
+        reject_profile_link(&path)?;
+        if entry.file_type()?.is_dir() {
             wanted.push(path);
         }
     }
     let mut removed = 0;
     for path in wanted {
+        reject_profile_link(&path)?;
         fs::remove_dir_all(&path).context("无法清理网页辅助资料目录")?;
         removed += 1;
     }
     Ok(removed)
 }
 
-fn reject_profile_link(path: &Path) -> Result<()> {
+pub(crate) fn reject_profile_link(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(!metadata.file_type().is_symlink(), "登录资料路径不能是链接");

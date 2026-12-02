@@ -62,7 +62,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::io::{ErrorKind, Read};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
@@ -937,7 +937,11 @@ fn parse_gift(raw: &[u8], depth: usize, events: &mut Vec<DanmakuEvent>) -> Resul
         kind: LiveEventKind::Gift,
         source: super::danmaku::LiveEventSource {
             user_id: user.id,
-            combo_id: if group_id == 0 { String::new() } else { group_id.to_string() },
+            combo_id: if group_id == 0 {
+                String::new()
+            } else {
+                group_id.to_string()
+            },
             cumulative: count > 0,
         },
         user: limit(&user.nickname),
@@ -985,7 +989,10 @@ fn parse_member(raw: &[u8], depth: usize, events: &mut Vec<DanmakuEvent>) -> Res
             msg_id.to_string()
         },
         kind: LiveEventKind::Enter,
-        source: super::danmaku::LiveEventSource { user_id: user.id, ..Default::default() },
+        source: super::danmaku::LiveEventSource {
+            user_id: user.id,
+            ..Default::default()
+        },
         user: limit(&user.nickname),
         text: "进入直播间".to_owned(),
         count: 1,
@@ -1683,24 +1690,7 @@ fn resolve_room(
 }
 
 fn tcp_connect(host: &str, port: u16, cancellation: &Cancellation) -> Result<TcpStream> {
-    let addresses: Vec<SocketAddr> = (host, port).to_socket_addrs()?.take(8).collect();
-    for address in addresses {
-        if cancellation.is_cancelled() {
-            bail!("已取消");
-        }
-        // Only known platform endpoints reach this function; local TUN fake-IP
-        // answers are allowed because TLS still verifies the endpoint hostname.
-        if !crate::danmaku::is_allowed_danmaku_address(address.ip()) {
-            continue;
-        }
-        if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-            return Ok(stream);
-        }
-    }
-    bail!("抖音弹幕节点连接失败")
+    crate::danmaku::tcp_connect(host, port, cancellation).context("抖音弹幕节点连接失败")
 }
 
 type DouyinSocket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -1802,26 +1792,36 @@ fn read_loop(
     mut socket: DouyinSocket,
     sender: &crate::danmaku::EventSender,
     cancellation: &Cancellation,
+    status: &str,
+    established: &mut Option<Instant>,
 ) -> Result<()> {
     let started = Instant::now();
     let mut watch = HeartbeatAckWatch::new(HEARTBEAT_ACK_TIMEOUT_MS);
-    let mut last_heartbeat = Instant::now();
+    socket.send(Message::Binary(heartbeat_packet().into()))?;
+    watch.begin(0);
+    let mut last_heartbeat = started;
     while !cancellation.is_cancelled() {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(started).as_millis() as u64;
+        if watch.should_reconnect(elapsed_ms) {
+            bail!("抖音弹幕连续两次心跳没有回包");
+        }
         if now.duration_since(last_heartbeat) >= HEARTBEAT_INTERVAL {
             socket.send(Message::Binary(heartbeat_packet().into()))?;
             watch.begin(elapsed_ms);
             last_heartbeat = now;
-        }
-        if watch.should_reconnect(elapsed_ms) {
-            bail!("抖音弹幕连续两次心跳没有回包");
         }
         match socket.read() {
             Ok(Message::Binary(bytes)) => match inspect_frame(&bytes) {
                 Ok(inspection) => {
                     if inspection.heartbeat {
                         watch.acknowledge();
+                    }
+                    if established.is_none() && (inspection.heartbeat || inspection.messages > 0) {
+                        *established = Some(Instant::now());
+                        if send_status(sender, status) {
+                            return Ok(());
+                        }
                     }
                     if let Some(internal_ext) = inspection.internal_ext
                         && inspection.log_id != 0
@@ -1863,6 +1863,8 @@ fn run_once(
     sender: &crate::danmaku::EventSender,
     cancellation: &Cancellation,
     source: Option<&dyn CookieSource>,
+    preferred_host: &mut usize,
+    stable: &mut bool,
 ) -> Result<()> {
     let (room, cookies) = resolve_room(target, cancellation, source)?;
     if cancellation.is_cancelled() {
@@ -1874,7 +1876,10 @@ fn run_once(
         return Ok(());
     }
     let mut last_error = None;
-    for host in WEBCAST_HOSTS {
+    let first_host = *preferred_host;
+    for offset in 0..WEBCAST_HOSTS.len() {
+        let index = (first_host + offset) % WEBCAST_HOSTS.len();
+        let host = WEBCAST_HOSTS[index];
         if cancellation.is_cancelled() {
             return Ok(());
         }
@@ -1902,14 +1907,23 @@ fn run_once(
                 } else {
                     "抖音弹幕服务器已连接，等待新消息"
                 };
-                if send_status(sender, status) {
-                    return Ok(());
+                let mut established = None;
+                match read_loop(socket, sender, cancellation, status, &mut established) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        if established.is_some_and(|at| at.elapsed() >= STABLE_CONNECTION) {
+                            *preferred_host = index;
+                            *stable = true;
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                    }
                 }
-                return read_loop(socket, sender, cancellation);
             }
             Err(error) => last_error = Some(error),
         }
     }
+    *preferred_host = (first_host + 1) % WEBCAST_HOSTS.len();
     Err(last_error.unwrap_or_else(|| anyhow!("抖音弹幕节点都不可用")))
 }
 
@@ -2028,12 +2042,20 @@ pub fn connect_with_cookie_source(
     );
     target.validate()?;
     let mut reconnects = 0_u32;
+    let mut preferred_host = 0;
     loop {
         if cancellation.is_cancelled() {
             return Ok(());
         }
-        let started = Instant::now();
-        match run_once(target, &sender, &cancellation, source.as_deref()) {
+        let mut stable = false;
+        match run_once(
+            target,
+            &sender,
+            &cancellation,
+            source.as_deref(),
+            &mut preferred_host,
+            &mut stable,
+        ) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if cancellation.is_cancelled() {
@@ -2056,7 +2078,12 @@ pub fn connect_with_cookie_source(
                         return Ok(());
                     }
                 }
-                reconnects = next_reconnect_count(reconnects, started.elapsed());
+                let connected_duration = if stable {
+                    STABLE_CONNECTION
+                } else {
+                    Duration::ZERO
+                };
+                reconnects = next_reconnect_count(reconnects, connected_duration);
                 let delay = reconnect_delay(reconnects);
                 if send_status(
                     &sender,

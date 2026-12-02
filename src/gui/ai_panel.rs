@@ -141,7 +141,13 @@ impl Launcher {
             self.set_status("请先在“DeepSeek AI 设置”里填写自己的 API Key。", true);
             return;
         }
-        let query = crate::search::SearchQuery::new(&self.search_input, &self.search_game, &self.search_identity, &self.search_alias).text();
+        let query = crate::search::SearchQuery::new(
+            &self.search_input,
+            &self.search_game,
+            &self.search_identity,
+            &self.search_alias,
+        )
+        .text();
         if query.is_empty() {
             self.set_status("请输入研究的主播昵称。", true);
             return;
@@ -234,7 +240,11 @@ impl Launcher {
                     .weak(),
                 );
                 if !result.sources.is_empty() {
-                    ui.label(RichText::new("可追溯来源（点击经系统浏览器打开）：").small().strong());
+                    ui.label(
+                        RichText::new("可追溯来源（点击经系统浏览器打开）：")
+                            .small()
+                            .strong(),
+                    );
                     for source in &result.sources {
                         if ui
                             .button(format!("打开来源 · {}", source.title))
@@ -246,7 +256,9 @@ impl Launcher {
                     }
                 }
                 if result.candidates.is_empty() {
-                    ui.label(RichText::new("本次没有返回可核验的新候选；原平台结果已保留。").small());
+                    ui.label(
+                        RichText::new("本次没有返回可核验的新候选；原平台结果已保留。").small(),
+                    );
                 } else {
                     ui.label(
                         RichText::new(format!("研究候选（{}）：", result.candidates.len()))

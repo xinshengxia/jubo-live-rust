@@ -7,13 +7,7 @@
 use anyhow::{Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
-/// Which configurable external tool a path field refers to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolKind {
-    Mpv,
-    PotPlayer,
-    YtDlp,
-}
+pub use crate::core::PlayerTool as ToolKind;
 
 impl ToolKind {
     pub fn label(self) -> &'static str {
@@ -87,11 +81,19 @@ pub fn validate_tool_path(tool: ToolKind, value: &str) -> Result<Option<PathBuf>
         tool.label(),
         tool.names()[0]
     );
-    let path = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")) {
+    let path = if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+    {
         ensure!(path.is_file(), "快捷方式不存在，请重新选择");
         super::tool_setup::resolve_shortcut(&path)?
-    } else { path };
-    if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("url")) {
+    } else {
+        path
+    };
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("url"))
+    {
         bail!("网页快捷方式不能用作播放器，请选择程序文件或直接指向程序的 .lnk");
     }
     let metadata = match std::fs::metadata(&path) {
@@ -224,21 +226,32 @@ pub fn detect_tools(tool: ToolKind) -> Vec<PathBuf> {
             }
         }
     }
-    let extras = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        .map(|root| vec![root.join("Programs/mpv"), root.join("Programs/yt-dlp"), root.join("Programs/DAUM/PotPlayer")])
+    let extras = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|root| {
+            vec![
+                root.join("Programs/mpv"),
+                root.join("Programs/yt-dlp"),
+                root.join("Programs/DAUM/PotPlayer"),
+            ]
+        })
         .unwrap_or_default();
     let directories = tool_candidates(tool, &executable_dir, &path_dirs, &program_files, &extras);
     let mut found = Vec::new();
     for directory in directories {
         for name in tool.names() {
             let path = directory.join(name);
-            if path.is_file() && !found.contains(&path) { found.push(path); }
+            if path.is_file() && !found.contains(&path) {
+                found.push(path);
+            }
         }
     }
     found
 }
 
-pub fn detect_tool(tool: ToolKind) -> Option<PathBuf> { detect_tools(tool).into_iter().next() }
+pub fn detect_tool(tool: ToolKind) -> Option<PathBuf> {
+    detect_tools(tool).into_iter().next()
+}
 
 /// Opens the native Windows "open file" dialog. Returns None when the user
 /// cancels, the platform is not Windows, or the dialog cannot be shown (the UI

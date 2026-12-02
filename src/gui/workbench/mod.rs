@@ -13,11 +13,11 @@
 
 use super::*;
 
-use super::theme::{self, ts};
+use super::theme;
 pub(super) use super::theme::{Palette, blend, font, font_bold as bold, with_alpha};
 use eframe::egui::{
     Align2, Color32, FontId, Id, Painter, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle,
-    Ui, Vec2, pos2, vec2,
+    Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 /// The shared design-system palette; page code keeps the short alias.
@@ -111,7 +111,7 @@ pub(super) fn rounded_stroke(painter: &Painter, rect: Rect, radius: f32, stroke:
 }
 
 pub(super) fn hline(painter: &Painter, rect: Rect, y: f32, color: Color32) {
-    painter.hline(rect.x_range(), y, Stroke::new(1.0, color));
+    painter.hline(rect.x_range(), y, Stroke::new(1.0_f32, color));
 }
 
 /// Vertical gradient clipped to a rounded rectangle shape.
@@ -210,14 +210,33 @@ pub(super) fn draw_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Col
     match glyph {
         Glyph::Refresh => {
             for start in [192.0_f32, 12.0] {
-                let arc = (0..=14).map(|i| {
-                    let a = (start + 138.0 * i as f32 / 14.0).to_radians();
-                    pos2(x + size * (0.5 + a.cos() / 3.0), y + size * (0.5 + a.sin() / 3.0))
-                }).collect();
+                let arc = (0..=14)
+                    .map(|i| {
+                        let a = (start + 138.0 * i as f32 / 14.0).to_radians();
+                        pos2(
+                            x + size * (0.5 + a.cos() / 3.0),
+                            y + size * (0.5 + a.sin() / 3.0),
+                        )
+                    })
+                    .collect();
                 painter.add(egui::Shape::line(arc, stroke));
             }
-            poly(&[(19.0 / 24.0, 3.0 / 24.0), (19.0 / 24.0, 8.0 / 24.0), (14.0 / 24.0, 8.0 / 24.0)], false);
-            poly(&[(5.0 / 24.0, 21.0 / 24.0), (5.0 / 24.0, 16.0 / 24.0), (10.0 / 24.0, 16.0 / 24.0)], false);
+            poly(
+                &[
+                    (19.0 / 24.0, 3.0 / 24.0),
+                    (19.0 / 24.0, 8.0 / 24.0),
+                    (14.0 / 24.0, 8.0 / 24.0),
+                ],
+                false,
+            );
+            poly(
+                &[
+                    (5.0 / 24.0, 21.0 / 24.0),
+                    (5.0 / 24.0, 16.0 / 24.0),
+                    (10.0 / 24.0, 16.0 / 24.0),
+                ],
+                false,
+            );
         }
         Glyph::Favorites => {
             let mut points = Vec::new();
@@ -384,19 +403,13 @@ pub(super) fn draw_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Col
     }
 }
 
-/// Brand mark: accent rounded square with a white monitor-play glyph.
-pub(super) fn brand_mark(painter: &Painter, rect: Rect, pal: &Pal) {
-    let radius = (rect.height() / 4.0).clamp(4.0, 9.0);
-    rounded(painter, rect, radius, pal.accent);
-    // The original WorkbenchBrandMark draws an 18px-wide white monitor inside
-    // the 30px tile (pad = 22% => screen width = Width - 2*pad), so the glyph
-    // box is 72% of the tile, not the tiny centred square we used before.
-    let glyph_size = (rect.width() * 0.72).max(6.0);
-    let glyph = Rect::from_center_size(
-        rect.center() + vec2(0.0, rect.height() * 0.03),
-        Vec2::splat(glyph_size),
+fn brand_mark(painter: &Painter, rect: Rect, texture: &egui::TextureHandle) {
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
-    draw_glyph(painter, glyph, Glyph::Monitor, Color32::WHITE, 1.5);
 }
 
 // ---------------------------------------------------------------------------
@@ -422,18 +435,40 @@ pub(super) fn button(
     button_with_icon(ui, rect, text, kind, pal, enabled, None)
 }
 
+fn control_id(ui: &mut Ui, kind: &str) -> Id {
+    let id = ui.next_auto_id().with(kind);
+    ui.skip_ahead_auto_ids(1);
+    id
+}
+
+fn focus_outline(ui: &Ui, response: &Response, radius: f32, palette: &Pal) {
+    if response.has_focus() && response.enabled() {
+        rounded_stroke(
+            ui.painter(),
+            response.rect.shrink(2.0),
+            radius,
+            Stroke::new(2.0_f32, palette.accent),
+        );
+    }
+}
+
 fn button_with_icon(
-    ui: &mut Ui, rect: Rect, text: &str, kind: Btn, pal: &Pal, enabled: bool, icon: Option<Glyph>,
+    ui: &mut Ui,
+    rect: Rect,
+    text: &str,
+    kind: Btn,
+    pal: &Pal,
+    enabled: bool,
+    icon: Option<Glyph>,
 ) -> Response {
-    let id = ui
-        .id()
-        .with(("wb-button", rect.left() as i32, rect.top() as i32, text));
+    let id = control_id(ui, "button");
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
     let response = ui.interact(rect, id, sense);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, text));
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let radius = 8.0;
@@ -500,15 +535,46 @@ fn button_with_icon(
         }
     };
     rounded(ui.painter(), rect, radius, fill);
-    rounded_stroke(ui.painter(), rect, radius, Stroke::new(1.0, border));
+    rounded_stroke(ui.painter(), rect, radius, Stroke::new(1.0_f32, border));
     if let Some(glyph) = icon {
-        let icon_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 10.0), Vec2::splat(20.0));
-        draw_glyph(ui.painter(), icon_rect, glyph, if enabled && kind != Btn::Primary { pal.accent } else { fore }, 1.6);
-        let label = Rect::from_min_max(pos2(icon_rect.right() + 6.0, rect.top()), rect.right_bottom());
-        text_in(ui.painter(), label, text, font(12.0), fore, Align2::LEFT_CENTER);
+        let icon_rect = Rect::from_min_size(
+            pos2(rect.left() + 10.0, rect.center().y - 10.0),
+            Vec2::splat(20.0),
+        );
+        draw_glyph(
+            ui.painter(),
+            icon_rect,
+            glyph,
+            if enabled && kind != Btn::Primary {
+                pal.accent
+            } else {
+                fore
+            },
+            1.6,
+        );
+        let label = Rect::from_min_max(
+            pos2(icon_rect.right() + 6.0, rect.top()),
+            rect.right_bottom(),
+        );
+        text_in(
+            ui.painter(),
+            label,
+            text,
+            font(12.0),
+            fore,
+            Align2::LEFT_CENTER,
+        );
     } else {
-        text_in(ui.painter(), rect, text, font(12.0), fore, Align2::CENTER_CENTER);
+        text_in(
+            ui.painter(),
+            rect,
+            text,
+            font(12.0),
+            fore,
+            Align2::CENTER_CENTER,
+        );
     }
+    focus_outline(ui, &response, radius, pal);
     response
 }
 
@@ -521,10 +587,10 @@ pub(super) fn pill(
     pal: &Pal,
     tab: bool,
 ) -> Response {
-    let id = ui
-        .id()
-        .with(("wb-pill", rect.left() as i32, rect.top() as i32, text));
+    let id = control_id(ui, "pill");
     let response = ui.interact(rect, id, Sense::click());
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, text));
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
     let radius = 8.0;
@@ -554,7 +620,7 @@ pub(super) fn pill(
         )
     };
     rounded(ui.painter(), rect, radius, fill);
-    rounded_stroke(ui.painter(), rect, radius, Stroke::new(1.0, border));
+    rounded_stroke(ui.painter(), rect, radius, Stroke::new(1.0_f32, border));
     text_in(
         ui.painter(),
         rect,
@@ -563,6 +629,7 @@ pub(super) fn pill(
         fore,
         Align2::CENTER_CENTER,
     );
+    focus_outline(ui, &response, radius, pal);
     response
 }
 
@@ -610,10 +677,12 @@ pub(super) fn field_label(ui: &mut Ui, rect: Rect, label: &str, scope: Option<&s
 }
 
 fn fresh_enter(input: &egui::InputState) -> bool {
-    input.events.iter().any(|event| matches!(event,
-        egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
-        if !modifiers.command && !modifiers.alt && !modifiers.ctrl
-    ))
+    input.events.iter().any(|event| {
+        matches!(event,
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+            if !modifiers.command && !modifiers.alt && !modifiers.ctrl
+        )
+    })
 }
 
 /// Single-line text input in the original ModernInput style: card fill, 5px
@@ -628,7 +697,14 @@ pub(super) fn input(
     workbench_input(ui, rect, text, hint_text, pal, false)
 }
 
-fn workbench_input(ui: &mut Ui, rect: Rect, text: &mut String, hint_text: &str, pal: &Pal, keep_focus: bool) -> Response {
+fn workbench_input(
+    ui: &mut Ui,
+    rect: Rect,
+    text: &mut String,
+    hint_text: &str,
+    pal: &Pal,
+    keep_focus: bool,
+) -> Response {
     let id = ui.next_auto_id().with(("wb-input", hint_text));
     let inner = rect.shrink2(vec2(8.0, 2.0));
     // The surface and border are painted before the text widget so the text
@@ -640,7 +716,11 @@ fn workbench_input(ui: &mut Ui, rect: Rect, text: &mut String, hint_text: &str, 
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     let edit = egui::TextEdit::singleline(text);
-    let edit = if keep_focus { edit.return_key(None) } else { edit };
+    let edit = if keep_focus {
+        edit.return_key(None)
+    } else {
+        edit
+    };
     let response = child.add(
         edit.id(id)
             .frame(false)
@@ -655,7 +735,7 @@ fn workbench_input(ui: &mut Ui, rect: Rect, text: &mut String, hint_text: &str, 
         rect,
         5.0,
         Stroke::new(
-            if focused { 1.6 } else { 1.0 },
+            if focused { 1.6 } else { 1.0_f32 },
             if focused { pal.accent } else { pal.border },
         ),
     );
@@ -684,7 +764,7 @@ pub(super) fn multiline(ui: &mut Ui, rect: Rect, text: &mut String, pal: &Pal) -
         rect,
         5.0,
         Stroke::new(
-            if focused { 1.6 } else { 1.0 },
+            if focused { 1.6 } else { 1.0_f32 },
             if focused { pal.accent } else { pal.border },
         ),
     );
@@ -694,11 +774,11 @@ pub(super) fn multiline(ui: &mut Ui, rect: Rect, text: &mut String, pal: &Pal) -
 fn draw_chevron_down(ui: &Ui, rect: Rect, color: Color32) {
     ui.painter().line_segment(
         [rect.left_top(), rect.center_bottom()],
-        Stroke::new(1.2, color),
+        Stroke::new(1.2_f32, color),
     );
     ui.painter().line_segment(
         [rect.center_bottom(), rect.right_top()],
-        Stroke::new(1.2, color),
+        Stroke::new(1.2_f32, color),
     );
 }
 
@@ -738,7 +818,7 @@ pub(super) fn dropdown(
         rect,
         5.0,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if open || hovered {
                 pal.border_hover
             } else {
@@ -747,6 +827,8 @@ pub(super) fn dropdown(
         ),
     );
     let label = items.get(*selected).copied().unwrap_or("");
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, label));
+    focus_outline(ui, &response, 5.0, pal);
     text_in(
         ui.painter(),
         rect.shrink2(vec2(9.0, 0.0)),
@@ -771,11 +853,9 @@ pub(super) fn dropdown(
     let mut popup_rect: Option<Rect> = None;
     let mut picked = false;
     if open {
-        // Keep the popup alive for this pass; egui discards popups that are not
-        // redrawn, which is exactly what broke the previous implementation.
-        ui.memory_mut(|memory| memory.keep_popup_open(popup_id));
         if let Some(inner) = egui::Popup::from_response(&response)
-            .open(true)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
             .align(egui::RectAlign::BOTTOM_START)
             .gap(2.0)
             .width(rect.width())
@@ -800,6 +880,9 @@ pub(super) fn dropdown(
                         .stroke(Stroke::NONE)
                         .corner_radius(4),
                     );
+                    if !open_before && selected_row {
+                        row.request_focus();
+                    }
                     if row.clicked() {
                         *selected = index;
                         response.mark_changed();
@@ -812,6 +895,7 @@ pub(super) fn dropdown(
         }
         if picked {
             egui::Popup::close_id(&context, popup_id);
+            response.request_focus();
             open = false;
         } else {
             let clicked = context.input(|input| input.pointer.any_click());
@@ -823,6 +907,9 @@ pub(super) fn dropdown(
             let escape = context.input(|input| input.key_pressed(egui::Key::Escape));
             if outside || escape {
                 egui::Popup::close_id(&context, popup_id);
+                if escape {
+                    response.request_focus();
+                }
                 open = false;
             }
         }
@@ -838,14 +925,14 @@ pub(super) fn checkbox(
     value: &mut bool,
     pal: &Pal,
 ) -> Response {
-    let id = ui
-        .id()
-        .with(("wb-checkbox", rect.left() as i32, rect.top() as i32, label));
+    let id = control_id(ui, "checkbox");
     let mut response = ui.interact(rect, id, Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
     }
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *value, label));
+    focus_outline(ui, &response, 3.0, pal);
     let box_size = 14.0;
     let box_rect = Rect::from_min_size(
         pos2(rect.left(), rect.center().y - box_size / 2.0),
@@ -861,7 +948,12 @@ pub(super) fn checkbox(
             1.8,
         );
     } else {
-        rounded_stroke(ui.painter(), box_rect, 3.0, Stroke::new(1.0, pal.border));
+        rounded_stroke(
+            ui.painter(),
+            box_rect,
+            3.0,
+            Stroke::new(1.0_f32, pal.border),
+        );
     }
     text_in(
         ui.painter(),
@@ -879,10 +971,10 @@ pub(super) fn checkbox(
 }
 
 pub(super) fn link(ui: &mut Ui, rect: Rect, text: &str, pal: &Pal) -> Response {
-    let id = ui
-        .id()
-        .with(("wb-link", rect.left() as i32, rect.top() as i32, text));
+    let id = control_id(ui, "link");
     let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Link, true, text));
+    focus_outline(ui, &response, 3.0, pal);
     let color = if response.hovered() {
         pal.accent_hover
     } else {
@@ -971,10 +1063,13 @@ pub(super) fn avatar(
 }
 
 pub(super) fn spinner(ui: &mut Ui, center: egui::Pos2, pal: &Pal) {
+    ui.painter().circle_stroke(
+        center,
+        7.0,
+        Stroke::new(1.6_f32, with_alpha(pal.accent, 0.23)),
+    );
     ui.painter()
-        .circle_stroke(center, 7.0, Stroke::new(1.6, with_alpha(pal.accent, 0.23)));
-    ui.painter()
-        .circle_stroke(center, 7.0, Stroke::new(1.6, pal.accent));
+        .circle_stroke(center, 7.0, Stroke::new(1.6_f32, pal.accent));
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,7 +1186,7 @@ impl Launcher {
             pos2(rect.left() + 14.0, rect.top() + 8.0),
             Vec2::splat(18.0),
         );
-        brand_mark(ui.painter(), icon, pal);
+        brand_mark(ui.painter(), icon, &self.brand_texture);
         text_in(
             painter,
             Rect::from_min_size(pos2(rect.left() + 40.0, rect.top()), vec2(80.0, CHROME_H)),
@@ -1136,6 +1231,14 @@ impl Launcher {
                 Vec2::splat(30.0),
             );
             let response = ui.interact(dot_rect, Id::new(("traffic-dot", index)), Sense::click());
+            let label = match kind {
+                Glyph::Min => "最小化窗口",
+                Glyph::Max if maximized => "还原窗口",
+                Glyph::Max => "最大化窗口",
+                _ => "关闭窗口",
+            };
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            focus_outline(ui, &response, 12.0, pal);
             let color = match kind {
                 Glyph::Close => Color32::from_rgb(0xFF, 0x5F, 0x57),
                 Glyph::Max => Color32::from_rgb(0x28, 0xC8, 0x40),
@@ -1175,13 +1278,13 @@ impl Launcher {
         painter.vline(
             rect.right() - 0.5,
             rect.y_range(),
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0_f32, pal.border),
         );
         let mark = Rect::from_min_size(
             pos2(rect.left() + 12.0, rect.top() + 22.0),
             Vec2::splat(30.0),
         );
-        brand_mark(ui.painter(), mark, pal);
+        brand_mark(ui.painter(), mark, &self.brand_texture);
         text_in(
             painter,
             Rect::from_min_size(
@@ -1201,7 +1304,11 @@ impl Launcher {
         // Reserve the bottom action even at the minimum supported window height.
         let compact = rect.height() < 525.0;
         let mut y = rect.top() + 100.0;
-        for (index, page) in Page::ALL.into_iter().filter(|p| *p != Page::Updates).enumerate() {
+        for (index, page) in Page::ALL
+            .into_iter()
+            .filter(|p| *p != Page::Updates)
+            .enumerate()
+        {
             if index == Page::SETTINGS_GROUP {
                 group_rect =
                     Rect::from_min_size(pos2(rect.left() + 12.0, y + 10.0), vec2(140.0, 16.0));
@@ -1217,6 +1324,9 @@ impl Launcher {
             let item = Rect::from_min_size(pos2(rect.left() + NAV_INDENT, y), vec2(NAV_W, height));
             let selected = self.page == page;
             let response = ui.interact(item, Id::new(("nav", page.key())), Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, page.title())
+            });
             let hovered = response.hovered();
             let fill = if selected {
                 if response.is_pointer_button_down_on() {
@@ -1234,6 +1344,7 @@ impl Launcher {
             if fill.a() > 0 {
                 rounded(ui.painter(), item, 7.0, fill);
             }
+            focus_outline(ui, &response, 7.0, pal);
             let fore = if selected {
                 pal.selection_text
             } else {
@@ -1266,9 +1377,17 @@ impl Launcher {
             pos2(rect.left() + NAV_INDENT, rect.bottom() - 48.0),
             vec2(rect.width() - 2.0 * NAV_INDENT, 36.0),
         );
-        let label = self.updater.available.as_ref()
-            .map(|v| format!("更新至 {v}")).unwrap_or_else(|| "检查更新".into());
-        let style = if self.page == Page::Updates { Btn::Primary } else { Btn::Secondary };
+        let label = self
+            .updater
+            .available
+            .as_ref()
+            .map(|v| format!("更新至 {v}"))
+            .unwrap_or_else(|| "检查更新".into());
+        let style = if self.page == Page::Updates {
+            Btn::Primary
+        } else {
+            Btn::Secondary
+        };
         if button_with_icon(ui, update, &label, style, pal, true, Some(Glyph::Refresh)).clicked() {
             self.show_page(Page::Updates);
             self.updater.check(&self.snapshot.root);
@@ -1338,7 +1457,9 @@ impl Launcher {
             Page::Players => self.players_page(&mut page_ui, host, context, pal),
             Page::Danmaku => self.danmaku_page(&mut page_ui, host, context, pal),
             Page::Accounts => self.accounts_workbench_page(&mut page_ui, host, context),
-            Page::Updates => self.updater.page(&mut page_ui, &self.snapshot.root, pal.card),
+            Page::Updates => self
+                .updater
+                .page(&mut page_ui, &self.snapshot.root, pal.card),
             Page::Data => self.data_workbench_page(&mut page_ui, host, context, pal),
         }
         self.footer(ui, footer, context, pal);
@@ -1369,8 +1490,11 @@ impl Launcher {
                 pos2(status_rect.left() + 6.5, status_rect.center().y),
                 Vec2::splat(13.0),
             );
-            ui.painter()
-                .circle_stroke(circle.center(), 6.5, Stroke::new(1.2, pal.text_secondary));
+            ui.painter().circle_stroke(
+                circle.center(),
+                6.5,
+                Stroke::new(1.2_f32, pal.text_secondary),
+            );
             draw_glyph(
                 ui.painter(),
                 circle.shrink(3.0),
@@ -1517,7 +1641,7 @@ impl Launcher {
                     rect,
                     6.0,
                     Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if selected {
                             pal.selection_border
                         } else {

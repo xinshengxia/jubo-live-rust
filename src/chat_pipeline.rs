@@ -147,7 +147,11 @@ impl ChatPipeline {
 
     fn build(settings: DanmakuBehavior, derived_rate: f32) -> Self {
         let rules = crate::danmaku_rules::compile_with_users(
-            &settings.blocked_keywords, &settings.blocked_users, &[], &[]);
+            &settings.blocked_keywords,
+            &settings.blocked_users,
+            &[],
+            &[],
+        );
         let gate = if settings.smooth_admission {
             Some(AdmissionGate::with_default_rate(
                 settings.admission_per_second,
@@ -174,7 +178,9 @@ impl ChatPipeline {
     /// keyed by id — e.g. the overlay's highlight colour set — must key it off
     /// the *returned* id, never the wire id, or merged messages lose that state.
     pub fn admit(&mut self, mut message: DanmakuMessage, now: f64) -> Option<PendingMessage> {
-        if self.rules.is_blocked(&message) { return None; }
+        if self.rules.is_blocked(&message) {
+            return None;
+        }
         if !self.mode_visible(message.mode) {
             return None;
         }
@@ -261,10 +267,20 @@ impl ChatPipeline {
 
     pub fn allows_event(&self, user_id: u64, user: &str, text: &str) -> bool {
         !self.rules.is_blocked(&DanmakuMessage {
-            image_url: None, id: String::new(), user: user.into(), text: text.into(),
-            mode: DanmakuMode::Scroll, color: 0xffffff, font_size: 25,
-            user_id, user_level: 0, guard_level: 0, medal: None,
-            image_width: 0, image_height: 0, image_large: false,
+            image_url: None,
+            id: String::new(),
+            user: user.into(),
+            text: text.into(),
+            mode: DanmakuMode::Scroll,
+            color: 0xffffff,
+            font_size: 25,
+            user_id,
+            user_level: 0,
+            guard_level: 0,
+            medal: None,
+            image_width: 0,
+            image_height: 0,
+            image_large: false,
         })
     }
     pub fn count(&self, id: &str) -> u32 {

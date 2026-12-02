@@ -18,9 +18,9 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{ErrorKind, Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, TcpStream},
     sync::{
-        Arc, Mutex, Condvar,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, TrySendError},
     },
@@ -203,86 +203,183 @@ impl Cancellation {
 // Preserve arrival order while making room for paid-message/delete/control
 // events under a chat flood. Capacity is hard-bounded and producers never wait.
 struct EventQueueState {
-    queue: VecDeque<DanmakuEvent>, capacity: usize, senders: usize,
-    receiver_alive: bool, dropped: u64,
+    queue: VecDeque<DanmakuEvent>,
+    latest_status: Option<String>,
+    capacity: usize,
+    senders: usize,
+    receiver_alive: bool,
+    dropped: u64,
 }
-struct EventQueue { state: Mutex<EventQueueState>, wake: Condvar }
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    wake: Condvar,
+}
 pub struct EventSender(Arc<EventQueue>);
 pub struct EventReceiver(Arc<EventQueue>);
 impl Clone for EventSender {
     fn clone(&self) -> Self {
-        if let Ok(mut state) = self.0.state.lock() { state.senders += 1; }
+        if let Ok(mut state) = self.0.state.lock() {
+            state.senders += 1;
+        }
         Self(self.0.clone())
     }
 }
 impl Drop for EventSender {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() { state.senders = state.senders.saturating_sub(1); }
+        if let Ok(mut state) = self.0.state.lock() {
+            state.senders = state.senders.saturating_sub(1);
+        }
         self.0.wake.notify_all();
     }
 }
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() { state.receiver_alive = false; state.queue.clear(); }
+        if let Ok(mut state) = self.0.state.lock() {
+            state.receiver_alive = false;
+            state.queue.clear();
+            state.latest_status = None;
+        }
         self.0.wake.notify_all();
     }
 }
 fn event_priority(event: &DanmakuEvent) -> u8 {
-    match event { DanmakuEvent::Message(_) => 0, DanmakuEvent::Live(_) => 1,
-        DanmakuEvent::Status(_) => 2, DanmakuEvent::SuperChat(_) => 3,
-        DanmakuEvent::DeleteSuperChat(_) => 4 }
+    match event {
+        DanmakuEvent::Message(_) => 0,
+        DanmakuEvent::Live(_) => 1,
+        DanmakuEvent::Status(_) => 2,
+        DanmakuEvent::SuperChat(_) => 3,
+        DanmakuEvent::DeleteSuperChat(_) => 4,
+    }
 }
 impl EventSender {
-    pub fn try_send(&self, event: DanmakuEvent) -> std::result::Result<(), mpsc::TrySendError<DanmakuEvent>> {
-        let Ok(mut state) = self.0.state.lock() else { return Err(mpsc::TrySendError::Disconnected(event)); };
-        if !state.receiver_alive { return Err(mpsc::TrySendError::Disconnected(event)); }
+    pub fn try_send(
+        &self,
+        event: DanmakuEvent,
+    ) -> std::result::Result<(), mpsc::TrySendError<DanmakuEvent>> {
+        let Ok(mut state) = self.0.state.lock() else {
+            return Err(mpsc::TrySendError::Disconnected(event));
+        };
+        if !state.receiver_alive {
+            return Err(mpsc::TrySendError::Disconnected(event));
+        }
+        if let DanmakuEvent::Status(status) = event {
+            if state.latest_status.replace(status).is_some() {
+                state.dropped = state.dropped.saturating_add(1);
+            }
+            drop(state);
+            self.0.wake.notify_one();
+            return Ok(());
+        }
         if state.queue.len() >= state.capacity {
             let priority = event_priority(&event);
             // Evict the oldest event of the *lowest* eligible priority. Taking
             // the first lower-priority event can discard an SC for a delete
             // while ordinary chat still occupies a later slot.
-            let eviction = state.queue.iter().map(event_priority).enumerate()
-                .filter(|(_, old_priority)| *old_priority < priority)
-                .min_by_key(|(_, old_priority)| *old_priority)
-                .map(|(index, _)| index);
+            let replace_same = matches!(&event, DanmakuEvent::Message(_));
+            let eviction = if state
+                .queue
+                .front()
+                .is_some_and(|old| event_priority(old) == 0 && (priority > 0 || replace_same))
+            {
+                Some(0)
+            } else {
+                state
+                    .queue
+                    .iter()
+                    .map(event_priority)
+                    .enumerate()
+                    .filter(|(_, old)| *old < priority || (replace_same && *old == priority))
+                    .min_by_key(|(_, old)| *old)
+                    .map(|(index, _)| index)
+            };
             if let Some(index) = eviction {
-                state.queue.remove(index); state.dropped = state.dropped.saturating_add(1);
+                state.queue.remove(index);
+                state.dropped = state.dropped.saturating_add(1);
             } else {
                 state.dropped = state.dropped.saturating_add(1);
                 return Err(mpsc::TrySendError::Full(event));
             }
         }
-        state.queue.push_back(event); drop(state); self.0.wake.notify_one(); Ok(())
+        state.queue.push_back(event);
+        drop(state);
+        self.0.wake.notify_one();
+        Ok(())
     }
 }
 impl EventReceiver {
     pub fn try_recv(&self) -> std::result::Result<DanmakuEvent, mpsc::TryRecvError> {
-        let mut state = self.0.state.lock().map_err(|_| mpsc::TryRecvError::Disconnected)?;
-        if let Some(event) = state.queue.pop_front() { return Ok(event); }
-        Err(if state.senders == 0 { mpsc::TryRecvError::Disconnected } else { mpsc::TryRecvError::Empty })
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| mpsc::TryRecvError::Disconnected)?;
+        if let Some(status) = state.latest_status.take() {
+            return Ok(DanmakuEvent::Status(status));
+        }
+        if let Some(event) = state.queue.pop_front() {
+            return Ok(event);
+        }
+        Err(if state.senders == 0 {
+            mpsc::TryRecvError::Disconnected
+        } else {
+            mpsc::TryRecvError::Empty
+        })
     }
-    pub fn recv_timeout(&self, timeout: Duration) -> std::result::Result<DanmakuEvent, mpsc::RecvTimeoutError> {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<DanmakuEvent, mpsc::RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.0.state.lock().map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
         loop {
-            if let Some(event) = state.queue.pop_front() { return Ok(event); }
-            if state.senders == 0 { return Err(mpsc::RecvTimeoutError::Disconnected); }
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { return Err(mpsc::RecvTimeoutError::Timeout); };
-            let (next, _) = self.0.wake.wait_timeout(state, wait).map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
+            if let Some(status) = state.latest_status.take() {
+                return Ok(DanmakuEvent::Status(status));
+            }
+            if let Some(event) = state.queue.pop_front() {
+                return Ok(event);
+            }
+            if state.senders == 0 {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            };
+            let (next, _) = self
+                .0
+                .wake
+                .wait_timeout(state, wait)
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
             state = next;
         }
     }
-    pub fn dropped_count(&self) -> u64 { self.0.state.lock().map(|s| s.dropped).unwrap_or(0) }
+    pub fn dropped_count(&self) -> u64 {
+        self.0.state.lock().map(|s| s.dropped).unwrap_or(0)
+    }
 }
 pub fn bounded_channel(capacity: usize) -> (EventSender, EventReceiver) {
-    let shared = Arc::new(EventQueue { state: Mutex::new(EventQueueState {
-        queue: VecDeque::new(), capacity: capacity.clamp(1, MAX_QUEUE_CAPACITY),
-        senders: 1, receiver_alive: true, dropped: 0,
-    }), wake: Condvar::new() });
+    let shared = Arc::new(EventQueue {
+        state: Mutex::new(EventQueueState {
+            queue: VecDeque::new(),
+            latest_status: None,
+            capacity: capacity.clamp(1, MAX_QUEUE_CAPACITY),
+            senders: 1,
+            receiver_alive: true,
+            dropped: 0,
+        }),
+        wake: Condvar::new(),
+    });
     (EventSender(shared.clone()), EventReceiver(shared))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery { Sent, Dropped, Closed }
+pub enum Delivery {
+    Sent,
+    Dropped,
+    Closed,
+}
 pub fn emit(sender: &EventSender, event: DanmakuEvent) -> Delivery {
     match sender.try_send(event) {
         Ok(()) => Delivery::Sent,
@@ -537,7 +634,11 @@ fn decode_bili_json(bytes: &[u8], output: &mut Vec<DanmakuEvent>) -> Result<()> 
                     combo_id: first_text(&data["combo_id"], &data["batch_combo_id"]),
                     cumulative: cmd == "COMBO_SEND",
                 },
-                id: if cmd == "COMBO_SEND" { String::new() } else { first_text(&data["tid"], &data["id"]) },
+                id: if cmd == "COMBO_SEND" {
+                    String::new()
+                } else {
+                    first_text(&data["tid"], &data["id"])
+                },
                 kind,
                 user,
                 text: rich::sanitize_event_text(&event_text, MAX_TEXT_CHARS),
@@ -619,7 +720,11 @@ fn decode_bili_json(bytes: &[u8], output: &mut Vec<DanmakuEvent>) -> Result<()> 
                                 output.push(DanmakuEvent::Live(LiveEvent {
                                     id: String::new(),
                                     source: LiveEventSource {
-                                        user_id: fields.iter().find(|f| f.tag == 1).and_then(|f| f.number).unwrap_or(0),
+                                        user_id: fields
+                                            .iter()
+                                            .find(|f| f.tag == 1)
+                                            .and_then(|f| f.number)
+                                            .unwrap_or(0),
                                         ..Default::default()
                                     },
                                     kind: if kind == Some(1) {
@@ -652,7 +757,11 @@ fn decode_bili_json(bytes: &[u8], output: &mut Vec<DanmakuEvent>) -> Result<()> 
                                     if !name.is_empty() {
                                         output.push(DanmakuEvent::Live(LiveEvent {
                                             source: LiveEventSource {
-                                                user_id: fields.iter().find(|f| f.tag == 1).and_then(|f| f.number).unwrap_or(0),
+                                                user_id: fields
+                                                    .iter()
+                                                    .find(|f| f.tag == 1)
+                                                    .and_then(|f| f.number)
+                                                    .unwrap_or(0),
                                                 ..Default::default()
                                             },
                                             id: proto_bytes(&g, 9)
@@ -712,11 +821,22 @@ pub fn bili_packet(operation: u32, version: u16, body: &[u8]) -> Result<Vec<u8>>
 
 /// Includes concatenated packets and bounded nested zlib/Brotli packets.
 pub fn decode_bili(bytes: &[u8]) -> Result<Vec<DanmakuEvent>> {
+    Ok(decode_bili_frame(bytes)?.events)
+}
+
+#[derive(Default)]
+struct BiliBatch {
+    events: Vec<DanmakuEvent>,
+    heartbeat_ack: bool,
+    authenticated: bool,
+}
+
+fn decode_bili_frame(bytes: &[u8]) -> Result<BiliBatch> {
     ensure!(
         bytes.len() <= MAX_WIRE_BYTES,
         "Bilibili frame exceeds wire budget"
     );
-    let mut output = Vec::new();
+    let mut output = BiliBatch::default();
     let mut budget = MAX_EXPANDED_BYTES;
     bili_packets(bytes, 0, &mut budget, &mut output)?;
     Ok(output)
@@ -726,7 +846,7 @@ fn bili_packets(
     mut bytes: &[u8],
     depth: usize,
     budget: &mut usize,
-    output: &mut Vec<DanmakuEvent>,
+    output: &mut BiliBatch,
 ) -> Result<()> {
     ensure!(depth <= 4, "danmaku compression nesting exceeds limit");
     while !bytes.is_empty() {
@@ -749,20 +869,32 @@ fn bili_packets(
                 let decoded = expand(brotli::Decompressor::new(payload, 4096), budget)?;
                 bili_packets(&decoded, depth + 1, budget, output)?;
             }
-            (5, 0 | 1) => decode_bili_json(payload, output)?,
+            (5, 0 | 1) => decode_bili_json(payload, &mut output.events)?,
             (5, _) => bail!("unsupported Bilibili compression version"),
+            (3, _) => {
+                ensure!(payload.len() >= 4, "B站心跳回执格式不完整");
+                output.heartbeat_ack = true;
+                // The server can echo the sent heartbeat text outside the
+                // response's declared length (blivedm ws_base.py).
+                if &bytes[length..] == b"[object Object]" {
+                    break;
+                }
+            }
             (8, _) => {
                 let value: Value = serde_json::from_slice(payload)?;
                 let code = value["code"]
                     .as_i64()
                     .context("B站弹幕认证回执缺少有效结果码")?;
                 ensure!(code == 0, "B站弹幕认证未通过（错误码 {code}）");
-                output.push(DanmakuEvent::Status("B站弹幕已认证，等待新消息".into()));
+                output.authenticated = true;
+                output
+                    .events
+                    .push(DanmakuEvent::Status("B站弹幕已认证，等待新消息".into()));
             }
             _ => {}
         }
         ensure!(
-            output.len() <= MAX_EVENTS_PER_FRAME,
+            output.events.len() <= MAX_EVENTS_PER_FRAME,
             "too many danmaku events"
         );
         bytes = &bytes[length..];
@@ -816,6 +948,8 @@ pub struct DouyuDecoder {
 pub struct DouyuBatch {
     pub events: Vec<DanmakuEvent>,
     pub ping_requested: bool,
+    protocol_activity: bool,
+    authenticated: bool,
 }
 
 impl DouyuDecoder {
@@ -851,11 +985,15 @@ impl DouyuDecoder {
             ensure!(frame[length + 3] == 0, "Douyu frame lacks terminator");
             let body = std::str::from_utf8(&frame[12..length + 3])?;
             let fields = decode_stt(body)?;
+            batch.protocol_activity |= fields.get("type").is_some_and(|kind| !kind.is_empty());
             match fields.get("type").map(String::as_str) {
                 Some("pingreq") => batch.ping_requested = true,
-                Some("loginres") => batch
-                    .events
-                    .push(DanmakuEvent::Status("斗鱼弹幕服务器已连接，等待新消息".into())),
+                Some("loginres") => {
+                    batch.authenticated = true;
+                    batch.events.push(DanmakuEvent::Status(
+                        "斗鱼弹幕服务器已连接，等待新消息".into(),
+                    ));
+                }
                 Some("chatmsg") => {
                     if let Some(event) = douyu_message(&fields) {
                         batch.events.push(DanmakuEvent::Message(event));
@@ -1200,11 +1338,7 @@ pub fn decode_frame(platform: Platform, bytes: &[u8]) -> Result<Vec<DanmakuEvent
 
 /// Start on a caller-owned worker thread. Cancellation is polled during receive
 /// and backoff; bounded platform handshakes may finish before cancellation returns.
-pub fn connect(
-    target: &Target,
-    sender: EventSender,
-    cancellation: Cancellation,
-) -> Result<()> {
+pub fn connect(target: &Target, sender: EventSender, cancellation: Cancellation) -> Result<()> {
     connect_inner(target, sender, cancellation, None)
 }
 
@@ -1273,10 +1407,19 @@ fn connect_inner(
         Platform::Bili => {}
     }
     let mut attempt = 0_u32;
+    let mut node_offset = 0_usize;
     while !cancellation.is_cancelled() {
+        let mut established = None;
         let result = match target.platform {
-            Platform::Bili => bili_once(target, &sender, &cancellation, source.clone()),
-            Platform::Douyu => douyu_once(target, &sender, &cancellation),
+            Platform::Bili => bili_once(
+                target,
+                &sender,
+                &cancellation,
+                source.clone(),
+                node_offset,
+                &mut established,
+            ),
+            Platform::Douyu => douyu_once(target, &sender, &cancellation, &mut established),
             _ => unreachable!(),
         };
         if cancellation.is_cancelled() {
@@ -1291,7 +1434,13 @@ fn connect_inner(
         if emit(&sender, DanmakuEvent::Status(status)) == Delivery::Closed {
             return Ok(());
         }
-        attempt = attempt.saturating_add(1);
+        node_offset = node_offset.wrapping_add(1);
+        attempt = if established.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(30))
+        {
+            1
+        } else {
+            attempt.saturating_add(1)
+        };
         cancellable_wait(&cancellation, Duration::from_secs(1_u64 << attempt.min(5)));
     }
     Ok(())
@@ -1325,19 +1474,26 @@ pub(crate) fn is_allowed_danmaku_address(address: IpAddr) -> bool {
     }
 }
 
-fn tcp_connect(host: &str, port: u16, cancel: &Cancellation) -> Result<TcpStream> {
-    let mut addresses: Vec<SocketAddr> = (host, port).to_socket_addrs()?.take(8).collect();
+pub(crate) fn tcp_connect(host: &str, port: u16, cancel: &Cancellation) -> Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut addresses =
+        crate::network::resolve_addresses_cancellable(host, port, Duration::from_secs(3), || {
+            cancel.is_cancelled()
+        })?;
     // Try IPv4 first: proxy fake-IP v6 answers can burn the whole connect budget.
     addresses.sort_by_key(|address| !address.is_ipv4());
-    for address in addresses {
+    addresses.retain(|address| is_allowed_danmaku_address(address.ip()));
+    let count = addresses.len().min(8);
+    for (index, address) in addresses.into_iter().take(count).enumerate() {
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
-        // Only known platform endpoints call this function.
-        if !is_allowed_danmaku_address(address.ip()) {
-            continue;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        let timeout = (remaining / (count - index) as u32).max(Duration::from_millis(1));
+        if let Ok(stream) = TcpStream::connect_timeout(&address, timeout) {
             stream.set_nodelay(true)?;
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -1345,6 +1501,82 @@ fn tcp_connect(host: &str, port: u16, cancel: &Cancellation) -> Result<TcpStream
         }
     }
     bail!("danmaku endpoint connection failed")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BiliNode<'a> {
+    host: &'a str,
+    port: u16,
+}
+
+impl BiliNode<'_> {
+    fn websocket_url(self) -> String {
+        if self.port == 443 {
+            format!("wss://{}/sub", self.host)
+        } else {
+            format!("wss://{}:{}/sub", self.host, self.port)
+        }
+    }
+
+    fn request(
+        self,
+        source: Option<&dyn CookieSource>,
+    ) -> Result<tungstenite::handshake::client::Request> {
+        let url = self.websocket_url();
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("Origin", "https://live.bilibili.com".parse()?);
+        // Keep stored cookies on the existing standard HTTPS origin. On
+        // another TCP port the approved WSS node receives only protocol auth.
+        if self.port == 443
+            && let Some(cookie) = session::scoped_cookie(source, Platform::Bili, &url)?
+        {
+            request.headers_mut().insert(
+                "Cookie",
+                cookie
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("B站 WebSocket 凭据格式无效"))?,
+            );
+        }
+        Ok(request)
+    }
+}
+
+fn bili_nodes(info: &Value) -> Vec<BiliNode<'_>> {
+    let mut nodes = Vec::new();
+    for entry in info["host_list"].as_array().into_iter().flatten().take(16) {
+        let Some(host) = entry["host"].as_str() else {
+            continue;
+        };
+        let port = match entry.get("wss_port") {
+            None => Some(443),
+            Some(value) => value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .or_else(|| value.as_str().and_then(|port| port.parse().ok())),
+        };
+        if let Some(port) = port
+            && host.len() <= 253
+            && host.ends_with(".bilibili.com")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && (port == 443 || (port != 0 && host.ends_with(".chat.bilibili.com")))
+        {
+            let node = BiliNode { host, port };
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
+    }
+    if nodes.is_empty() {
+        nodes.push(BiliNode {
+            host: "broadcastlv.chat.bilibili.com",
+            port: 443,
+        });
+    }
+    nodes
 }
 
 fn ws_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: Duration) -> Result<()> {
@@ -1362,6 +1594,8 @@ fn bili_once(
     sender: &EventSender,
     cancel: &Cancellation,
     source: Option<Arc<dyn CookieSource>>,
+    node_offset: usize,
+    established: &mut Option<Instant>,
 ) -> Result<()> {
     let (buvid, uid, info, active_source) = if let Some(source) = source {
         let header = session::scoped_cookie(
@@ -1411,33 +1645,10 @@ fn bili_once(
     let token = info["token"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing Bilibili danmaku token"))?;
-    let host = info["host_list"]
-        .as_array()
-        .and_then(|hosts| hosts.first())
-        .and_then(|h| h["host"].as_str())
-        .unwrap_or("broadcastlv.chat.bilibili.com");
-    ensure!(
-        host.ends_with(".bilibili.com")
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
-        "unexpected Bilibili danmaku endpoint"
-    );
-    let stream = tcp_connect(host, 443, cancel)?;
-    let ws_url = format!("wss://{host}/sub");
-    let mut request = ws_url.clone().into_client_request()?;
-    request
-        .headers_mut()
-        .insert("Origin", "https://live.bilibili.com".parse()?);
-    if let Some(cookie) = session::scoped_cookie(active_source.as_deref(), Platform::Bili, &ws_url)?
-    {
-        request.headers_mut().insert(
-            "Cookie",
-            cookie
-                .parse()
-                .map_err(|_| anyhow::anyhow!("B站 WebSocket 凭据格式无效"))?,
-        );
-    }
+    let nodes = bili_nodes(&info);
+    let node = nodes[node_offset % nodes.len()];
+    let stream = tcp_connect(node.host, node.port, cancel)?;
+    let request = node.request(active_source.as_deref())?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WIRE_BYTES))
         .max_frame_size(Some(MAX_WIRE_BYTES));
@@ -1465,7 +1676,15 @@ fn bili_once(
         bili_packet(2, 1, b"[object Object]")?.into(),
     ))?;
     let mut last_heartbeat = Instant::now();
+    let auth_deadline = last_heartbeat + Duration::from_secs(10);
+    let mut last_ack = last_heartbeat;
     while !cancel.is_cancelled() {
+        if established.is_none() && Instant::now() >= auth_deadline {
+            bail!("B站弹幕认证回执超时");
+        }
+        if last_ack.elapsed() >= Duration::from_secs(70) {
+            bail!("B站弹幕连续缺少心跳回执");
+        }
         if last_heartbeat.elapsed() >= Duration::from_secs(30) {
             socket.send(Message::Binary(
                 bili_packet(2, 1, b"[object Object]")?.into(),
@@ -1474,7 +1693,14 @@ fn bili_once(
         }
         match socket.read() {
             Ok(Message::Binary(bytes)) => {
-                for event in decode_bili(&bytes)? {
+                let batch = decode_bili_frame(&bytes)?;
+                if batch.authenticated {
+                    established.get_or_insert_with(Instant::now);
+                }
+                if batch.heartbeat_ack {
+                    last_ack = Instant::now();
+                }
+                for event in batch.events {
                     if emit(sender, event) == Delivery::Closed {
                         return Ok(());
                     }
@@ -1710,6 +1936,7 @@ fn douyu_once(
     target: &Target,
     sender: &EventSender,
     cancel: &Cancellation,
+    established: &mut Option<Instant>,
 ) -> Result<()> {
     ensure!(
         !target.room.is_empty() && target.room.bytes().all(|b| b.is_ascii_digit()),
@@ -1729,7 +1956,15 @@ fn douyu_once(
     let mut buffer = [0; 8192];
     let heartbeat = douyu_packet("type@=mrkl/", false)?;
     let mut last_heartbeat = Instant::now();
+    let auth_deadline = last_heartbeat + Duration::from_secs(12);
+    let mut last_activity = last_heartbeat;
     while !cancel.is_cancelled() {
+        if established.is_none() && Instant::now() >= auth_deadline {
+            bail!("斗鱼弹幕登录回执超时");
+        }
+        if last_activity.elapsed() >= Duration::from_secs(95) {
+            bail!("斗鱼弹幕长时间没有有效的协议回应");
+        }
         if last_heartbeat.elapsed() >= Duration::from_secs(40) {
             stream.write_all(&heartbeat)?;
             last_heartbeat = Instant::now();
@@ -1738,6 +1973,12 @@ fn douyu_once(
             Ok(0) => return Ok(()),
             Ok(count) => {
                 let batch = decoder.push(&buffer[..count])?;
+                if batch.authenticated {
+                    established.get_or_insert_with(Instant::now);
+                }
+                if batch.protocol_activity {
+                    last_activity = Instant::now();
+                }
                 if batch.ping_requested {
                     stream.write_all(&heartbeat)?;
                 }
@@ -2455,12 +2696,12 @@ mod tests {
     /// Queue pressure must never sacrifice paid/control events for ordinary
     /// chat: the overlay's single inbox carries SC cards and deletes too.
     #[test]
-    fn chat_pressure_drops_newest_chat_but_keeps_control_events() {
+    fn chat_pressure_preserves_newest_chat_and_control_events() {
         let (sender, receiver) = bounded_channel(2);
         assert_eq!(emit(&sender, chat("a")), Delivery::Sent);
         assert_eq!(emit(&sender, chat("b")), Delivery::Sent);
-        // Full of ordinary chat: another chat message is dropped in arrival order.
-        assert_eq!(emit(&sender, chat("c")), Delivery::Dropped);
+        // Drop the oldest ordinary chat under a live flood.
+        assert_eq!(emit(&sender, chat("c")), Delivery::Sent);
         // A control event makes room by evicting the oldest chat message instead.
         assert_eq!(
             emit(&sender, DanmakuEvent::DeleteSuperChat("sc-1".into())),
@@ -2468,14 +2709,89 @@ mod tests {
         );
         assert_eq!(receiver.dropped_count(), 2);
         match receiver.try_recv() {
-            Ok(DanmakuEvent::Message(message)) => assert_eq!(message.id, "b"),
+            Ok(DanmakuEvent::Message(message)) => assert_eq!(message.id, "c"),
             other => panic!("expected the surviving chat message, got {other:?}"),
         }
         assert!(matches!(
             receiver.try_recv(),
             Ok(DanmakuEvent::DeleteSuperChat(id)) if id == "sc-1"
         ));
-        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn full_status_queue_keeps_the_newest_status() {
+        let (sender, receiver) = bounded_channel(1);
+        let delete = DanmakuEvent::DeleteSuperChat("preserve".into());
+        assert_eq!(emit(&sender, delete.clone()), Delivery::Sent);
+        assert_eq!(
+            emit(&sender, DanmakuEvent::Status("previous".into())),
+            Delivery::Sent
+        );
+        assert_eq!(
+            emit(&sender, DanmakuEvent::Status("current".into())),
+            Delivery::Sent
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            DanmakuEvent::Status("current".into())
+        );
+        assert_eq!(receiver.try_recv().unwrap(), delete);
+        assert_eq!(receiver.dropped_count(), 1);
+    }
+
+    #[test]
+    fn bili_discovery_preserves_multiple_approved_candidates() {
+        let info = serde_json::json!({
+            "host_list": [
+                {"host": "first.chat.bilibili.com", "wss_port": 443},
+                {"host": "invalid.example.invalid", "wss_port": 443},
+                {"host": "nonstandard.chat.bilibili.com", "wss_port": 8443},
+                {"host": "wrong-service.api.bilibili.com", "wss_port": 8443},
+                {"host": "invalid-port.chat.bilibili.com", "wss_port": 0},
+                {"host": "first.chat.bilibili.com"},
+                {"host": "backup.chat.bilibili.com", "wss_port": 443}
+            ]
+        });
+        let nodes = bili_nodes(&info);
+        let urls: Vec<_> = nodes.iter().map(|node| node.websocket_url()).collect();
+        assert_eq!(
+            urls,
+            [
+                "wss://first.chat.bilibili.com/sub",
+                "wss://nonstandard.chat.bilibili.com:8443/sub",
+                "wss://backup.chat.bilibili.com/sub",
+            ]
+        );
+        struct SyntheticCookie;
+        impl CookieSource for SyntheticCookie {
+            fn header_for_url(&self, _: Platform, address: &str) -> Result<Option<String>> {
+                assert_eq!(address, "https://first.chat.bilibili.com/sub");
+                Ok(Some("synthetic=fixture".into()))
+            }
+        }
+        assert!(
+            nodes[0]
+                .request(Some(&SyntheticCookie))
+                .unwrap()
+                .headers()
+                .contains_key("Cookie")
+        );
+        assert!(
+            !nodes[1]
+                .request(Some(&SyntheticCookie))
+                .unwrap()
+                .headers()
+                .contains_key("Cookie")
+        );
+        let mut packet = bili_packet(3, 1, &[0, 0, 0, 42]).unwrap();
+        packet.extend_from_slice(b"[object Object]");
+        let batch = decode_bili_frame(&packet).unwrap();
+        assert!(batch.heartbeat_ack);
+        assert!(batch.events.is_empty());
     }
 
     #[test]
@@ -2485,7 +2801,8 @@ mod tests {
                 "id": "sc-keep", "user": "synthetic", "text": "paid",
                 "price_cents": 100, "duration_secs": 60
             }
-        })).unwrap();
+        }))
+        .unwrap();
         for paid_first in [true, false] {
             let (sender, receiver) = bounded_channel(2);
             let events = if paid_first {
@@ -2493,7 +2810,9 @@ mod tests {
             } else {
                 [chat("discard"), paid.clone()]
             };
-            for event in events { assert_eq!(emit(&sender, event), Delivery::Sent); }
+            for event in events {
+                assert_eq!(emit(&sender, event), Delivery::Sent);
+            }
             assert_eq!(
                 emit(&sender, DanmakuEvent::DeleteSuperChat("sc-other".into())),
                 Delivery::Sent
@@ -2509,14 +2828,27 @@ mod tests {
 
     #[test]
     fn pressure_preserves_control_before_chat_and_oldest_same_priority_order() {
-        let (sender, receiver) = bounded_channel(3);
-        for event in [DanmakuEvent::Status("keep".into()), chat("old"), chat("new")] {
+        let (sender, receiver) = bounded_channel(2);
+        for event in [
+            DanmakuEvent::Status("keep".into()),
+            chat("old"),
+            chat("new"),
+        ] {
             assert_eq!(emit(&sender, event), Delivery::Sent);
         }
-        assert_eq!(emit(&sender, DanmakuEvent::DeleteSuperChat("sc".into())), Delivery::Sent);
-        assert_eq!(receiver.try_recv().unwrap(), DanmakuEvent::Status("keep".into()));
+        assert_eq!(
+            emit(&sender, DanmakuEvent::DeleteSuperChat("sc".into())),
+            Delivery::Sent
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            DanmakuEvent::Status("keep".into())
+        );
         assert_eq!(receiver.try_recv().unwrap(), chat("new"));
-        assert_eq!(receiver.try_recv().unwrap(), DanmakuEvent::DeleteSuperChat("sc".into()));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            DanmakuEvent::DeleteSuperChat("sc".into())
+        );
     }
 
     #[test]
@@ -2525,7 +2857,10 @@ mod tests {
         let clone = sender.clone();
         drop(sender);
         // One sender (the clone) is still alive: no data, but not disconnected.
-        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         drop(clone);
         assert!(matches!(
             receiver.try_recv(),

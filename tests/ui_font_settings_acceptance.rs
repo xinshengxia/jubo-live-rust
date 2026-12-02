@@ -39,20 +39,31 @@ fn persisted_font_settings_round_trip_through_the_store() {
     assert_eq!(reopened.settings().ui_font_percent, 115);
     let document: serde_json::Value =
         serde_json::from_slice(&fs::read(directory.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(document["settings"]["ui_font_key"], serde_json::json!("harmony"));
-    assert_eq!(document["settings"]["ui_font_percent"], serde_json::json!(115));
+    assert_eq!(
+        document["settings"]["ui_font_key"],
+        serde_json::json!("harmony")
+    );
+    assert_eq!(
+        document["settings"]["ui_font_percent"],
+        serde_json::json!(115)
+    );
 }
 
 #[test]
 fn old_state_without_ui_font_fields_loads_documented_defaults() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("state.json");
-    let legacy = br#"{"schema_version":1,"settings":{"mpv":"players/mpv.exe"},"favorites":[],"history":[]}"#;
+    let legacy =
+        br#"{"schema_version":1,"settings":{"mpv":"players/mpv.exe"},"favorites":[],"history":[]}"#;
     fs::write(&path, legacy).unwrap();
     let store = Store::open(directory.path().to_owned()).unwrap();
     assert_eq!(store.settings().ui_font_key, "auto");
     assert_eq!(store.settings().ui_font_percent, 100);
-    assert_eq!(fs::read(&path).unwrap(), legacy, "opening must not rewrite old state");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        legacy,
+        "opening must not rewrite old state"
+    );
 }
 
 #[test]
@@ -64,8 +75,15 @@ fn invalid_persisted_font_settings_are_rejected_without_rewriting() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("state.json");
         fs::write(&path, invalid).unwrap();
-        assert!(Store::open(directory.path().to_owned()).is_err(), "must reject {invalid}");
-        assert_eq!(fs::read(&path).unwrap(), invalid.as_bytes(), "invalid file stays untouched");
+        assert!(
+            Store::open(directory.path().to_owned()).is_err(),
+            "must reject {invalid}"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            invalid.as_bytes(),
+            "invalid file stays untouched"
+        );
     }
 }
 

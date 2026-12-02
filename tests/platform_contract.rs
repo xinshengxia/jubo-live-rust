@@ -19,16 +19,20 @@ fn media_addresses_reject_private_untrusted_and_credential_urls() {
     }
     // Unknown public CDNs are accepted (platforms rotate hostnames); the
     // private-answer check still refuses an internal destination without DNS.
-    assert!(validate_media_url_with_resolver(
-        "https://bilivideo.com.attacker.invalid/live.flv",
-        &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
-    )
-    .is_ok());
-    assert!(validate_media_url_with_resolver(
-        "https://bilivideo.com.attacker.invalid/live.flv",
-        &|_| Some(vec!["127.0.0.1".parse().unwrap()]),
-    )
-    .is_err());
+    assert!(
+        validate_media_url_with_resolver(
+            "https://bilivideo.com.attacker.invalid/live.flv",
+            &|_| Some(vec!["8.8.8.8".parse().unwrap()]),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_media_url_with_resolver(
+            "https://bilivideo.com.attacker.invalid/live.flv",
+            &|_| Some(vec!["127.0.0.1".parse().unwrap()]),
+        )
+        .is_err()
+    );
     // The protocol is preserved for http media targets: not every CDN endpoint
     // has an equivalent HTTPS service.
     assert_eq!(
@@ -172,11 +176,13 @@ fn douyin_accepts_observed_douyinliving_cdn_and_preserves_http() {
     assert!(accepted.is_ok(), "new public CDN rejected: {accepted:?}");
     assert!(parse_douyin_page(&new_cdn, &Quality::Best).is_ok());
     // A target that resolves into the private range is still refused.
-    assert!(validate_media_url_with_resolver(
-        "https://pull-flv-new.douyincdn9.example/stream.flv",
-        &|_| Some(vec!["10.1.2.3".parse().unwrap()]),
-    )
-    .is_err());
+    assert!(
+        validate_media_url_with_resolver(
+            "https://pull-flv-new.douyincdn9.example/stream.flv",
+            &|_| Some(vec!["10.1.2.3".parse().unwrap()]),
+        )
+        .is_err()
+    );
 }
 
 #[test]

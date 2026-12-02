@@ -230,7 +230,11 @@ fn synthetic_relay_sequence_updates_relay_and_state_hints() {
 
     // A freshly confirmed live room can override a *completed* connection's
     // last offline status; polling the same historical record cannot undo it.
-    hints.observe_room(&RoomObservation { state: RoomState::Live, title: None, note: String::new() });
+    hints.observe_room(&RoomObservation {
+        state: RoomState::Live,
+        title: None,
+        note: String::new(),
+    });
     assert_eq!(read(&relay), "RECONNECTING");
     let mut historical = telemetry("ended", 0);
     historical.waiting_state = Some("offline".into());
@@ -245,7 +249,11 @@ fn synthetic_relay_sequence_updates_relay_and_state_hints() {
     // Media for the same room starts flowing again: the room-state file may say
     // LIVE now (the relay confirmed the room is broadcasting).
     observe(telemetry("streaming", 0), 5);
-    assert_eq!(read(&state), "OFFLINE", "stale streaming status without bytes is not live evidence");
+    assert_eq!(
+        read(&state),
+        "OFFLINE",
+        "stale streaming status without bytes is not live evidence"
+    );
     observe(telemetry("streaming", 1000), 6);
     assert_eq!(read(&relay), "ONLINE");
     assert_eq!(read(&state), "LIVE");
@@ -407,9 +415,16 @@ fn titles_and_reload_work_under_unicode_and_comma_directories() {
     let root = temp.path().join("中文,路径");
     let hints = prepare(&root, Platform::Douyin, "1", "主播", "标题", true, None);
     let arguments = hints.script_opts(&root.join("标题.lua"), Some(&root.join("刷新.lua")));
-    assert!(arguments.iter().any(|s| s.to_string_lossy().ends_with("中文,路径/刷新.lua")));
+    assert!(
+        arguments
+            .iter()
+            .any(|s| s.to_string_lossy().ends_with("中文,路径/刷新.lua"))
+    );
     hints.observe(&PlaybackEvent::RelayStatistics {
-        telemetry: RelayTelemetry { waiting_state: Some("verification".into()), ..telemetry("waiting", 0) },
+        telemetry: RelayTelemetry {
+            waiting_state: Some("verification".into()),
+            ..telemetry("waiting", 0)
+        },
     });
     assert_eq!(read(hints.paths().relay.as_ref().unwrap()), "VERIFICATION");
 }
@@ -452,7 +467,10 @@ fn a_new_session_never_inherits_previous_hints() {
     );
     assert_ne!(second.paths().directory, first_directory);
     assert_eq!(read(second.paths().relay.as_ref().unwrap()), "");
-    assert!(read(&second.paths().state).starts_with("UNKNOWN|"), "new session must have no stale room state");
+    assert!(
+        read(&second.paths().state).starts_with("UNKNOWN|"),
+        "new session must have no stale room state"
+    );
     assert_eq!(read(&second.paths().base), "主播 - 新标题");
 }
 
@@ -483,5 +501,8 @@ fn stale_hint_directories_are_pruned() {
     assert!(fresh_directory.exists());
     std::thread::sleep(Duration::from_millis(20));
     playback::prune_stale_hint_directories(directory.path(), Duration::ZERO);
-    assert!(fresh_directory.exists(), "a live session still holds its lease");
+    assert!(
+        fresh_directory.exists(),
+        "a live session still holds its lease"
+    );
 }

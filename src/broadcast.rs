@@ -9,7 +9,11 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -28,6 +32,14 @@ fn verification_wait(_original: anyhow::Error) -> anyhow::Error {
 pub trait BroadcastBackend: Send + Sync {
     fn resolve(&self) -> Result<ResolvedStream>;
     fn observe(&self) -> Result<RoomObservation>;
+
+    fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "upstream resolution cancelled"
+        );
+        self.resolve()
+    }
 }
 struct OfficialBackend {
     target: Target,
@@ -36,14 +48,27 @@ struct OfficialBackend {
 }
 impl BroadcastBackend for OfficialBackend {
     fn resolve(&self) -> Result<ResolvedStream> {
-        let first = match platforms::resolve_authenticated(&self.target, &self.settings, &self.vault)
+        self.resolve_cancellable(&AtomicBool::new(false))
+    }
+
+    fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "upstream resolution cancelled"
+        );
+        let first =
+            match platforms::resolve_authenticated(&self.target, &self.settings, &self.vault) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => error,
+            };
+        if self.target.platform != Platform::Douyin || !platforms::is_verification_required(&first)
         {
-            Ok(stream) => return Ok(stream),
-            Err(error) => error,
-        };
-        if self.target.platform != Platform::Douyin || !platforms::is_verification_required(&first) {
             return Err(first);
         }
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "upstream resolution cancelled"
+        );
         // A long-lived relay may reconnect into Douyin's verification page: allow
         // one silent refresh of this application's own session, then retry the
         // current room once. The shared single-flight/cooldown gate keeps a
@@ -53,12 +78,9 @@ impl BroadcastBackend for OfficialBackend {
             crate::diag::Level::Warn,
             "douyin relay resolve reported a verification requirement; attempting one silent refresh",
         );
-        let cancelled = || false;
-        let refreshed = crate::douyin_guard::try_silent_refresh(
-            &self.vault,
-            &self.target.room,
-            &cancelled,
-        );
+        let cancelled = || cancelled.load(Ordering::Acquire);
+        let refreshed =
+            crate::douyin_guard::try_silent_refresh(&self.vault, &self.target.room, &cancelled);
         match refreshed {
             Ok(true) => platforms::resolve_authenticated(&self.target, &self.settings, &self.vault),
             Ok(false) => Err(verification_wait(first)),
@@ -76,9 +98,33 @@ impl BroadcastBackend for OfficialBackend {
         room_state::check(&self.target, Some(&self.vault))
     }
 }
+enum CachedResolution {
+    Media {
+        stream: ResolvedStream,
+        resolved_at: Instant,
+        initial: bool,
+    },
+    Waiting {
+        state: String,
+        retry_at: Instant,
+    },
+}
+
+impl CachedResolution {
+    fn waiting(wait: &ResolveWaiting) -> Self {
+        Self::Waiting {
+            state: wait.state.clone(),
+            retry_at: Instant::now()
+                + wait
+                    .retry_after
+                    .clamp(Duration::from_secs(1), Duration::from_secs(60)),
+        }
+    }
+}
+
 pub struct BroadcastResolver {
     backend: Arc<dyn BroadcastBackend>,
-    cache: Mutex<Option<(ResolvedStream, Instant)>>,
+    cache: Mutex<Option<CachedResolution>>,
     reuse: Duration,
     wait: bool,
 }
@@ -114,7 +160,11 @@ impl BroadcastResolver {
     ) -> Self {
         Self {
             backend,
-            cache: Mutex::new(initial.map(|stream| (stream, Instant::now()))),
+            cache: Mutex::new(initial.map(|stream| CachedResolution::Media {
+                stream,
+                resolved_at: Instant::now(),
+                initial: true,
+            })),
             reuse,
             wait,
         }
@@ -122,46 +172,107 @@ impl BroadcastResolver {
 }
 impl StreamResolver for BroadcastResolver {
     fn resolve(&self) -> Result<ResolvedStream> {
+        self.resolve_cancellable(&AtomicBool::new(false))
+    }
+
+    fn discard_failed_stream(&self, failed: &ResolvedStream) {
+        if let Ok(mut cache) = self.cache.try_lock()
+            && matches!(cache.as_ref(), Some(CachedResolution::Media { stream, .. }) if stream.url == failed.url)
         {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if self.reuse.is_zero() {
-                if let Some((stream, _)) = cache.take() {
-                    return Ok(stream);
-                }
-            } else if let Some((stream, at)) = cache.as_ref() {
-                if at.elapsed() < self.reuse {
-                    return Ok(stream.clone());
-                }
-                *cache = None;
-            }
+            *cache = None;
         }
-        match self.backend.resolve() {
-            Ok(stream) => {
-                if !self.reuse.is_zero() {
-                    *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((stream.clone(), Instant::now()));
+    }
+
+    fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
+        // Coalesce callers racing the same room's resolver. A zero-TTL room
+        // still consumes the launch snapshot exactly once in sequential use.
+        let mut joined = false;
+        let mut cache = loop {
+            anyhow::ensure!(
+                !cancelled.load(Ordering::Acquire),
+                "upstream resolution cancelled"
+            );
+            match self.cache.try_lock() {
+                Ok(cache) => break cache,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    joined = true;
+                    thread::sleep(Duration::from_millis(10));
                 }
+            }
+        };
+        let reuse = if joined {
+            self.reuse.max(Duration::from_secs(1))
+        } else {
+            self.reuse
+        };
+        match cache.as_ref() {
+            Some(CachedResolution::Media {
+                stream,
+                initial: true,
+                ..
+            }) if self.reuse.is_zero() => {
+                let stream = stream.clone();
+                *cache = None;
+                return Ok(stream);
+            }
+            Some(CachedResolution::Media {
+                stream,
+                resolved_at,
+                ..
+            }) if resolved_at.elapsed() < reuse => {
+                return Ok(stream.clone());
+            }
+            Some(CachedResolution::Waiting { state, retry_at }) if *retry_at > Instant::now() => {
+                return Err(ResolveWaiting {
+                    state: state.clone(),
+                    retry_after: retry_at.saturating_duration_since(Instant::now()),
+                }
+                .into());
+            }
+            _ => {}
+        }
+        *cache = None;
+        match self.backend.resolve_cancellable(cancelled) {
+            Ok(stream) => {
+                *cache = Some(CachedResolution::Media {
+                    stream: stream.clone(),
+                    resolved_at: Instant::now(),
+                    initial: false,
+                });
                 Ok(stream)
             }
             Err(error) => {
+                anyhow::ensure!(
+                    !cancelled.load(Ordering::Acquire),
+                    "upstream resolution cancelled"
+                );
                 // A backend that already classified the wait (offline, replay
                 // unavailable, verification) must not trigger a second room probe.
-                if error.downcast_ref::<ResolveWaiting>().is_some() {
+                if let Some(waiting) = error.downcast_ref::<ResolveWaiting>() {
+                    *cache = Some(CachedResolution::waiting(waiting));
                     return Err(error);
                 }
                 let state = match error.downcast_ref::<platforms::AdapterError>() {
                     Some(platforms::AdapterError::Offline) => Some("offline"),
                     Some(platforms::AdapterError::ReplayUnavailable) => Some("replay_unavailable"),
-                    _ if self.wait => self.backend.observe().ok().and_then(|observation| match observation.state {
-                        RoomState::Offline => Some("offline"),
-                        RoomState::Replay => Some("replay_unavailable"),
-                        _ => None,
+                    _ if self.wait => self.backend.observe().ok().and_then(|observation| {
+                        match observation.state {
+                            RoomState::Offline => Some("offline"),
+                            RoomState::Replay => Some("replay_unavailable"),
+                            _ => None,
+                        }
                     }),
                     _ => None,
                 };
                 if let Some(state) = state {
                     return if self.wait {
-                        Err(ResolveWaiting { state: state.into(), retry_after: Duration::from_secs(20) }.into())
+                        let waiting = ResolveWaiting {
+                            state: state.into(),
+                            retry_after: Duration::from_secs(20),
+                        };
+                        *cache = Some(CachedResolution::waiting(&waiting));
+                        Err(waiting.into())
                     } else {
                         Err(ResolveUnavailable(state).into())
                     };
@@ -208,12 +319,20 @@ mod tests {
     fn explicitly_offline_closes_without_waiting_or_reprobing_when_disabled() {
         struct Ended;
         impl BroadcastBackend for Ended {
-            fn resolve(&self) -> Result<ResolvedStream> { Err(platforms::AdapterError::Offline.into()) }
-            fn observe(&self) -> Result<RoomObservation> { panic!("already classified by adapter") }
+            fn resolve(&self) -> Result<ResolvedStream> {
+                Err(platforms::AdapterError::Offline.into())
+            }
+            fn observe(&self) -> Result<RoomObservation> {
+                panic!("already classified by adapter")
+            }
         }
-        let resolver = BroadcastResolver::with_backend(Arc::new(Ended), None, Duration::ZERO, false);
+        let resolver =
+            BroadcastResolver::with_backend(Arc::new(Ended), None, Duration::ZERO, false);
         let error = resolver.resolve().unwrap_err();
-        assert_eq!(error.downcast_ref::<ResolveUnavailable>().unwrap().0, "offline");
+        assert_eq!(
+            error.downcast_ref::<ResolveUnavailable>().unwrap().0,
+            "offline"
+        );
     }
 
     #[test]
@@ -253,5 +372,41 @@ mod tests {
                 if reuse.is_zero() { 1 } else { 0 }
             );
         }
+    }
+
+    #[test]
+    fn reopening_player_during_wait_reuses_authoritative_room_state() {
+        let backend = Arc::new(Backend {
+            calls: AtomicUsize::new(0),
+            state: RoomState::Offline,
+            works: false,
+        });
+        let resolver = BroadcastResolver::with_backend(backend.clone(), None, Duration::ZERO, true);
+        for _ in 0..3 {
+            let error = resolver.resolve().unwrap_err();
+            let waiting = error.downcast_ref::<ResolveWaiting>().unwrap();
+            assert_eq!(waiting.state, "offline");
+            assert!(
+                !waiting.retry_after.is_zero() && waiting.retry_after <= Duration::from_secs(20)
+            );
+        }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_media_is_not_reused_during_short_cache_lifetime() {
+        let backend = Arc::new(Backend {
+            calls: AtomicUsize::new(0),
+            state: RoomState::Live,
+            works: true,
+        });
+        let resolver =
+            BroadcastResolver::with_backend(backend.clone(), None, Duration::from_secs(20), true);
+        let first = resolver.resolve().unwrap();
+        resolver.resolve().unwrap();
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        resolver.discard_failed_stream(&first);
+        resolver.resolve().unwrap();
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
     }
 }

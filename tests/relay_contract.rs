@@ -139,7 +139,8 @@ fn confirmed_offline_reconnects_skip_upstream_until_a_new_session() {
 
     let backend = Arc::new(OfflineBackend::default());
     for expected_calls in 1..=2 {
-        let resolver = BroadcastResolver::with_backend(backend.clone(), None, Duration::ZERO, false);
+        let resolver =
+            BroadcastResolver::with_backend(backend.clone(), None, Duration::ZERO, false);
         let mut cfg = config();
         cfg.idle_timeout = Duration::from_secs(1);
         let server = RelayServer::bind(cfg, Arc::new(resolver)).unwrap();
@@ -154,7 +155,11 @@ fn confirmed_offline_reconnects_skip_upstream_until_a_new_session() {
             assert!(status.starts_with("HTTP/1.1 410 Gone"), "{status}");
             assert!(body.is_empty());
         }
-        assert!(response(player(address, "wrong-token")).0.starts_with("HTTP/1.1 403"));
+        assert!(
+            response(player(address, "wrong-token"))
+                .0
+                .starts_with("HTTP/1.1 403")
+        );
         assert_eq!(backend.0.load(Ordering::SeqCst), expected_calls);
         worker.join().unwrap().unwrap();
     }
@@ -568,7 +573,9 @@ fn player_disconnect_during_a_blocked_resolve_closes_the_connection_without_wait
         header.push(byte[0]);
     }
     assert!(
-        String::from_utf8(header).unwrap().starts_with("HTTP/1.1 200"),
+        String::from_utf8(header)
+            .unwrap()
+            .starts_with("HTTP/1.1 200"),
         "relay did not start the streaming response"
     );
     thread::sleep(Duration::from_millis(100));
@@ -581,9 +588,9 @@ fn player_disconnect_during_a_blocked_resolve_closes_the_connection_without_wait
     loop {
         match stream.read(&mut sink) {
             Ok(0) => break,
-            Ok(count) => panic!(
-                "relay wrote {count} byte(s) to a disconnected player before closing"
-            ),
+            Ok(count) => {
+                panic!("relay wrote {count} byte(s) to a disconnected player before closing")
+            }
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
             Err(error) => panic!("player read failed: {error}"),
         }

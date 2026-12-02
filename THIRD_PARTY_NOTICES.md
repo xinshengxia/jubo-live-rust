@@ -18,6 +18,8 @@
 
 Windows 输入法适配基于 egui-winit 0.33.3，修改位于 vendor/egui-winit/src/lib.rs。该目录附上游 MIT 与 Apache-2.0 许可原文。处理候选键及其释放的依据见 [egui-winit 0.34.2](https://github.com/emilk/egui/blob/0.34.2/crates/egui-winit/src/lib.rs)。
 
+Windows 无障碍树由 egui-winit 和 [AccessKit](https://github.com/AccessKit/accesskit) 提供。AccessKit 的 crate 版本、许可证声明、上游许可原文及固定来源记录在 `Cargo.lock`、`licenses/upstream/SOURCES.json` 及构建生成的 `licenses/rust/SOURCES.json`。
+
 ## 平台协议与算法
 
 - **Streamlink**：虎牙 anti-code / 斗鱼取流签名流程参考及适配。上游为 [streamlink/streamlink](https://github.com/streamlink/streamlink)，核对快照 `0045aae912972122b8a9c81cc4a0056d93b986c2`，BSD-2-Clause；版权 Christopher Rosell 与 Streamlink Team。见 licenses/streamlink-LICENSE.txt，适配范围为 src/platforms.rs。未携带 Python 运行时或 Streamlink 程序。

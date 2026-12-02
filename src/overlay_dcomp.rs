@@ -2,6 +2,10 @@ use super::super::{Hwnd, Rect};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::glow::{self, HasContext};
 use std::{ffi::{CStr, c_char, c_void}, io, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::FreeLibrary,
+    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+};
 
 type Ptr = *mut c_void;
 type Hresult = i32;
@@ -112,18 +116,10 @@ type CreateD3dDevice = unsafe extern "system" fn(
 type CreateCompositionDevice = unsafe extern "system" fn(Ptr, *const Guid, *mut Ptr) -> Hresult;
 type FarProc = unsafe extern "system" fn() -> isize;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: Ptr, flags: u32) -> Ptr;
-    fn GetProcAddress(module: Ptr, symbol: *const c_char) -> Option<FarProc>;
-    fn FreeLibrary(module: Ptr) -> i32;
-}
-
 struct SystemDll(Ptr);
 
 impl SystemDll {
     fn load(name: &str) -> Result<Self> {
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
         let wide_name: Vec<_> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let module = unsafe { LoadLibraryExW(wide_name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
@@ -133,7 +129,7 @@ impl SystemDll {
     }
 
     fn symbol(&self, name: &CStr) -> Result<FarProc> {
-        unsafe { GetProcAddress(self.0, name.as_ptr()) }.ok_or_else(|| {
+        unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(|| {
             anyhow::Error::from(io::Error::last_os_error())
                 .context(format!("GetProcAddress({})", name.to_string_lossy()))
         })

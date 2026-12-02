@@ -262,9 +262,12 @@ fn push_v2(items: &[(i32, Vec<u8>)]) -> Vec<u8> {
     writer.finish()
 }
 
-/// cmd 17 RegisterGroupRsp：tag1 = list<string>。
-fn register_group_rsp(groups: &[&str]) -> Vec<u8> {
+/// cmd 17 RegisterGroupRsp：tag0 是结果码，tag1 是 P2P 组列表。
+fn register_group_rsp(code: Option<i32>, groups: &[&str]) -> Vec<u8> {
     let mut writer = TarsWriter::new();
+    if let Some(code) = code {
+        writer.i32(0, code);
+    }
     writer.list_head(1, groups.len() as i32);
     for group in groups {
         writer.str(0, group);
@@ -416,25 +419,23 @@ fn deeply_nested_structs_are_rejected() {
 
 #[test]
 fn register_group_ack_becomes_status() {
-    let events = decode(&command(17, &register_group_rsp(&["live:123", "chat:123"]))).unwrap();
+    let events = decode(&command(17, &register_group_rsp(Some(0), &[]))).unwrap();
     assert_eq!(events.len(), 1);
     match &events[0] {
         DanmakuEvent::Status(text) => {
-            assert!(text.contains("订阅成功"), "状态文案：{text}");
-            assert!(
-                text.contains("live:123") && text.contains("chat:123"),
-                "状态文案：{text}"
-            );
+            assert!(text.contains("已连接"), "状态文案：{text}");
         }
         other => panic!("期望订阅状态，实际是 {other:?}"),
     }
 
-    // 空组回显 = 组名/频道 id 错了（旧实现实测：用 yyid 时服务器静默回空组）。
-    let events = decode(&command(17, &register_group_rsp(&[]))).unwrap();
-    match &events[0] {
-        DanmakuEvent::Status(text) => assert!(text.contains("空组"), "状态文案：{text}"),
-        other => panic!("期望空组状态，实际是 {other:?}"),
-    }
+    let events = decode(&command(17, &register_group_rsp(Some(4), &["live:123"]))).unwrap();
+    assert!(matches!(&events[..], [DanmakuEvent::Status(text)] if text.contains("错误码 4")));
+    let events = decode(&command(
+        17,
+        &register_group_rsp(None, &["live:123", "chat:123"]),
+    ))
+    .unwrap();
+    assert!(events.is_empty(), "组列表不证明订阅结果");
 }
 
 #[test]

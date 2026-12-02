@@ -1,7 +1,8 @@
 [package]
 name = "live-hub-rust"
-version = "1.1.8"
+version = "1.1.9"
 edition = "2024"
+rust-version = "1.99.1"
 publish = false
 description = "Native Rust live-stream launcher and FLV relay"
 
@@ -14,7 +15,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 fs2 = "0.4"
 flate2 = "1"
 brotli = "8"
@@ -25,13 +26,16 @@ qrcode = { version = "0.14.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "gzip", "deflate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-url = { version = "2", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 tungstenite = { version = "0.28", features = ["native-tls"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.test]
+debug = 0
 
 [profile.release]
 lto = "thin"

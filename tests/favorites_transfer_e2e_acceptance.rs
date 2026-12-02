@@ -40,7 +40,10 @@ fn exported_file_round_trips_through_two_stores() {
             .unwrap();
     }
     let exported = export_favorites_json(store.favorites()).expect("export succeeds");
-    assert!(exported.ends_with("\n"), "exported document ends with a newline");
+    assert!(
+        exported.ends_with("\n"),
+        "exported document ends with a newline"
+    );
     assert!(!exported.starts_with("\u{feff}"), "no BOM");
     let parsed: serde_json::Value = serde_json::from_str(&exported).expect("valid JSON");
     let array = parsed.as_array().expect("a pure JSON array");
@@ -65,7 +68,10 @@ fn exported_file_round_trips_through_two_stores() {
     reopened
         .import_json(&exported)
         .expect("the exported array re-imports through Store::import_json");
-    assert_eq!(identities(reopened.favorites()), identities(store.favorites()));
+    assert_eq!(
+        identities(reopened.favorites()),
+        identities(store.favorites())
+    );
     let exported_again = export_favorites_json(reopened.favorites()).unwrap();
     assert_eq!(exported_again, exported, "second export is byte stable");
 }
@@ -99,7 +105,10 @@ fn names_with_emoji_and_quotes_survive_the_round_trip() {
     reopened.import_json(&exported).unwrap();
     assert_eq!(reopened.favorites().len(), 1);
     assert_eq!(reopened.favorites()[0].name, store.favorites()[0].name);
-    assert_eq!(export_favorites_json(reopened.favorites()).unwrap(), exported);
+    assert_eq!(
+        export_favorites_json(reopened.favorites()).unwrap(),
+        exported
+    );
 }
 
 #[test]

@@ -249,7 +249,8 @@ impl Launcher {
         if let Some(reason) = note {
             let detail = self.badge_notes.entry(key.clone()).or_default();
             detail.reason = reason;
-            if let (Some(&previous), Some(&at)) = (self.badges.get(&key), self.badge_times.get(&key))
+            if let (Some(&previous), Some(&at)) =
+                (self.badges.get(&key), self.badge_times.get(&key))
                 && previous != Badge::Unknown
             {
                 detail.last_confirmed = Some((previous, at));
@@ -360,16 +361,16 @@ mod tests {
         );
     }
 }
-    #[test]
-    fn favorite_rank_puts_live_first_then_replay_offline_unknown() {
-        assert_eq!(Badge::Live.favorite_rank(), 0);
-        assert_eq!(Badge::Replay.favorite_rank(), 1);
-        assert_eq!(Badge::Offline.favorite_rank(), 2);
-        assert_eq!(Badge::Unknown.favorite_rank(), 3);
-        let mut badges = vec![Badge::Offline, Badge::Live, Badge::Unknown, Badge::Replay];
-        badges.sort_by_key(|badge| badge.favorite_rank());
-        assert_eq!(
-            badges,
-            vec![Badge::Live, Badge::Replay, Badge::Offline, Badge::Unknown]
-        );
-    }
+#[test]
+fn favorite_rank_puts_live_first_then_replay_offline_unknown() {
+    assert_eq!(Badge::Live.favorite_rank(), 0);
+    assert_eq!(Badge::Replay.favorite_rank(), 1);
+    assert_eq!(Badge::Offline.favorite_rank(), 2);
+    assert_eq!(Badge::Unknown.favorite_rank(), 3);
+    let mut badges = vec![Badge::Offline, Badge::Live, Badge::Unknown, Badge::Replay];
+    badges.sort_by_key(|badge| badge.favorite_rank());
+    assert_eq!(
+        badges,
+        vec![Badge::Live, Badge::Replay, Badge::Offline, Badge::Unknown]
+    );
+}

@@ -38,6 +38,9 @@ $requiredEntries = @(
     'assets/fonts/LICENSE.txt',
     'assets/lua/live-title.lua',
     'assets/lua/live-resync.lua',
+    'assets/updater/Start-Update.ps1', 'assets/updater/Core.ps1',
+    'assets/updater/Install.ps1', 'assets/updater/ManagedInstall.ps1', 'assets/updater/channel-key.xml',
+    'assets/updater/channel-next-key.xml',
     'assets/player-styles/mpv/mpv.conf',
     'assets/player-styles/mpv/script-opts/modernz.conf',
     'assets/player-styles/mpv/script-opts/thumbfast.conf',
@@ -48,6 +51,26 @@ $requiredEntries = @(
 )
 foreach ($required in $requiredEntries) {
     if (-not $expected.Contains($required)) { throw ('Required preview entry missing: '+$required) }
+}
+$rustLicenses = Get-Content -LiteralPath (Join-Path $packagePath 'licenses/rust/SOURCES.json') -Raw | ConvertFrom-Json
+if ($rustLicenses.target -cne 'x86_64-pc-windows-gnu' -or @($rustLicenses.missingOriginals).Count -or !$rustLicenses.packages.Count) {
+    throw 'Rust license collection is incomplete or targets a different platform.'
+}
+$rustPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($crate in $rustLicenses.packages) {
+    if (!$crate.files.Count) { throw ('No license files for ' + $crate.name) }
+    foreach ($file in $crate.files) {
+        $name = 'licenses/rust/' + $file.path
+        if (!$rustPaths.Add($name) -or !$expected.Contains($name) -or
+            (Get-FileHash -LiteralPath (Join-Path $packagePath $name)).Hash -ne $file.sha256) {
+            throw ('Unexpected or modified Rust license file: ' + $name)
+        }
+    }
+}
+foreach ($name in $expected) {
+    if ($name.StartsWith('licenses/rust/') -and $name -ne 'licenses/rust/SOURCES.json' -and !$rustPaths.Contains($name)) {
+        throw ('Unlisted Rust license file: ' + $name)
+    }
 }
 $sources = (Get-Content -LiteralPath (Join-Path $packagePath 'licenses/SOURCES.json') -Raw | ConvertFrom-Json).player_styles
 if (@($sources).Count -ne 3) { throw 'Missing player style source records' }

@@ -93,6 +93,10 @@ mod platform {
     use crate::diag::{self, Level};
     use std::ffi::c_void;
     use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, LoadIconW, SendMessageW, WM_SETICON,
+    };
 
     type Hwnd = *mut c_void;
     type Bool = i32;
@@ -111,8 +115,7 @@ mod platform {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     }
 
     /// `dwmapi!DwmSetWindowAttribute`, resolved at runtime.
@@ -145,22 +148,20 @@ mod platform {
         // ships dwmapi.dll; a missing export is reported as a null pointer.
         let set = unsafe { GetProcAddress(module, b"DwmSetWindowAttribute\0".as_ptr()) };
         let get = unsafe { GetProcAddress(module, b"DwmGetWindowAttribute\0".as_ptr()) };
-        if set.is_null() {
+        let Some(set) = set else {
             diag::log(
                 "window",
                 Level::Debug,
                 "corner: DwmSetWindowAttribute not exported; keeping square corners",
             );
             return None;
-        }
+        };
         // SAFETY: the exported symbols have the documented dwmapi signatures.
+        type FarProc = unsafe extern "system" fn() -> isize;
         Some(DwmApi {
-            set: unsafe { std::mem::transmute::<*mut c_void, DwmSetWindowAttribute>(set) },
-            get: if get.is_null() {
-                None
-            } else {
-                Some(unsafe { std::mem::transmute::<*mut c_void, DwmGetWindowAttribute>(get) })
-            },
+            set: unsafe { std::mem::transmute::<FarProc, DwmSetWindowAttribute>(set) },
+            get: get
+                .map(|get| unsafe { std::mem::transmute::<FarProc, DwmGetWindowAttribute>(get) }),
         })
     }
 
@@ -210,6 +211,20 @@ mod platform {
             );
             return;
         };
+        // winit installs the small window icon. Set the large icon for the
+        // taskbar as well, including when this window is launched inactive.
+        // SAFETY: resource 1 is the EXE icon from live-hub.rc. LoadIconW
+        // returns a shared handle, and the HWND belongs to this UI thread.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            if !module.is_null() {
+                let icon = LoadIconW(module, std::ptr::without_provenance(1));
+                if !icon.is_null() {
+                    SendMessageW(window, WM_SETICON, ICON_BIG as usize, icon as isize);
+                }
+            }
+        }
+
         let Some(api) = dwm_api() else {
             diag::log(
                 "window",
@@ -311,6 +326,10 @@ mod tests {
         assert_eq!(probe_placement(Some("100,200,300")), None);
         assert_eq!(probe_placement(Some("nan,0")), None);
         assert_eq!(probe_placement(Some("inf,0")), None);
-        assert_eq!(probe_placement(Some("1e999,0")), None, "infinity is rejected");
+        assert_eq!(
+            probe_placement(Some("1e999,0")),
+            None,
+            "infinity is rejected"
+        );
     }
 }

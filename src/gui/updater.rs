@@ -51,6 +51,66 @@ impl DownloadProgress {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn health_request() -> Option<(PathBuf, String)> {
+    let ticket = std::env::var("JUBO_UPDATE_HEALTH_TICKET").ok()?;
+    let path = std::env::var_os("JUBO_UPDATE_HEALTH_PATH").map(PathBuf::from)?;
+    let requests = cache()?.join("requests");
+    validated_health_request(&requests, path, ticket)
+}
+
+#[cfg(not(windows))]
+pub(super) fn health_request() -> Option<(PathBuf, String)> {
+    None
+}
+
+#[cfg(any(windows, test))]
+fn validated_health_request(
+    requests: &Path,
+    path: PathBuf,
+    ticket: String,
+) -> Option<(PathBuf, String)> {
+    if ticket.len() != 32
+        || !ticket
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let dir = requests.join(&ticket);
+    if !path.is_absolute() || path != dir.join("health.ok") || path.exists() {
+        return None;
+    }
+    let acceptable_dir = |dir: &Path| {
+        std::fs::symlink_metadata(dir).is_ok_and(|metadata| {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            true
+        })
+    };
+    (acceptable_dir(requests) && acceptable_dir(&dir)).then_some((path, ticket))
+}
+
+pub(super) fn acknowledge_health(path: &Path, ticket: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing update ticket directory"))?;
+    let mut marker = tempfile::NamedTempFile::new_in(parent)?;
+    write!(marker, "{ticket}\n{}", env!("CARGO_PKG_VERSION"))?;
+    marker.as_file().sync_all()?;
+    marker.persist_noclobber(path)?;
+    Ok(())
+}
+
 fn cache() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("JuboLive/Updates/rust"))
 }
@@ -320,12 +380,7 @@ impl Updater {
         } else {
             Duration::from_secs(2)
         };
-        if !self.enabled
-            || self.closing
-            || self
-                .last_poll
-                .is_some_and(|t| t.elapsed() < interval)
-        {
+        if !self.enabled || self.closing || self.last_poll.is_some_and(|t| t.elapsed() < interval) {
             return (false, None);
         }
         let now = Instant::now();
@@ -455,5 +510,31 @@ mod sidebar_hit_test {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn health_confirmation_requires_the_right_ticket_and_preserves_an_existing_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let ticket = "0123456789abcdef0123456789abcdef";
+        let directory = root.path().join(ticket);
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("health.ok");
+        assert!(
+            validated_health_request(root.path(), root.path().join("health.ok"), ticket.into())
+                .is_none()
+        );
+        assert!(validated_health_request(root.path(), path.clone(), "invalid".into()).is_none());
+        assert!(validated_health_request(root.path(), path.clone(), ticket.into()).is_some());
+        acknowledge_health(&path, ticket).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{ticket}\n{}", env!("CARGO_PKG_VERSION")));
+        assert!(validated_health_request(root.path(), path.clone(), ticket.into()).is_none());
+        assert!(acknowledge_health(&path, "replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 }

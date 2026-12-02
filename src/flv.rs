@@ -343,6 +343,9 @@ fn parse_stream_info(payload: &[u8]) -> Option<StreamInfo> {
 /// Larger steps (ad splice, absolute-time base change, stream discontinuity)
 /// are counted as anomalies instead of stretching the measured window.
 pub const MAX_TIMELINE_JUMP_MS: i64 = 2000;
+// A reconnect can replay a short overlap. A larger rewind starts a different
+// clock even when the new CDN's first tag starts above zero.
+const MAX_RECONNECT_OVERLAP_MS: u64 = 10_000;
 
 /// Video-track measurement over a bounded live window. The media span is the
 /// sum of accepted consecutive timestamp steps, not the raw last-first span:
@@ -533,32 +536,55 @@ impl ReconnectTimeline {
         // Keep an unfinished epoch guard across HTTP boundaries: an old tail
         // must not acquire the new offset merely because transport reconnected.
     }
-    pub fn jumps(&self) -> u64 { self.jumps }
+    pub fn jumps(&self) -> u64 {
+        self.jumps
+    }
     /// Clock generations (epoch transitions). Reconnect resets are generations
     /// too, so this can exceed the in-response jump counter.
-    pub fn epochs(&self) -> u64 { self.epochs }
-    pub fn last_jump_ms(&self) -> i64 { self.last_jump_ms }
+    pub fn epochs(&self) -> u64 {
+        self.epochs
+    }
+    pub fn last_jump_ms(&self) -> i64 {
+        self.last_jump_ms
+    }
     /// Current common clock correction: output timestamp minus input timestamp.
-    pub fn shift_ms(&self) -> i64 { self.shift }
-    pub fn exhausted(&self) -> bool { self.exhausted }
-    pub fn discarded_epoch_tail(&self) -> u64 { self.discarded_epoch_tail }
+    pub fn shift_ms(&self) -> i64 {
+        self.shift
+    }
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+    pub fn discarded_epoch_tail(&self) -> u64 {
+        self.discarded_epoch_tail
+    }
 
     fn adjusted(&self, raw: u64) -> i128 {
         i128::from(raw) + i128::from(self.shift)
     }
 
-    fn begin_epoch(&mut self, slot: usize, raw: u64, target: u64, jump: i128, transport_reset: bool) {
+    fn begin_epoch(
+        &mut self,
+        slot: usize,
+        raw: u64,
+        target: u64,
+        jump: i128,
+        transport_reset: bool,
+    ) {
         // Compute from the original clock, never from a clamped intermediate.
         self.shift = (i128::from(target) - i128::from(raw)) as i64;
         let mut confirmed = [self.last[0].is_none(), self.last[1].is_none()];
         confirmed[slot] = true;
         self.epoch = Some(ClockEpoch {
-            origin: raw, latest: raw, confirmed,
+            origin: raw,
+            latest: raw,
+            confirmed,
         });
         self.epoch_started = Some(Instant::now());
         self.catching_up[slot] = false;
         self.epochs = self.epochs.saturating_add(1);
-        if !transport_reset { self.jumps = self.jumps.saturating_add(1); }
+        if !transport_reset {
+            self.jumps = self.jumps.saturating_add(1);
+        }
         self.last_jump_ms = jump.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     }
 
@@ -584,7 +610,11 @@ impl ReconnectTimeline {
             tag.set_timestamp(boundary.min(u64::from(u32::MAX)) as u32);
             return true;
         }
-        let slot = match tag.kind() { 8 => 0, 9 => 1, _ => return true };
+        let slot = match tag.kind() {
+            8 => 0,
+            9 => 1,
+            _ => return true,
+        };
         let raw = u64::from(tag.timestamp());
         let limit = MAX_TIMELINE_JUMP_MS as u64;
 
@@ -615,24 +645,44 @@ impl ReconnectTimeline {
             if let Some(last) = track_last {
                 let forward = adjusted - i128::from(boundary);
                 let backward = i128::from(last) - adjusted;
-                let clock_reset = catching && raw < 1000
-                    && self.last_raw[slot].unwrap_or(0).saturating_sub(raw) > limit;
-                if clock_reset || forward > i128::from(limit) || (!catching && backward > i128::from(limit)) {
+                let raw_rewind = self.last_raw[slot].unwrap_or(0).saturating_sub(raw);
+                let clock_reset = catching
+                    && (raw_rewind > MAX_RECONNECT_OVERLAP_MS
+                        || (raw < 1000 && raw_rewind > limit));
+                if clock_reset
+                    || forward > i128::from(limit)
+                    || (!catching && backward > i128::from(limit))
+                {
                     let gap = if clock_reset { 1 } else { MEDIA_JUMP_GAP_MS };
                     let target = boundary.saturating_add(gap);
-                    self.begin_epoch(slot, raw, target, if forward > i128::from(limit) { forward } else { -backward }, clock_reset);
+                    self.begin_epoch(
+                        slot,
+                        raw,
+                        target,
+                        if forward > i128::from(limit) {
+                            forward
+                        } else {
+                            -backward
+                        },
+                        clock_reset,
+                    );
                     adjusted = self.adjusted(raw);
                 }
             }
         }
         if catching && self.epoch.is_none() {
-            if track_last.is_some_and(|last| adjusted <= i128::from(last)) { return false; }
+            if track_last.is_some_and(|last| adjusted <= i128::from(last)) {
+                return false;
+            }
             self.catching_up[slot] = false;
         } else if self.epoch.is_some() {
             // Tail/duplicate data must not move an already forwarded track
             // backwards even if it lies within the epoch's interleave window.
-            if track_last.is_some_and(|last| adjusted < i128::from(last)
-                || (catching && adjusted == i128::from(last))) { return false; }
+            if track_last.is_some_and(|last| {
+                adjusted < i128::from(last) || (catching && adjusted == i128::from(last))
+            }) {
+                return false;
+            }
             self.catching_up[slot] = false;
         }
         if adjusted < 0 || adjusted > i128::from(u32::MAX) {
@@ -643,9 +693,10 @@ impl ReconnectTimeline {
         self.last[slot] = Some(self.last[slot].unwrap_or(0).max(adjusted));
         self.last_raw[slot] = Some(raw);
         tag.set_timestamp(adjusted as u32);
-        let epoch_complete = self.epoch.as_ref().is_some_and(|epoch| {
-            epoch.confirmed.iter().all(|ready| *ready)
-        });
+        let epoch_complete = self
+            .epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch.confirmed.iter().all(|ready| *ready));
         if epoch_complete {
             self.epoch = None;
             self.epoch_started = None;
@@ -1000,9 +1051,34 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_accepts_a_nonzero_clock_reset_and_still_trims_short_overlap() {
+        for (start, expected_forwarded, expected_epochs) in [(1500, 500, 1), (597_000, 348, 0)] {
+            let mut timeline = ReconnectTimeline::default();
+            assert!(timeline.accept(&mut media(9, 600_000)));
+            assert!(timeline.accept(&mut media(8, 600_010)));
+            timeline.begin_reconnect();
+            let mut forwarded = 0;
+            for index in 0..250 {
+                let mut video = media(9, start + index * 40);
+                let mut audio = media(8, start + index * 40 + 10);
+                let video_forwarded = timeline.accept(&mut video);
+                let audio_forwarded = timeline.accept(&mut audio);
+                if video_forwarded && audio_forwarded {
+                    assert_eq!(audio.timestamp() - video.timestamp(), 10);
+                }
+                forwarded += usize::from(video_forwarded) + usize::from(audio_forwarded);
+            }
+            assert_eq!(forwarded, expected_forwarded);
+            assert_eq!(timeline.epochs(), expected_epochs);
+        }
+    }
+
+    #[test]
     fn epoch_transition_discards_old_audio_tail_without_changing_pair_delay() {
         let mut timeline = ReconnectTimeline::default();
-        for kind in [8, 9] { assert!(timeline.accept(&mut media(kind, 100_000))); }
+        for kind in [8, 9] {
+            assert!(timeline.accept(&mut media(kind, 100_000)));
+        }
         let mut video = media(9, 110_000);
         assert!(timeline.accept(&mut video));
         for raw in (100_020..=101_500).step_by(20) {
@@ -1014,7 +1090,8 @@ mod tests {
         assert_eq!(timeline.jumps(), 1);
         assert_eq!(timeline.discarded_epoch_tail(), 75);
         for raw in [110_040, 110_080] {
-            let mut a = media(8, raw); let mut v = media(9, raw);
+            let mut a = media(8, raw);
+            let mut v = media(9, raw);
             assert!(timeline.accept(&mut a) && timeline.accept(&mut v));
             assert_eq!(a.timestamp(), v.timestamp());
         }
@@ -1023,31 +1100,43 @@ mod tests {
     #[test]
     fn reconnect_reset_never_applies_new_shift_to_old_other_track_tail() {
         let mut timeline = ReconnectTimeline::default();
-        for kind in [8, 9] { assert!(timeline.accept(&mut media(kind, 9000))); }
+        for kind in [8, 9] {
+            assert!(timeline.accept(&mut media(kind, 9000)));
+        }
         timeline.begin_reconnect();
-        let mut v = media(9, 0); assert!(timeline.accept(&mut v));
+        let mut v = media(9, 0);
+        assert!(timeline.accept(&mut v));
         assert!(!timeline.accept(&mut media(8, 8900)));
-        let mut a = media(8, 0); assert!(timeline.accept(&mut a));
+        let mut a = media(8, 0);
+        assert!(timeline.accept(&mut a));
         assert_eq!(a.timestamp(), v.timestamp());
         assert_eq!(a.timestamp(), 9001);
         timeline.begin_reconnect();
-        assert!(!timeline.accept(&mut media(8, 0)), "same-epoch duplicate on a new connection is dropped");
+        assert!(
+            !timeline.accept(&mut media(8, 0)),
+            "same-epoch duplicate on a new connection is dropped"
+        );
     }
 
     #[test]
     fn normal_two_hour_span_and_signed_cts_do_not_accumulate_drift() {
         let mut timeline = ReconnectTimeline::default();
         for raw in (100_000..=7_300_000).step_by(40) {
-            let mut audio = media(8, raw); let mut video = media(9, raw);
+            let mut audio = media(8, raw);
+            let mut video = media(9, raw);
             assert!(timeline.accept(&mut audio) && timeline.accept(&mut video));
-            assert_eq!(audio.timestamp(), raw); assert_eq!(video.timestamp(), raw);
+            assert_eq!(audio.timestamp(), raw);
+            assert_eq!(video.timestamp(), raw);
         }
         assert_eq!(timeline.jumps(), 0);
         for cts in [-80_i32, 0, 120] {
             let bytes = cts.to_be_bytes();
-            let mut tag = FlvTag::new(9, 7_300_040, &[0x27, 1, bytes[1], bytes[2], bytes[3], 9]).unwrap();
-            let payload = tag.payload().to_vec(); assert!(timeline.accept(&mut tag));
-            assert_eq!(tag.payload(), payload); assert_eq!(tag.timestamp(), 7_300_040);
+            let mut tag =
+                FlvTag::new(9, 7_300_040, &[0x27, 1, bytes[1], bytes[2], bytes[3], 9]).unwrap();
+            let payload = tag.payload().to_vec();
+            assert!(timeline.accept(&mut tag));
+            assert_eq!(tag.payload(), payload);
+            assert_eq!(tag.timestamp(), 7_300_040);
         }
     }
 
@@ -1078,9 +1167,20 @@ mod tests {
         let mut video = media(9, 500);
         assert!(timeline.accept(&mut video));
         // The abandoned guard must not rewind the forwarded clock.
-        assert!(audio.timestamp() >= 100_020, "audio out={}", audio.timestamp());
-        assert!(video.timestamp() >= 100_020, "video out={}", video.timestamp());
-        assert!(timeline.epochs() >= 2, "generation count must expose the rebase");
+        assert!(
+            audio.timestamp() >= 100_020,
+            "audio out={}",
+            audio.timestamp()
+        );
+        assert!(
+            video.timestamp() >= 100_020,
+            "video out={}",
+            video.timestamp()
+        );
+        assert!(
+            timeline.epochs() >= 2,
+            "generation count must expose the rebase"
+        );
         // The common affine correction stays positive and keeps both tracks on
         // the already forwarded clock (an exact value depends on which tag
         // triggers the rebase, so only its sign/size bound is asserted here).
@@ -1091,9 +1191,13 @@ mod tests {
     #[test]
     fn output_clock_overflow_is_rejected_instead_of_saturated() {
         let mut timeline = ReconnectTimeline::default();
-        for kind in [8, 9] { assert!(timeline.accept(&mut media(kind, u32::MAX - 10))); }
+        for kind in [8, 9] {
+            assert!(timeline.accept(&mut media(kind, u32::MAX - 10)));
+        }
         timeline.begin_reconnect();
-        for kind in [8, 9] { assert!(timeline.accept(&mut media(kind, 0))); }
+        for kind in [8, 9] {
+            assert!(timeline.accept(&mut media(kind, 0)));
+        }
         assert!(!timeline.accept(&mut media(8, 100)));
         assert!(timeline.exhausted());
     }

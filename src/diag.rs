@@ -86,7 +86,10 @@ pub fn append(log_dir: &Path, component: &str, level: Level, message: &str) -> b
     let new_len = existing + line.len() as u64;
     if new_len <= MAX_FILE_BYTES {
         use std::io::Write;
-        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
         else {
             return false;
         };
@@ -97,7 +100,9 @@ pub fn append(log_dir: &Path, component: &str, level: Level, message: &str) -> b
     let Ok(current) = std::fs::read(&path) else {
         return false;
     };
-    let keep = MAX_FILE_BYTES.saturating_sub(line.len() as u64).min(MAX_FILE_BYTES) as usize;
+    // Leave headroom for future appends instead of rewriting the whole file
+    // for every new entry once the cap is first reached.
+    let keep = (MAX_FILE_BYTES / 2).min(MAX_FILE_BYTES.saturating_sub(line.len() as u64)) as usize;
     let start = current.len().saturating_sub(keep);
     let slice = &current[start..];
     let cut = slice
@@ -113,7 +118,9 @@ pub fn append(log_dir: &Path, component: &str, level: Level, message: &str) -> b
 
 /// UTC timestamp with millisecond precision, e.g. 2026-10-31T12:00:00.123Z.
 pub fn utc_timestamp() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 fn sanitize_component(component: &str) -> String {
@@ -257,13 +264,34 @@ fn redact_url(url: &str) -> String {
 fn is_key_delimiter(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '\t' | '\n' | '\r' | '&' | ';' | ',' | '"' | '\'' | '(' | ')' | '{' | '}' | '[' | ']'
-            | '<' | '>' | '/' | '?' | '#' | '|'
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '&'
+            | ';'
+            | ','
+            | '"'
+            | '\''
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '/'
+            | '?'
+            | '#'
+            | '|'
     )
 }
 
 fn is_value_delimiter(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\n' | '\r' | '&' | ';' | ',' | ')' | '"' | '\'' | '}')
+    matches!(
+        ch,
+        ' ' | '\t' | '\n' | '\r' | '&' | ';' | ',' | ')' | '"' | '\'' | '}'
+    )
 }
 
 fn redact_key_values(text: &str) -> String {
@@ -281,7 +309,10 @@ fn redact_key_values(text: &str) -> String {
             {
                 key_end += 1;
             }
-            let key_end_byte = chars.get(key_end).map(|(offset, _)| *offset).unwrap_or(text.len());
+            let key_end_byte = chars
+                .get(key_end)
+                .map(|(offset, _)| *offset)
+                .unwrap_or(text.len());
             let key = text[start_byte..key_end_byte].to_ascii_lowercase();
             let mut separator = key_end;
             while separator < chars.len() && chars[separator].1 == ' ' {
@@ -295,7 +326,11 @@ fn redact_key_values(text: &str) -> String {
                 if SENSITIVE_KEYS.contains(&key.as_str()) || is_header {
                     out.push_str(&text[start_byte..key_end_byte]);
                     out.push(chars[separator].1);
-                    out.push_str(if chars[separator].1 == '=' { "***" } else { " ***" });
+                    out.push_str(if chars[separator].1 == '=' {
+                        "***"
+                    } else {
+                        " ***"
+                    });
                     let mut value = separator + 1;
                     if is_header {
                         while value < chars.len() && chars[value].1 != '\n' {
@@ -338,7 +373,10 @@ mod tests {
     #[test]
     fn redacts_bearer_cookie_and_sensitive_pairs() {
         assert_eq!(redact("Cookie: SESSDATA=abc; bili_jct=def"), "Cookie: ***");
-        assert_eq!(redact("Authorization: Bearer abc.def"), "Authorization: ***");
+        assert_eq!(
+            redact("Authorization: Bearer abc.def"),
+            "Authorization: ***"
+        );
         assert_eq!(redact("token=abc123&room=7777"), "token=***&room=7777");
         assert_eq!(redact("password: \"hunter2\""), "password: ***");
         assert_eq!(redact("普通消息 room=7777"), "普通消息 room=7777");
@@ -369,7 +407,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = log_path(dir.path(), "relay");
         for index in 0..4000 {
-            assert!(append(dir.path(), "relay", Level::Info, &format!("line-{index}-{}", "x".repeat(40))));
+            assert!(append(
+                dir.path(),
+                "relay",
+                Level::Info,
+                &format!("line-{index}-{}", "x".repeat(40))
+            ));
         }
         let metadata = std::fs::metadata(&path).unwrap();
         assert!(metadata.len() <= MAX_FILE_BYTES, "size {}", metadata.len());

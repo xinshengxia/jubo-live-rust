@@ -358,7 +358,8 @@ pub fn playback_state(phase: SessionPhase) -> ObservationState {
         SessionPhase::WaitingForLive => ObservationState::Offline,
         SessionPhase::WaitingRelay
         | SessionPhase::StartingPlayer
-        | SessionPhase::RegisteringPlayer => ObservationState::Waiting,
+        | SessionPhase::RegisteringPlayer
+        | SessionPhase::AwaitingMedia => ObservationState::Waiting,
         SessionPhase::Playing => ObservationState::Playing,
         SessionPhase::WaitingBroadcast => ObservationState::Retrying,
         SessionPhase::WaitingVerification => ObservationState::AuthRequired,

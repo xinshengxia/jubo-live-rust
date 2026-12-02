@@ -7,11 +7,7 @@
         else {[IO.File]::Move($temp,$target)}
     }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
 }
-function Install-InPlace([string]$payload) {
-    # Keep the archive, per-file backups and a journal separate from application data.
-    $backupParent=if($devLayout){Safe-Child $installRoot 'artifacts/updater'}else{Safe-Child $installRoot '.jubo-updates'}
-    $pending=Join-Path $backupParent 'pending.txt'
-    function Restore-Plan([string]$dir){
+function Restore-InPlacePlan([string]$dir,[string]$pending){
         $journal=Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $dir 'plan.json')|ConvertFrom-Json
         foreach($item in $journal){
             $rel=[string]$item.rel
@@ -27,12 +23,26 @@ function Install-InPlace([string]$payload) {
             }else{[IO.File]::Delete($target)}
         }
         [IO.File]::Delete($pending)
-    }
-    if([IO.File]::Exists($pending)){
-        $id=[IO.File]::ReadAllText($pending).Trim()
-        if($id -notmatch '^[a-f0-9]{32}$'){throw '回退记录无效'}
-        Restore-Plan (Safe-Child $backupParent $id)
-    }
+}
+
+function Confirm-InPlace($transaction) {
+    Write-AtomicText (Join-Path $transaction.parent 'previous.txt') $transaction.id -Durable
+    [IO.File]::Delete($transaction.pending)
+}
+
+function Repair-InPlace([string]$backupParent){
+    $pending=Safe-Child $backupParent 'pending.txt'
+    if(![IO.File]::Exists($pending)){return}
+    $id=[IO.File]::ReadAllText($pending).Trim()
+    if($id -notmatch '^[a-f0-9]{32}$'){throw '回退记录无效'}
+    Restore-InPlacePlan (Safe-Child $backupParent $id) $pending
+}
+
+function Install-InPlace([string]$payload,[switch]$DeferConfirmation) {
+    # Keep the archive, per-file backups and a journal separate from application data.
+    $backupParent=if($devLayout){Safe-Child $installRoot 'artifacts/updater'}else{Safe-Child $installRoot '.jubo-updates'}
+    $pending=Safe-Child $backupParent 'pending.txt'
+    Repair-InPlace $backupParent
     $id=[guid]::NewGuid().ToString('N');$backup=Safe-Child $backupParent $id
     $oldMap=@{}
     if(!$devLayout -and (Test-Path -LiteralPath "$installRoot/manifest.json")){
@@ -73,8 +83,9 @@ function Install-InPlace([string]$payload) {
         }
         [pscustomobject]@{rel=$key;old=$before;next=$after}
     })
-    Write-AtomicText (Join-Path $backup 'plan.json') (ConvertTo-Json -InputObject $plan -Compress)
-    Write-AtomicText $pending $id
+    Write-AtomicText (Join-Path $backup 'plan.json') (ConvertTo-Json -InputObject $plan -Compress) -Durable
+    Write-AtomicText $pending $id -Durable
+    $transaction=@{id=$id;parent=$backupParent;backup=$backup;pending=$pending}
     try {
         foreach($item in $plan){
             $target=Safe-Child $installRoot $item.rel
@@ -83,58 +94,50 @@ function Install-InPlace([string]$payload) {
             if($item.next){Replace-FromFile $files[$item.rel] $target;if((Get-FileHash -LiteralPath $target).Hash -ne $item.next){throw '安装后回读失败'}}
             else{[IO.File]::Delete($target)}
         }
-        [IO.File]::Delete($pending)
-        Write-AtomicText (Join-Path $backupParent 'previous.txt') $id
-    }catch{Restore-Plan $backup;throw}
+        if($DeferConfirmation){return $transaction}
+        Confirm-InPlace $transaction
+    }catch{Restore-InPlacePlan $backup $pending;throw}
 }
-function Install-ManagedRust([string]$payload,[string]$version){
-    $parent=Split-Path -Parent $installRoot;$link=Join-Path $parent 'current'
-    $current=Get-Item -LiteralPath $link -Force
-    if($current.LinkType -ne 'Junction' -or [IO.Path]::GetFullPath([string]@($current.Target)[0]) -ne $installRoot){throw '当前版本已变化，请重新检查'}
-    $dest=Safe-Child $parent ("release-"+$version)
-    $next=Safe-Child $parent ('update-next-'+$ticket);$prior=Safe-Child $parent ('update-prior-'+$ticket)
-    $fingerprint=(Get-FileHash -LiteralPath (Join-Path $payload 'manifest.json')).Hash
-    $marker=Join-Path $dest '.jubo-incomplete'
-    if(![IO.Directory]::Exists($dest)){
-        [IO.Directory]::CreateDirectory($dest)|Out-Null
-        Write-AtomicText $marker $fingerprint
-    }
-    if([IO.File]::Exists($marker)){
-        if([IO.File]::ReadAllText($marker) -ne $fingerprint){throw '目标版本已有不同的未完成安装'}
-        foreach($f in Get-ChildItem -LiteralPath $payload -File -Recurse){
-            $rel=$f.FullName.Substring($payload.Length+1).Replace('\','/');$to=Safe-Child $dest $rel
-            if(![IO.File]::Exists($to) -or (Get-FileHash -LiteralPath $to).Hash -ne (Get-FileHash -LiteralPath $f.FullName).Hash){
-                Replace-FromFile $f.FullName $to
-            }
-        }
-        [IO.File]::Delete($marker)
-    }
-    if(@(Get-ChildItem -LiteralPath $dest -Recurse -Force -Attributes ReparsePoint).Count -or
-        @(Get-ChildItem -LiteralPath $payload -File -Recurse).Count -ne @(Get-ChildItem -LiteralPath $dest -File -Recurse -Force).Count){throw '目标版本目录含额外文件或链接'}
-    foreach($f in Get-ChildItem -LiteralPath $payload -File -Recurse){
-        $rel=$f.FullName.Substring($payload.Length+1).Replace('\','/')
-        if((Get-FileHash -LiteralPath (Safe-Child $dest $rel)).Hash -ne (Get-FileHash -LiteralPath $f.FullName).Hash){throw '新版本目录回读失败'}
-    }
-    New-Item -ItemType Junction -Path $next -Target $dest -ErrorAction Stop|Out-Null
-    Rename-Item -LiteralPath $link -NewName (Split-Path $prior -Leaf)
-    try {Rename-Item -LiteralPath $next -NewName 'current'}catch{Rename-Item -LiteralPath $prior -NewName 'current';throw}
-    $saved=Get-Item -LiteralPath $prior -Force
-    if($saved.LinkType -eq 'Junction' -and [string]@($saved.Target)[0] -eq $installRoot){[IO.Directory]::Delete($prior,$false)}
-}
+. (Join-Path $PSScriptRoot 'ManagedInstall.ps1')
 function Quote-Argument([string]$word){
     return '"'+([regex]::Replace(([regex]::Replace($word,'(\\*)"','$1$1\"')),'(\\+)$','$1$1'))+'"'
 }
-function Restart-Owner {
+function Start-Owner([string]$healthPath) {
     $exe=if($managedRust){Join-Path (Join-Path (Split-Path $installRoot -Parent) 'current') $exeName}else{Join-Path $installRoot $exeName}
     $argsJson=$env:JUBO_UPDATE_ARGS
     $list=if($argsJson){@($argsJson|ConvertFrom-Json)}else{@()}
     $argString=(@(foreach($word in $list){if($null -ne $word){Quote-Argument ([string]$word)}}) -join ' ')
     $si=[Diagnostics.ProcessStartInfo]::new($exe,$argString);$si.WorkingDirectory=Split-Path -Parent $exe;$si.UseShellExecute=$false
-    [Diagnostics.Process]::Start($si).Dispose()
+    $si.EnvironmentVariables.Remove('JUBO_UPDATE_HEALTH_PATH')
+    $si.EnvironmentVariables.Remove('JUBO_UPDATE_HEALTH_TICKET')
+    if($healthPath){
+        $si.EnvironmentVariables['JUBO_UPDATE_HEALTH_PATH']=$healthPath
+        $si.EnvironmentVariables['JUBO_UPDATE_HEALTH_TICKET']=$ticket
+    }
+    return [Diagnostics.Process]::Start($si)
+}
+
+function Wait-HealthyStart($candidate,[string]$healthPath,[string]$version) {
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    $expected="$ticket`n$version"
+    while($elapsed.Elapsed.TotalSeconds -lt 20){
+        if($candidate.HasExited){throw '新版本启动后提前退出'}
+        if([IO.File]::Exists($healthPath) -and [IO.File]::ReadAllText($healthPath).TrimEnd("`r","`n") -ceq $expected){return}
+        Start-Sleep -Milliseconds 100
+    }
+    throw '新版本没有在规定时间内确认启动'
 }
 function Apply-Update {
-    $record=if($env:JUBO_UPDATE_OFFLINE_CATALOG){Read-SignedCatalog ([IO.File]::ReadAllText($env:JUBO_UPDATE_OFFLINE_CATALOG))}else{Get-Catalog}
+    $record=if($env:JUBO_UPDATE_OFFLINE_CATALOG){
+        $anchor=if($Product -eq 'rust'){'v2'}else{'legacy'}
+        Read-SignedCatalog ([IO.File]::ReadAllText($env:JUBO_UPDATE_OFFLINE_CATALOG)) -ExpectedAnchor $anchor
+    }else{Get-Catalog}
     if([version]$record.version -le [version]$currentVersion){throw '当前版本已经是此清单中的最新版本'}
+    if($Product -eq 'rust' -and $env:JUBO_UPDATE_OFFLINE_CATALOG -and [IO.File]::Exists($catalogPath)){
+        $previous=$null
+        try{$previous=Read-SignedCatalog ([IO.File]::ReadAllText($catalogPath))}catch{}
+        Assert-CatalogHistory $record $previous
+    }
     $prefix=if($Product -eq 'cs'){'jubo-live'}else{'jubo-live-rust'}
     $name="$prefix-$($record.version)-win-x64-$variant.zip"
     $asset=@($record.assets|Where-Object name -ceq $name)[0]
@@ -178,11 +181,31 @@ function Apply-Update {
             Start-Sleep -Seconds 2
         }
         Set-ProgressText '正在替换程序文件…'
-        if($managedRust){Install-ManagedRust $payload $record.version}else{Install-InPlace $payload}
-        Set-ProgressText ("已安装 "+$record.version+"，正在重新打开程序。")
+        if($Product -eq 'rust'){
+            $candidate=$null;$transaction=$null;$journal=$null
+            $parent=Split-Path -Parent $installRoot
+            $health=Safe-Child $requestDir 'health.ok'
+            try {
+                if($managedRust){$journal=Install-ManagedRust $payload $record.version}
+                else{$transaction=Install-InPlace $payload -DeferConfirmation}
+                Set-ProgressText '正在等待新版本确认启动…'
+                $candidate=Start-Owner $health
+                Wait-HealthyStart $candidate $health $record.version
+                if($managedRust){
+                    Confirm-ManagedRust $parent $journal (Split-Path $installRoot -Leaf)
+                }else{Confirm-InPlace $transaction}
+                $restart=$false
+            }catch{
+                if($candidate -and !$candidate.HasExited){$candidate.Kill();$candidate.WaitForExit()}
+                if($managedRust){Repair-ManagedRust $parent}
+                elseif($transaction){Restore-InPlacePlan $transaction.backup $transaction.pending}
+                throw ('未能确认新版，已保留旧版：'+$_.Exception.Message)
+            }finally{if($candidate){$candidate.Dispose()}}
+        }else{Install-InPlace $payload}
+        Set-ProgressText ("已安装 "+$record.version+"。")
     }finally{
         if([IO.File]::Exists((Join-Path $requestDir 'ready'))){[IO.File]::Delete((Join-Path $requestDir 'ready'))}
         if($held){$mutex.ReleaseMutex()};$mutex.Dispose()
-        if($restart){Restart-Owner}
+        if($restart){(Start-Owner '').Dispose()}
     }
 }

@@ -38,6 +38,7 @@ pub enum SessionPhase {
     WaitingRelay,
     StartingPlayer,
     RegisteringPlayer,
+    AwaitingMedia,
     Playing,
     WaitingBroadcast,
     WaitingVerification,
@@ -59,6 +60,7 @@ impl SessionPhase {
             Self::WaitingRelay => "等待中转",
             Self::StartingPlayer => "启动播放器",
             Self::RegisteringPlayer => "绑定播放进程",
+            Self::AwaitingMedia => "播放器已启动",
             Self::Playing => "播放中",
             Self::Interrupted => "中转已中断",
             Self::WaitingBroadcast => "等待重开",
@@ -91,7 +93,11 @@ impl SessionPhase {
     pub const fn can_stop(self) -> bool {
         matches!(
             self,
-            Self::Playing | Self::WaitingBroadcast | Self::WaitingVerification | Self::Interrupted
+            Self::AwaitingMedia
+                | Self::Playing
+                | Self::WaitingBroadcast
+                | Self::WaitingVerification
+                | Self::Interrupted
         )
     }
 }
@@ -140,6 +146,7 @@ struct Entry {
     control: PlaybackControl,
     settings: Settings,
     vault: Option<CookieVault>,
+    has_played: bool,
     resync_pending: bool,
     resync_attempts: u32,
 }
@@ -255,16 +262,30 @@ impl SessionManager {
     pub fn player_metrics(&self, id: &str, force: bool) -> String {
         let (control, pid, player) = {
             let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = state.entries.get(id) else { return "会话已结束".into(); };
-            if entry.snapshot.phase.is_terminal() { return "会话已结束".into(); }
-            (entry.control.clone(), entry.snapshot.player_pid, entry.snapshot.player)
+            let Some(entry) = state.entries.get(id) else {
+                return "会话已结束".into();
+            };
+            if entry.snapshot.phase.is_terminal() {
+                return "会话已结束".into();
+            }
+            (
+                entry.control.clone(),
+                entry.snapshot.player_pid,
+                entry.snapshot.player,
+            )
         };
-        pid.map(|p| control.player_metrics(p, force, player)).unwrap_or_else(|| "等待播放器采样".into())
+        pid.map(|p| control.player_metrics(p, force, player))
+            .unwrap_or_else(|| "等待播放器采样".into())
     }
 
     pub fn launch_settings(&self, id: &str) -> Option<Settings> {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
-            .entries.get(id).map(|entry| entry.settings.clone())
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(id)
+            .map(|entry| entry.settings.clone())
     }
 
     /// Return immediately after scheduling a bounded asynchronous launch.
@@ -331,6 +352,7 @@ impl SessionManager {
                     control: control.clone(),
                     settings: settings.clone(),
                     vault: vault.clone(),
+                    has_played: false,
                     resync_pending: false,
                     resync_attempts: 0,
                 },
@@ -430,11 +452,7 @@ impl SessionManager {
     /// can be spawned while the old one may still be alive.
     pub fn resync(&self, id: &str) -> Result<()> {
         let (target, player, settings, vault, control, attempt) = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
                 .entries
                 .get_mut(id)
@@ -516,7 +534,8 @@ impl SessionManager {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.entries.get_mut(id) {
                 entry.resync_pending = false;
-                entry.snapshot.error = Some("无法安排重新同步，请等待旧会话停止后手动重新打开".into());
+                entry.snapshot.error =
+                    Some("无法安排重新同步，请等待旧会话停止后手动重新打开".into());
                 entry.snapshot.room_note = "本次未能安排重新同步；旧会话仍按停止请求退出".into();
                 entry.snapshot.updated_at = Utc::now();
                 let snapshot = entry.snapshot.clone();
@@ -620,29 +639,46 @@ impl SessionManager {
             PlaybackEvent::RegisteringPlayer => {
                 entry.snapshot.phase = SessionPhase::RegisteringPlayer
             }
-            PlaybackEvent::Playing { title, player_pid } => {
-                entry.snapshot.phase = SessionPhase::Playing;
+            PlaybackEvent::PlayerStarted { title, player_pid } => {
+                entry.snapshot.phase = SessionPhase::AwaitingMedia;
                 entry.snapshot.player_pid = Some(player_pid);
                 entry.snapshot.title = bounded_text(&title, 512);
+            }
+            PlaybackEvent::PlayerTitle { title } => {
+                entry.snapshot.title = bounded_text(&title, 512);
+            }
+            PlaybackEvent::Playing { title, player_pid } => {
+                entry.has_played = true;
+                if entry.snapshot.phase != SessionPhase::Interrupted {
+                    entry.snapshot.phase = SessionPhase::Playing;
+                }
+                if entry.snapshot.player_pid.replace(player_pid).is_none() {
+                    entry.snapshot.title = bounded_text(&title, 512);
+                }
             }
             PlaybackEvent::RelayStatistics { telemetry } => {
                 if telemetry.state == "waiting" {
                     if entry.snapshot.player_pid.is_some()
                         && matches!(
                             entry.snapshot.phase,
-                            SessionPhase::Playing | SessionPhase::WaitingBroadcast | SessionPhase::WaitingVerification
+                            SessionPhase::AwaitingMedia
+                                | SessionPhase::Playing
+                                | SessionPhase::WaitingBroadcast
+                                | SessionPhase::WaitingVerification
                         )
                     {
-                        entry.snapshot.phase = if telemetry.waiting_state.as_deref() == Some("verification") {
-                            SessionPhase::WaitingVerification
-                        } else {
-                            SessionPhase::WaitingBroadcast
-                        };
+                        entry.snapshot.phase =
+                            if telemetry.waiting_state.as_deref() == Some("verification") {
+                                SessionPhase::WaitingVerification
+                            } else {
+                                SessionPhase::WaitingBroadcast
+                            };
                     }
                     match telemetry.waiting_state.as_deref() {
                         Some("verification") => {
                             entry.snapshot.room_state = SessionRoomState::Unknown;
-                            entry.snapshot.room_note = "请到账号页完成抖音网页验证，中转会继续重试".into();
+                            entry.snapshot.room_note =
+                                "请到账号页完成抖音网页验证，中转会继续重试".into();
                         }
                         Some("offline") => {
                             entry.snapshot.room_state = SessionRoomState::Offline;
@@ -657,24 +693,34 @@ impl SessionManager {
                     }
                     entry.snapshot.room_observed_at = Some(Utc::now());
                 } else if telemetry.state == "streaming" {
-                    if matches!(entry.snapshot.phase, SessionPhase::WaitingBroadcast | SessionPhase::WaitingVerification) {
-                        entry.snapshot.phase = SessionPhase::Playing;
+                    let active_phase = if entry.has_played {
+                        SessionPhase::Playing
+                    } else {
+                        SessionPhase::AwaitingMedia
+                    };
+                    if matches!(
+                        entry.snapshot.phase,
+                        SessionPhase::WaitingBroadcast | SessionPhase::WaitingVerification
+                    ) {
+                        entry.snapshot.phase = active_phase;
                         entry.snapshot.room_state = SessionRoomState::Unknown;
                         entry.snapshot.room_note = "媒体已恢复，等待确认直播或重播状态".into();
                     }
                     // Media recovered: clear a transient relay/policy error that
                     // this same session raised, but never hide a different one.
                     let recoverable = entry.snapshot.error.as_deref().is_some_and(|error| {
-                        error.starts_with("中转连接")
-                            || error.starts_with("媒体地址被中继策略拒绝")
+                        error.starts_with("中转连接") || error.starts_with("媒体地址被中继策略拒绝")
                     });
                     if entry.snapshot.phase == SessionPhase::Interrupted && recoverable {
-                        entry.snapshot.phase = SessionPhase::Playing;
+                        entry.snapshot.phase = active_phase;
                         entry.snapshot.error = None;
                     }
                 } else if telemetry.state == "exhausted"
                     && entry.snapshot.player_pid.is_some()
-                    && entry.snapshot.phase == SessionPhase::Playing
+                    && matches!(
+                        entry.snapshot.phase,
+                        SessionPhase::AwaitingMedia | SessionPhase::Playing
+                    )
                 {
                     entry.snapshot.phase = SessionPhase::Interrupted;
                     entry.snapshot.error =
@@ -683,7 +729,8 @@ impl SessionManager {
                     && entry.snapshot.player_pid.is_some()
                     && matches!(
                         entry.snapshot.phase,
-                        SessionPhase::Playing
+                        SessionPhase::AwaitingMedia
+                            | SessionPhase::Playing
                             | SessionPhase::WaitingBroadcast
                             | SessionPhase::WaitingVerification
                             | SessionPhase::Interrupted
@@ -726,7 +773,13 @@ impl SessionManager {
             PlaybackEvent::Ended { exit_code } => {
                 entry.snapshot.phase = SessionPhase::Ended;
                 if let Some(code) = exit_code.filter(|code| *code != 0) {
-                    entry.snapshot.error = Some(format!("播放器已退出，退出码 {code}"));
+                    if entry.has_played {
+                        entry.snapshot.error = Some(format!("播放器已退出，退出码 {code}"));
+                    } else {
+                        entry.snapshot.phase = SessionPhase::Failed;
+                        entry.snapshot.error =
+                            Some(format!("播放器在确认播放前退出，退出码 {code}"));
+                    }
                 }
             }
             PlaybackEvent::Stopped => entry.snapshot.phase = SessionPhase::Stopped,

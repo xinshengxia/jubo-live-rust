@@ -50,7 +50,9 @@ fn exported_array_round_trips_through_store_import_json() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = Store::open(directory.path().to_path_buf()).unwrap();
     assert!(store.favorites().is_empty());
-    let summary = store.import_json(&json).expect("import must accept the export");
+    let summary = store
+        .import_json(&json)
+        .expect("import must accept the export");
     assert_eq!(summary.favorites_added, favorites.len());
     assert_eq!(summary.favorites_updated, 0);
     assert_eq!(summary.history_added + summary.history_skipped, 0);
@@ -92,7 +94,10 @@ fn names_and_quality_are_json_escaped_and_restored_exactly() {
     // fragile literal: the parsed name must be byte-identical to the source.
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value[0]["name"].as_str().unwrap(), favorites[0].name);
-    assert!(json.len() > favorites[0].name.len(), "escaping must lengthen the text: {json}");
+    assert!(
+        json.len() > favorites[0].name.len(),
+        "escaping must lengthen the text: {json}"
+    );
 
     let directory = tempfile::tempdir().unwrap();
     let mut store = Store::open(directory.path().to_path_buf()).unwrap();

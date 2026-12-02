@@ -293,9 +293,11 @@ fn explicit_legacy_import_is_transactional_and_preserves_unrelated_files() {
     assert_eq!(result.favorites_updated, 1);
     assert_eq!(store.favorites().len(), 1);
     assert_eq!(store.favorites()[0].name, "Updated");
-    let mixed = store.import_json(
-        r#"[{"name":"Valid","room":"bili:123"},{"name":"Invalid","room":"huya:../escape"}]"#
-    ).unwrap();
+    let mixed = store
+        .import_json(
+            r#"[{"name":"Valid","room":"bili:123"},{"name":"Invalid","room":"huya:../escape"}]"#,
+        )
+        .unwrap();
     assert_eq!((mixed.favorites_added, mixed.favorites_skipped), (1, 1));
     let committed = fs::read(root.join("state.json")).unwrap();
     assert!(

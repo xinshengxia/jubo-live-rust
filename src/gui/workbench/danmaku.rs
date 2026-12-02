@@ -325,7 +325,10 @@ impl Launcher {
         }
         if self.blocked_user_text != saved.behavior.blocked_users.join("\n")
             || self.highlight_keyword_text != saved.behavior.highlight_keywords.join("\n")
-            || self.pin_keyword_text != saved.behavior.pin_keywords.join("\n") { return true; }
+            || self.pin_keyword_text != saved.behavior.pin_keywords.join("\n")
+        {
+            return true;
+        }
         if self.reserved_areas_text != reserved_areas_text(&saved.reserved_areas) {
             return true;
         }
@@ -417,9 +420,18 @@ fn danmaku_heading(ui: &Ui, card: Rect, text: &str, pal: &Pal) {
 /// Label rect (h 22) and dropdown rect (h 25) for one form cell.
 fn form_slot(card: Rect, column: usize, row: usize) -> (Rect, Rect) {
     let narrow = card.width() < 720.0;
-    let field_width = if narrow { card.width() - 2.0 * CARD_PAD }
-        else { ((card.width() - 2.0 * CARD_PAD - 14.0) / 2.0).min(FIELD_W) };
-    let x = card.left() + CARD_PAD + if narrow { 0.0 } else { column as f32 * (field_width + 14.0) };
+    let field_width = if narrow {
+        card.width() - 2.0 * CARD_PAD
+    } else {
+        ((card.width() - 2.0 * CARD_PAD - 14.0) / 2.0).min(FIELD_W)
+    };
+    let x = card.left()
+        + CARD_PAD
+        + if narrow {
+            0.0
+        } else {
+            column as f32 * (field_width + 14.0)
+        };
     let row = if narrow { 2 * row + column } else { row };
     let y = card.top() + FORM_TOP + row as f32 * ROW_PITCH;
     (
@@ -926,21 +938,64 @@ impl Launcher {
         multiline(ui, keyword_input, &mut self.blocked_keyword_text, pal);
         let editor_width = (card.width() - CARD_PAD * 2.0).max(200.0);
         for (index, label, value) in [
-            (0, "屏蔽用户（昵称包含；uid: 数字 / name: 精确昵称 / re: 正则）", &mut self.blocked_user_text),
-            (1, "高亮词（每行一个；可使用 re: 正则）", &mut self.highlight_keyword_text),
-            (2, "置顶词（每行一个；可使用 re: 正则，仍受顶部弹幕开关约束）", &mut self.pin_keyword_text),
+            (
+                0,
+                "屏蔽用户（昵称包含；uid: 数字 / name: 精确昵称 / re: 正则）",
+                &mut self.blocked_user_text,
+            ),
+            (
+                1,
+                "高亮词（每行一个；可使用 re: 正则）",
+                &mut self.highlight_keyword_text,
+            ),
+            (
+                2,
+                "置顶词（每行一个；可使用 re: 正则，仍受顶部弹幕开关约束）",
+                &mut self.pin_keyword_text,
+            ),
         ] {
             let top = keyword_input.bottom() + 12.0 + index as f32 * 128.0;
-            field_label(ui, Rect::from_min_size(pos2(card.left() + CARD_PAD, top), vec2(editor_width, 22.0)), label, None, pal);
-            multiline(ui, Rect::from_min_size(pos2(card.left() + CARD_PAD, top + 24.0), vec2(editor_width, 92.0)), value, pal);
+            field_label(
+                ui,
+                Rect::from_min_size(pos2(card.left() + CARD_PAD, top), vec2(editor_width, 22.0)),
+                label,
+                None,
+                pal,
+            );
+            multiline(
+                ui,
+                Rect::from_min_size(
+                    pos2(card.left() + CARD_PAD, top + 24.0),
+                    vec2(editor_width, 92.0),
+                ),
+                value,
+                pal,
+            );
         }
         let color_top = keyword_input.bottom() + 12.0 + 3.0 * 128.0;
-        field_label(ui, Rect::from_min_size(pos2(card.left() + CARD_PAD, color_top), vec2(180.0, 24.0)), "高亮 / 置顶颜色", None, pal);
+        field_label(
+            ui,
+            Rect::from_min_size(pos2(card.left() + CARD_PAD, color_top), vec2(180.0, 24.0)),
+            "高亮 / 置顶颜色",
+            None,
+            pal,
+        );
         let value = self.overlay_draft.behavior.highlight_color;
-        let mut rgb = [((value >> 16) & 255) as u8, ((value >> 8) & 255) as u8, (value & 255) as u8];
-        let mut color_ui = child(ui, Rect::from_min_size(pos2(card.left() + CARD_PAD + 190.0, color_top), vec2(140.0, 26.0)));
+        let mut rgb = [
+            ((value >> 16) & 255) as u8,
+            ((value >> 8) & 255) as u8,
+            (value & 255) as u8,
+        ];
+        let mut color_ui = child(
+            ui,
+            Rect::from_min_size(
+                pos2(card.left() + CARD_PAD + 190.0, color_top),
+                vec2(140.0, 26.0),
+            ),
+        );
         if color_ui.color_edit_button_srgb(&mut rgb).changed() {
-            self.overlay_draft.behavior.highlight_color = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+            self.overlay_draft.behavior.highlight_color =
+                (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
         }
         // Same rule-syntax guidance as the legacy feature settings dialog.
         hint(
@@ -1293,12 +1348,20 @@ impl Launcher {
             );
             let input_rect = Rect::from_min_size(
                 pos2(left_x + HOTKEY_INPUT_LEFT, row_y),
-                vec2(HOTKEY_INPUT_W.min(width - CARD_PAD * 2.0 - HOTKEY_INPUT_LEFT), 24.0),
+                vec2(
+                    HOTKEY_INPUT_W.min(width - CARD_PAD * 2.0 - HOTKEY_INPUT_LEFT),
+                    24.0,
+                ),
             );
             let spec = hotkey_spec_mut(&mut self.overlay_draft.hotkeys, action);
             input(ui, input_rect, spec, "留空 = 不绑定", pal);
             if error_row == Some(index) {
-                rounded_stroke(ui.painter(), input_rect, 5.0, Stroke::new(1.6, pal.danger));
+                rounded_stroke(
+                    ui.painter(),
+                    input_rect,
+                    5.0,
+                    Stroke::new(1.6_f32, pal.danger),
+                );
                 if let Some(error) = hotkey_error.as_ref() {
                     text_in(
                         ui.painter(),
@@ -1494,7 +1557,9 @@ mod tests {
         assert!(rule_lines("   \n\t\n").is_empty());
         // One line past the limit is kept so validation can report it instead of
         // silently truncating the user's rules.
-        let many: String = (0..MAX_RULE_LINES + 5).map(|i| format!("词{i}\n")).collect();
+        let many: String = (0..MAX_RULE_LINES + 5)
+            .map(|i| format!("词{i}\n"))
+            .collect();
         assert_eq!(rule_lines(&many).len(), MAX_RULE_LINES + 1);
     }
 }

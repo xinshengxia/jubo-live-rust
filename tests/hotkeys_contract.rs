@@ -27,7 +27,10 @@ fn eleven_default_bindings_parse_and_round_trip() {
     let parsed = bindings.parse_all().expect("defaults parse");
     assert_eq!(parsed.len(), 11);
     for binding in &parsed {
-        assert_eq!(format_hotkey(binding.hotkey), normalize_spec(&binding.spec).unwrap());
+        assert_eq!(
+            format_hotkey(binding.hotkey),
+            normalize_spec(&binding.spec).unwrap()
+        );
     }
     let specs: Vec<&str> = parsed.iter().map(|binding| binding.spec.as_str()).collect();
     for expected in [
@@ -53,13 +56,19 @@ fn parser_accepts_aliases_and_normalises() {
     assert_eq!(format_hotkey(parsed), "Ctrl+Alt+PgDn");
     assert_eq!(normalize_spec("win+f7").unwrap(), "Win+F7");
     assert_eq!(normalize_spec("shift+space").unwrap(), "Shift+Space");
-    assert_eq!(normalize_spec("ctrl+alt+escape").unwrap(), "Ctrl+Alt+Escape");
+    assert_eq!(
+        normalize_spec("ctrl+alt+escape").unwrap(),
+        "Ctrl+Alt+Escape"
+    );
 }
 
 #[test]
 fn parser_errors_are_typed() {
     assert_eq!(parse_spec("  "), Err(HotkeyParseError::Empty));
-    assert_eq!(parse_spec("Ctrl++D"), Err(HotkeyParseError::TrailingSeparator));
+    assert_eq!(
+        parse_spec("Ctrl++D"),
+        Err(HotkeyParseError::TrailingSeparator)
+    );
     assert_eq!(
         parse_spec("Shift+Shift+A"),
         Err(HotkeyParseError::DuplicateModifier("Shift".into()))
@@ -81,14 +90,20 @@ fn empty_binding_is_disabled() {
     bindings.set_spec(HotkeyAction::CycleSc, "").unwrap();
     let parsed = bindings.parse_all().unwrap();
     assert_eq!(parsed.len(), 10);
-    assert!(!parsed.iter().any(|binding| binding.action == HotkeyAction::CycleSc));
+    assert!(
+        !parsed
+            .iter()
+            .any(|binding| binding.action == HotkeyAction::CycleSc)
+    );
     assert_eq!(bindings.spec(HotkeyAction::CycleSc), "");
 }
 
 #[test]
 fn duplicate_and_reserved_bindings_are_rejected() {
     let mut bindings = defaults();
-    bindings.set_spec(HotkeyAction::ToggleOverlay, "ctrl+alt+d").unwrap();
+    bindings
+        .set_spec(HotkeyAction::ToggleOverlay, "ctrl+alt+d")
+        .unwrap();
     assert!(matches!(
         bindings.parse_all(),
         Err(HotkeyConfigError::Duplicate { .. })
@@ -120,7 +135,14 @@ fn action_ids_and_fixed_keys_are_stable() {
     }
     assert!(fixed_overlay_action(0x76).is_some());
     assert!(fixed_overlay_action(0x7A).is_none()); // F11 is not a fixed overlay key
-    assert_eq!(ParsedHotkey { modifiers: 0, vk: 0x76 }.has_ctrl(), false);
+    assert_eq!(
+        ParsedHotkey {
+            modifiers: 0,
+            vk: 0x76
+        }
+        .has_ctrl(),
+        false
+    );
 }
 
 #[test]
@@ -129,7 +151,10 @@ fn fixed_hotkey_ids_use_a_separate_contiguous_range() {
     assert_eq!(FixedOverlayAction::ALL.len(), 4);
     for (index, action) in FixedOverlayAction::ALL.iter().enumerate() {
         assert_eq!(action.index(), index);
-        assert_eq!(fixed_hotkey_id(*action), FIXED_HOTKEY_ID_BASE + index as i32);
+        assert_eq!(
+            fixed_hotkey_id(*action),
+            FIXED_HOTKEY_ID_BASE + index as i32
+        );
         assert_eq!(
             fixed_action_for_hotkey_id(fixed_hotkey_id(*action)),
             Some(*action)
@@ -164,7 +189,11 @@ fn hotkey_events_classify_both_ranges_and_ignore_unknown_ids() {
         i32::MIN,
         i32::MAX,
     ] {
-        assert_eq!(event_for_hotkey_id(id), None, "id {id:#X} must not classify");
+        assert_eq!(
+            event_for_hotkey_id(id),
+            None,
+            "id {id:#X} must not classify"
+        );
     }
     assert_eq!(
         HotkeyEvent::Action(HotkeyAction::CycleSc).action(),
@@ -213,10 +242,15 @@ fn fixed_activation_is_idempotent() {
     assert!(state.is_active());
     assert_eq!(
         registering,
-        FixedOverlayAction::ALL.map(FixedHotkeyStep::Register).to_vec()
+        FixedOverlayAction::ALL
+            .map(FixedHotkeyStep::Register)
+            .to_vec()
     );
     for action in FixedOverlayAction::ALL {
-        assert!(!state.holds(action), "transition alone must not claim ownership");
+        assert!(
+            !state.holds(action),
+            "transition alone must not claim ownership"
+        );
         state.record(action, true);
     }
     assert_eq!(state.held_count(), 4);
@@ -229,10 +263,16 @@ fn fixed_activation_is_idempotent() {
     assert!(!state.is_active());
     assert_eq!(
         unregistering,
-        FixedOverlayAction::ALL.map(FixedHotkeyStep::Unregister).to_vec()
+        FixedOverlayAction::ALL
+            .map(FixedHotkeyStep::Unregister)
+            .to_vec()
     );
     assert_eq!(state.held_count(), 0);
-    assert!(FixedOverlayAction::ALL.iter().all(|action| !state.holds(*action)));
+    assert!(
+        FixedOverlayAction::ALL
+            .iter()
+            .all(|action| !state.holds(*action))
+    );
 
     // Same state again: still no OS calls.
     assert!(state.transition(false).is_empty());
@@ -269,7 +309,9 @@ fn fixed_transition_keeps_retry_explicit_within_one_activation() {
     );
     assert_eq!(
         state.transition(true),
-        FixedOverlayAction::ALL.map(FixedHotkeyStep::Register).to_vec()
+        FixedOverlayAction::ALL
+            .map(FixedHotkeyStep::Register)
+            .to_vec()
     );
 }
 
@@ -284,7 +326,11 @@ fn clear_forgets_fixed_registrations() {
     state.clear();
     assert!(!state.is_active());
     assert_eq!(state.held_count(), 0);
-    assert!(FixedOverlayAction::ALL.iter().all(|action| !state.holds(*action)));
+    assert!(
+        FixedOverlayAction::ALL
+            .iter()
+            .all(|action| !state.holds(*action))
+    );
     // Reactivating after clear registers all four keys again.
     assert_eq!(state.transition(true).len(), 4);
 }

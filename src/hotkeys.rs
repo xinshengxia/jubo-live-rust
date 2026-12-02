@@ -330,7 +330,8 @@ impl FixedHotkeyState {
         if !self.active {
             return Vec::new();
         }
-        FixedOverlayAction::ALL.into_iter()
+        FixedOverlayAction::ALL
+            .into_iter()
             .filter(|action| !self.holds(*action))
             .map(FixedHotkeyStep::Register)
             .collect()

@@ -219,7 +219,7 @@ fn append_panic_log(data_root: &std::path::Path, text: &str) {
     let directory = data_root.join("logs");
     let _ = (|| -> Result<()> {
         use fs2::FileExt;
-        use std::io::{Read, Write};
+        use std::io::Read;
         std::fs::create_dir_all(&directory)?;
         let path = directory.join("panic.log");
         let lock = std::fs::OpenOptions::new()
@@ -745,8 +745,12 @@ fn action_writes_data(action: &Action) -> bool {
 
 fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
     match action {
-        Action::MpvHelper { refresh_request } => playback::run_mpv_helper(refresh_request.as_deref())?,
-        Action::PotplayerReload { pid, started } => playback::potplayer_reload::watch(pid, started)?,
+        Action::MpvHelper { refresh_request } => {
+            playback::run_mpv_helper(refresh_request.as_deref())?
+        }
+        Action::PotplayerReload { pid, started } => {
+            playback::potplayer_reload::watch(pid, started)?
+        }
         Action::Parse { target } => println!(
             "{}",
             serde_json::to_string_pretty(&Target::parse(&target)?)?
@@ -1021,17 +1025,16 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             potplayer_args,
         } => {
             let mut store = Store::open(data_root(data_dir.clone())?)?;
-            let mut settings = store.settings().clone();
-            if let Some(path) = mpv {
-                settings.mpv = Some(path)
-            }
-            if let Some(path) = potplayer {
-                settings.potplayer = Some(path)
-            }
-            if let Some(path) = yt_dlp {
-                settings.yt_dlp = Some(path)
-            }
-            store.save_player_paths(settings)?;
+            use live_hub_rust::core::PlayerTool;
+            store.save_tool_paths(
+                [
+                    mpv.map(|path| (PlayerTool::Mpv, path)),
+                    potplayer.map(|path| (PlayerTool::PotPlayer, path)),
+                    yt_dlp.map(|path| (PlayerTool::YtDlp, path)),
+                ]
+                .into_iter()
+                .flatten(),
+            )?;
             if !mpv_args.is_empty() {
                 let mut preferences = store.settings().playback.clone();
                 preferences.mpv_extra_args = mpv_args;
@@ -1267,6 +1270,9 @@ mod tests {
         let text = std::fs::read_to_string(root.join("logs/panic.log")).unwrap();
         assert!(text.contains("panic in thread"), "{text}");
         assert!(text.contains("synthetic panic for the log test"), "{text}");
-        assert!(text.contains(" at "), "the report keeps the source location");
+        assert!(
+            text.contains(" at "),
+            "the report keeps the source location"
+        );
     }
 }

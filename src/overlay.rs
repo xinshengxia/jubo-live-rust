@@ -1919,8 +1919,11 @@ fn run_configured(
             })?;
         let title = format!("LiveHub Rust Overlay {}", uuid::Uuid::new_v4().simple());
         let bitmap = native::layered::use_bitmap(player_pid);
-        let render_title = if bitmap { format!("LiveHub frame renderer {}", uuid::Uuid::new_v4().simple()) }
-            else { title.clone() };
+        let render_title = if bitmap {
+            format!("LiveHub frame renderer {}", uuid::Uuid::new_v4().simple())
+        } else {
+            title.clone()
+        };
         let render_window_title = render_title.clone();
         let app_cancel = cancellation.clone();
         let app_fatal = fatal.clone();
@@ -2200,13 +2203,21 @@ impl ActiveLiveEvent {
         } else {
             (event.count, 0)
         };
-        Self { event, created: now, expires: now + lifetime, incremental_count, reported_total }
+        Self {
+            event,
+            created: now,
+            expires: now + lifetime,
+            incremental_count,
+            reported_total,
+        }
     }
 
     fn matches(&self, next: &LiveEvent) -> bool {
         let current = &self.event;
-        current.kind == next.kind && current.source.user_id == next.source.user_id
-            && current.user == next.user && current.text == next.text
+        current.kind == next.kind
+            && current.source.user_id == next.source.user_id
+            && current.user == next.user
+            && current.text == next.text
             && current.source.combo_id == next.source.combo_id
     }
 
@@ -2215,7 +2226,10 @@ impl ActiveLiveEvent {
             if next.source.cumulative {
                 self.reported_total = self.reported_total.max(next.count);
             } else {
-                self.incremental_count = self.incremental_count.saturating_add(next.count).min(999999);
+                self.incremental_count = self
+                    .incremental_count
+                    .saturating_add(next.count)
+                    .min(999999);
             }
             self.event.count = self.incremental_count.max(self.reported_total);
             self.expires = (now + lifetime).min(self.created + lifetime.max(10.0));
@@ -2714,21 +2728,18 @@ impl Overlay {
                         message.mode = danmaku::DanmakuMode::Top;
                     }
                     let highlight = verdict.highlighted || pinned;
-                    let admitted = self.pipeline.admit(message, now);
-                    if admitted.is_some() {
+                    if let Some(message) = self.pipeline.admit(message, now)
+                        && self.pending.len() < MAX_PENDING_DANMAKU
+                    {
                         self.stats_admitted = self.stats_admitted.saturating_add(1);
-                    } else {
-                        self.stats_dropped = self.stats_dropped.saturating_add(1);
-                    }
-                    if let Some(message) = admitted {
                         remember_highlight(
                             &mut self.highlighted_ids,
                             highlight,
                             &message.message.id,
                         );
-                        if self.pending.len() < MAX_PENDING_DANMAKU {
-                            self.pending.push(message);
-                        }
+                        self.pending.push(message);
+                    } else {
+                        self.stats_dropped = self.stats_dropped.saturating_add(1);
                     }
                 }
                 Ok(DanmakuEvent::SuperChat(super_chat)) => {
@@ -2763,7 +2774,9 @@ impl Overlay {
     fn admit_live_event(&mut self, event: LiveEvent, now: f64) {
         self.stats_live_events = self.stats_live_events.saturating_add(1);
         if !live_event_visible(&event, &self.options.behavior)
-            || !self.pipeline.allows_event(event.source.user_id, &event.user, &event.text)
+            || !self
+                .pipeline
+                .allows_event(event.source.user_id, &event.user, &event.text)
         {
             return;
         }
@@ -2824,7 +2837,8 @@ impl Overlay {
             }
             self.live_events.pop_front();
         }
-        self.live_events.push_back(ActiveLiveEvent::new(event, now, lifetime));
+        self.live_events
+            .push_back(ActiveLiveEvent::new(event, now, lifetime));
     }
 
     /// Update lane geometry when the window size, DPI or font size changes.
@@ -3140,10 +3154,16 @@ impl Overlay {
             let text_height = font_points * 1.2;
             let text_y = rect.top() + item.y + ((item.height - text_height) / 2.0).max(0.0);
             #[cfg(windows)]
-            let sprite_start = sprites.as_ref().map(|_| native::layered::SpriteBatch::shape_count(painter));
+            let sprite_start = sprites
+                .as_ref()
+                .map(|_| native::layered::SpriteBatch::shape_count(painter));
             let (left, top) = (rect.left() + item.x(now), text_y);
             #[cfg(windows)]
-            let (left, top) = if sprite_start.is_some() { (0.0, 0.0) } else { (left, top) };
+            let (left, top) = if sprite_start.is_some() {
+                (0.0, 0.0)
+            } else {
+                (left, top)
+            };
             let mut painted_image = false;
             if show_images {
                 if let Some(url) = &item.message.image_url {
@@ -4481,13 +4501,18 @@ impl eframe::App for Overlay {
         #[cfg(windows)]
         if native::layered::has_presenter() {
             BITMAP_SC_HITS.with(|hits| *hits.borrow_mut() = Some(InteractionState::default()));
-            let mut sprites = native::layered::sprites_enabled().then(native::layered::SpriteBatch::default);
+            let mut sprites =
+                native::layered::sprites_enabled().then(native::layered::SpriteBatch::default);
             self.draw_overlay(ctx, &mut sprites);
             let hits = BITMAP_SC_HITS.with(|hits| hits.borrow_mut().take().unwrap());
             native::layered::schedule(ctx, hits, sprites.unwrap_or_default());
             return;
         }
-        self.draw_overlay(ctx, #[cfg(windows)] &mut None);
+        self.draw_overlay(
+            ctx,
+            #[cfg(windows)]
+            &mut None,
+        );
     }
 }
 
@@ -4561,10 +4586,11 @@ impl Overlay {
             overlay_log(
                 crate::diag::Level::Info,
                 &format!(
-                    "danmaku stats: received={} admitted={} dropped={} active={} sc_cards={} live_events={}",
+                    "danmaku stats: received={} admitted={} dropped={} queue_dropped={} active={} sc_cards={} live_events={}",
                     self.stats_received,
                     self.stats_admitted,
                     self.stats_dropped,
+                    self.receiver.dropped_count(),
                     self.scheduler.active().len(),
                     self.super_chats.cards().len(),
                     self.stats_live_events
@@ -4611,7 +4637,13 @@ impl Overlay {
         if let Some(batch) = sprites.as_mut() {
             batch.set_canvas(rect, self.metrics.height, pixels_per_point, self.start);
         }
-        self.paint_danmaku(&painter, rect, now, #[cfg(windows)] sprites);
+        self.paint_danmaku(
+            &painter,
+            rect,
+            now,
+            #[cfg(windows)]
+            sprites,
+        );
         self.paint_super_chats(&painter, rect, pixels_per_point, now);
         // Legacy draw order: danmaku, paid cards, live events, transient status.
         self.paint_live_events(&painter, rect);
@@ -4639,8 +4671,10 @@ impl Overlay {
                 rect.height()
             ));
         }
-        let idle = self.scheduler.active().is_empty() && self.super_chats.len() == 0
-            && self.live_events.is_empty() && self.pending.is_empty();
+        let idle = self.scheduler.active().is_empty()
+            && self.super_chats.len() == 0
+            && self.live_events.is_empty()
+            && self.pending.is_empty();
         #[cfg(windows)]
         let idle = idle || sprites.is_some();
         ctx.request_repaint_after(Duration::from_millis(if idle { 100 } else { 33 }));
@@ -4678,7 +4712,9 @@ fn paint_galley_with_outline(
 
 #[cfg(windows)]
 mod native {
-    pub(super) mod layered { include!("overlay_layered.rs"); }
+    pub(super) mod layered {
+        include!("overlay_layered.rs");
+    }
     use super::*;
     use crate::hotkeys::FixedOverlayAction;
     use std::ffi::c_void;
@@ -5134,7 +5170,14 @@ mod native {
                             && client_area(overlay) == Some(area)
                             && client_area(player) == Some(area)
                         {
-                            sync_sc_input(overlay, player, &area, true, &mut bitmap_signature, true);
+                            sync_sc_input(
+                                overlay,
+                                player,
+                                &area,
+                                true,
+                                &mut bitmap_signature,
+                                true,
+                            );
                         } else {
                             hide_bitmap_sc_input(window);
                         }
@@ -5231,8 +5274,21 @@ mod native {
         // The visible overlay passes through mouse input. Keep this clipped
         // window immediately below it, above the player, without activating it.
         unsafe {
-            SetWindowPos(window, overlay, area.left, area.top, area.width, area.height,
-                0x0010 | 0x0040); // SWP_NOACTIVATE | SWP_SHOWWINDOW
+            const WS_EX_TOPMOST: isize = 8;
+            if GetWindowLongPtrW(overlay, -20) & WS_EX_TOPMOST == 0
+                && GetWindowLongPtrW(window, -20) & WS_EX_TOPMOST != 0
+            {
+                SetWindowPos(window, -2_isize as Hwnd, 0, 0, 0, 0, 0x0013);
+            }
+            SetWindowPos(
+                window,
+                overlay,
+                area.left,
+                area.top,
+                area.width,
+                area.height,
+                0x0010 | 0x0040,
+            ); // SWP_NOACTIVATE | SWP_SHOWWINDOW
         }
     }
 
@@ -5517,7 +5573,8 @@ mod native {
                 }
             };
             live_options = options;
-            let owns_hotkeys = live_options.behavior.hotkeys_enabled && foreground_pid == process.pid;
+            let owns_hotkeys =
+                live_options.behavior.hotkeys_enabled && foreground_pid == process.pid;
             if version != applied_hotkey_version || configured_active != owns_hotkeys {
                 applied_hotkey_version = version;
                 configured_active = owns_hotkeys;
@@ -5630,7 +5687,9 @@ mod native {
             }
             if visible {
                 if let Some(area) = area {
-                    if bitmap { layered::sync_renderer(renderer, target, area, ctx); }
+                    if bitmap {
+                        layered::sync_renderer(renderer, target, area, ctx);
+                    }
                     unsafe {
                         let mut flags = 0x0010 | 0x0040 | 0x4000; // NOACTIVATE | SHOWWINDOW | ASYNCWINDOWPOS
                         let mut insert_after = std::ptr::null_mut();
@@ -5639,16 +5698,31 @@ mod native {
                                 insert_after = -1_isize as Hwnd; // HWND_TOPMOST
                             }
                             crate::window_policy::ZOrderAction::AbovePlayer => {
-                                let mut above = GetWindow(target, 3); // GW_HWNDPREV
-                                let input = SC_INPUT_HWND.load(AtomicOrdering::Acquire) as Hwnd;
-                                if !input.is_null() && above == input {
-                                    above = GetWindow(input, 3);
+                                const WS_EX_TOPMOST: isize = 8;
+                                const HWND_NOTOPMOST: Hwnd = -2_isize as Hwnd;
+                                let topmost =
+                                    |window| GetWindowLongPtrW(window, -20) & WS_EX_TOPMOST != 0;
+                                let player_topmost = topmost(target);
+                                if !player_topmost && topmost(overlay) {
+                                    // The previous sibling can be the overlay
+                                    // itself. Demote before testing adjacency.
+                                    insert_after = HWND_NOTOPMOST;
+                                } else {
+                                    let mut above = GetWindow(target, 3); // GW_HWNDPREV
+                                    let input = SC_INPUT_HWND.load(AtomicOrdering::Acquire) as Hwnd;
+                                    if !input.is_null() && above == input {
+                                        above = GetWindow(input, 3);
+                                    }
+                                    if above == overlay {
+                                        flags |= 0x0004; // NOZORDER
+                                        above = std::ptr::null_mut();
+                                    } else if !player_topmost && !above.is_null() && topmost(above)
+                                    {
+                                        // The player already leads its Z-order group.
+                                        above = HWND_NOTOPMOST;
+                                    }
+                                    insert_after = above;
                                 }
-                                if above == overlay {
-                                    flags |= 0x0004; // NOZORDER
-                                    above = std::ptr::null_mut();
-                                }
-                                insert_after = above;
                             }
                             crate::window_policy::ZOrderAction::None => {
                                 flags |= 0x0004; // NOZORDER
@@ -5657,7 +5731,15 @@ mod native {
                         // Avoid asynchronous move/resize messages when the overlay is already
                         // visible, aligned and in the correct z-order above its player.
                         if !shown || flags & 0x0004 == 0 || client_area(overlay) != Some(area) {
-                            SetWindowPos(overlay, insert_after, area.left, area.top, area.width, area.height, flags);
+                            SetWindowPos(
+                                overlay,
+                                insert_after,
+                                area.left,
+                                area.top,
+                                area.width,
+                                area.height,
+                                flags,
+                            );
                         }
                     }
                 }
@@ -5696,10 +5778,13 @@ mod native {
             }
             // Preserve the visible follow/redraw cadence and wake a newly shown window.
             if visible != previously_shown {
-                if bitmap { layered::visibility_changed(); }
+                if bitmap {
+                    layered::visibility_changed();
+                }
                 ctx.request_repaint();
+            } else if visible && !bitmap {
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
-            else if visible && !bitmap { ctx.request_repaint_after(Duration::from_millis(33)); }
             if bitmap && last_present_log.elapsed() >= Duration::from_secs(10) {
                 layered::log_health(visible);
                 last_present_log = Instant::now();
@@ -5709,8 +5794,9 @@ mod native {
         close_sc_input_window();
         restore_interaction_subclass(overlay);
         // Close the eframe host on its event-loop thread; it owns the bitmap window too.
-        unsafe { PostMessageW(renderer, 0x0010, 0, 0); }
-
+        unsafe {
+            PostMessageW(renderer, 0x0010, 0, 0);
+        }
     }
 }
 
@@ -6933,12 +7019,18 @@ VS=2764-2764
         for action in HotkeyAction::ALL {
             let event = HotkeyEvent::Action(action);
             assert_eq!(active_overlay_hotkey(event, false), None);
-            assert_eq!(active_overlay_hotkey(event, true), Some(overlay_hotkey_for(action)));
+            assert_eq!(
+                active_overlay_hotkey(event, true),
+                Some(overlay_hotkey_for(action))
+            );
         }
         for action in FixedOverlayAction::ALL {
             let event = HotkeyEvent::Fixed(action);
             assert_eq!(active_overlay_hotkey(event, false), None);
-            assert_eq!(active_overlay_hotkey(event, true), Some(fixed_overlay_hotkey_for(action)));
+            assert_eq!(
+                active_overlay_hotkey(event, true),
+                Some(fixed_overlay_hotkey_for(action))
+            );
         }
     }
 
@@ -7277,8 +7369,14 @@ VS=2764-2764
         let (_, keys) = std::sync::mpsc::channel();
         let mut overlay = Overlay::new(
             &eframe::CreationContext::_new_kittest(egui::Context::default()),
-            events, Cancellation::new(), Default::default(), options.clone(),
-            true, keys, shared_options(options), None,
+            events,
+            Cancellation::new(),
+            Default::default(),
+            options.clone(),
+            true,
+            keys,
+            shared_options(options),
+            None,
         );
         let gift = |command, uid, tx, count| {
             let json = serde_json::json!({"cmd":command, "data":{
@@ -7286,20 +7384,26 @@ VS=2764-2764
             }});
             let packet = danmaku::bili_packet(5, 0, json.to_string().as_bytes()).unwrap();
             let decoded = danmaku::decode_bili(&packet).unwrap();
-            let [DanmakuEvent::Live(event)] = decoded.as_slice() else { panic!("expected gift") };
+            let [DanmakuEvent::Live(event)] = decoded.as_slice() else {
+                panic!("expected gift")
+            };
             event.clone()
         };
-        overlay.admit_live_event(gift("SEND_GIFT",42,100,1), 0.0);
+        overlay.admit_live_event(gift("SEND_GIFT", 42, 100, 1), 0.0);
         assert!(overlay.live_events.is_empty());
-        overlay.admit_live_event(gift("SEND_GIFT",1,101,1), 0.0);
-        overlay.admit_live_event(gift("SEND_GIFT",2,102,1), 1.0);
-        overlay.admit_live_event(gift("SEND_GIFT",1,103,1), 3.0);
-        overlay.admit_live_event(gift("SEND_GIFT",1,103,1), 3.1);
+        overlay.admit_live_event(gift("SEND_GIFT", 1, 101, 1), 0.0);
+        overlay.admit_live_event(gift("SEND_GIFT", 2, 102, 1), 1.0);
+        overlay.admit_live_event(gift("SEND_GIFT", 1, 103, 1), 3.0);
+        overlay.admit_live_event(gift("SEND_GIFT", 1, 103, 1), 3.1);
         assert_eq!(overlay.live_events[0].event.count, 2);
-        overlay.admit_live_event(gift("COMBO_SEND",1,0,3), 3.2);
+        overlay.admit_live_event(gift("COMBO_SEND", 1, 0, 3), 3.2);
         assert_eq!(overlay.live_events[0].event.count, 3);
-        overlay.admit_live_event(gift("SEND_GIFT",3,104,1), 6.0);
-        let senders: Vec<_> = overlay.live_events.iter().map(|row| row.event.source.user_id).collect();
+        overlay.admit_live_event(gift("SEND_GIFT", 3, 104, 1), 6.0);
+        let senders: Vec<_> = overlay
+            .live_events
+            .iter()
+            .map(|row| row.event.source.user_id)
+            .collect();
         assert_eq!(senders, vec![1, 3]);
     }
 }

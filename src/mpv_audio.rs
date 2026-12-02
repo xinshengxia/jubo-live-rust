@@ -6,8 +6,8 @@
 //! The only additional mpv option is stop-on-init-failure: if the selected
 //! audio output cannot start, stop instead of playing silent video. It does
 //! not touch the synchronization strategy.
-use anyhow::{Context, Result, bail, ensure};
 use crate::core::Player;
+use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -37,9 +37,10 @@ pub(crate) fn append_defaults(arguments: &mut Vec<OsString>, extra: &[String]) {
     // A device selector can itself select a driver. An explicit output choice
     // is authoritative for both the command line and the launch policy, so
     // never add the default next to one.
-    if extra.iter().any(|argument| {
-        argument.starts_with("--ao=") || argument.starts_with("--audio-device=")
-    }) {
+    if extra
+        .iter()
+        .any(|argument| argument.starts_with("--ao=") || argument.starts_with("--audio-device="))
+    {
         return;
     }
     // Defaults are placed before the user's explicit extra arguments, so a
@@ -155,7 +156,10 @@ fn packaged_profile(launcher: &Path) -> Result<PathBuf> {
     file.take((MAX_PROFILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .context("无法读取 OpenAL 音频配置")?;
-    ensure!(bytes.len() <= MAX_PROFILE_BYTES, "OpenAL 音频配置超过大小限制");
+    ensure!(
+        bytes.len() <= MAX_PROFILE_BYTES,
+        "OpenAL 音频配置超过大小限制"
+    );
     let text = std::str::from_utf8(&bytes).context("OpenAL 音频配置必须为 UTF-8 文本")?;
     validate_profile_text(text)?;
     Ok(path)
@@ -184,10 +188,7 @@ fn help_table_lists_openal(text: &str) -> bool {
 }
 
 fn validate_capabilities(success: bool, output: &[u8], truncated: bool) -> Result<()> {
-    ensure!(
-        !truncated,
-        "mpv 音频能力响应超过限制，无法确认 OpenAL 支持"
-    );
+    ensure!(!truncated, "mpv 音频能力响应超过限制，无法确认 OpenAL 支持");
     let text = String::from_utf8_lossy(output);
     // The help table itself is the capability claim. Some mpv builds exit
     // non-zero after printing diagnostics, so content decides acceptance; a
@@ -204,9 +205,7 @@ fn validate_capabilities(success: bool, output: &[u8], truncated: bool) -> Resul
         text.lines().any(|line| line.trim() == OPENAL_HELP_HEADER),
         "mpv 音频能力响应没有音频输出列表，无法确认 OpenAL 支持，请重新选择有效的 mpv.exe"
     );
-    bail!(
-        "当前 mpv 构建不含本应用默认需要的 OpenAL 音频输出，请获取兼容构建或选择其他播放器"
-    )
+    bail!("当前 mpv 构建不含本应用默认需要的 OpenAL 音频输出，请获取兼容构建或选择其他播放器")
 }
 
 #[cfg(windows)]
@@ -308,7 +307,14 @@ pub(crate) fn configure_launch(
     command: &mut Command,
 ) -> Result<()> {
     let launcher = std::env::current_exe().context("无法定位启动器程序")?;
-    configure_launch_at(player, &launcher, executable, arguments, command, check_capabilities)
+    configure_launch_at(
+        player,
+        &launcher,
+        executable,
+        arguments,
+        command,
+        check_capabilities,
+    )
 }
 
 /// The testable core of configure_launch: the explicit launcher, packaged
@@ -396,8 +402,16 @@ mod tests {
         ] {
             let mut with_override = Vec::new();
             append_defaults(&mut with_override, &[extra.to_owned()]);
-            assert_eq!(with_override, ["--stop-playback-on-init-failure=yes"], "{extra}");
-            assert!(!with_override.iter().any(|argument| argument == "--ao=openal"));
+            assert_eq!(
+                with_override,
+                ["--stop-playback-on-init-failure=yes"],
+                "{extra}"
+            );
+            assert!(
+                !with_override
+                    .iter()
+                    .any(|argument| argument == "--ao=openal")
+            );
         }
     }
 

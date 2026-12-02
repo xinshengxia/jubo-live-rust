@@ -374,8 +374,14 @@ pub fn parse_response(
                 continue;
             }
             let source = crate::platforms::LookupSource {
-                url: address.to_string(), title: "AI研究引用（待平台核验）".into(),
-                excerpt: row["reason"].as_str().unwrap_or("").chars().take(1000).collect(),
+                url: address.to_string(),
+                title: "AI研究引用（待平台核验）".into(),
+                excerpt: row["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(1000)
+                    .collect(),
                 ..Default::default()
             };
             let mut candidate = if optimize {
@@ -404,12 +410,16 @@ pub fn parse_response(
                     ..Default::default()
                 }
             };
-            if !source.excerpt.is_empty() { candidate.match_reasons.push(format!("AI匹配意见（需核对）：{}", source.excerpt)); }
-            if !candidate.sources.iter().any(|old| old.url == source.url) { candidate.sources.push(source); }
+            if !source.excerpt.is_empty() {
+                candidate
+                    .match_reasons
+                    .push(format!("AI匹配意见（需核对）：{}", source.excerpt));
+            }
+            if !candidate.sources.iter().any(|old| old.url == source.url) {
+                candidate.sources.push(source);
+            }
             candidates.push(candidate);
-        } else if platform == Platform::Douyin
-            && address.host_str() == Some("www.douyin.com")
-        {
+        } else if platform == Platform::Douyin && address.host_str() == Some("www.douyin.com") {
             if let Some(sec) = address.path().strip_prefix("/user/").filter(|s| {
                 !s.is_empty()
                     && s.len() <= 256
@@ -427,7 +437,12 @@ pub fn parse_response(
                     sources: vec![crate::platforms::LookupSource {
                         url: profile_url,
                         title: "AI研究引用（抖音账号页）".into(),
-                        excerpt: row["reason"].as_str().unwrap_or("").chars().take(1000).collect(),
+                        excerpt: row["reason"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(1000)
+                            .collect(),
                         retrieved_at: crate::platforms::retrieval_timestamp(),
                         supports: vec!["账号身份".into()],
                     }],

@@ -35,7 +35,6 @@ fn display_text(value: &str) -> String {
                     | 0x2600..=0x27BF
                     | 0xFE00..=0xFE0F
                     | 0x200D
-                    | 0x1F1E6..=0x1F1FF
             )
         })
         .collect()
@@ -102,7 +101,8 @@ impl Launcher {
                 input_rect,
                 &mut self.search_input,
                 "输入主播名称、房间链接或分享文案",
-                pal, true,
+                pal,
+                true,
             );
             let query_rect = Rect::from_min_size(
                 pos2(input_rect.right() + GAP, combo.top()),
@@ -123,11 +123,16 @@ impl Launcher {
                 "取消",
                 Btn::Secondary,
                 pal,
-                self.searching || self.verification_pending || self.ai_busy || self.web_assist_pending,
+                self.searching
+                    || self.verification_pending
+                    || self.ai_busy
+                    || self.web_assist_pending,
             )
             .clicked()
             {
-                if self.web_assist_pending { self.cancel_login(); }
+                if self.web_assist_pending {
+                    self.cancel_login();
+                }
                 self.cancel_search();
                 self.set_status("已取消当前查询；进行中的请求结果会被忽略。", false);
             }
@@ -138,23 +143,40 @@ impl Launcher {
             // non-AI actions and fits narrow windows without wrapping.
             let actions: [(&str, f32, bool); 6] = [
                 ("刷新结果", 80.0, !self.searching),
-                (if self.lookup_more_open { "收起更多方式" } else { "更多查找方式" }, 104.0, true),
+                (
+                    if self.lookup_more_open {
+                        "收起更多方式"
+                    } else {
+                        "更多查找方式"
+                    },
+                    104.0,
+                    true,
+                ),
                 ("补充线索", 80.0, true),
-                ("抖音网页辅助", 96.0, !self.login_busy && !self.search_input.trim().is_empty()
-                    && (self.search_all || self.platform == Platform::Douyin)),
+                (
+                    "抖音网页辅助",
+                    96.0,
+                    !self.login_busy
+                        && !self.search_input.trim().is_empty()
+                        && (self.search_all || self.platform == Platform::Douyin),
+                ),
                 ("平台网页搜索", 96.0, !self.search_input.trim().is_empty()),
                 ("DeepSeek 设置", 111.0, true),
             ];
             let mut x = 12.0_f32;
             let mut action_top = row2_top;
             for (index, (label, action_width, enabled)) in actions.into_iter().enumerate() {
-                if index > 1 && !self.lookup_more_open { break; }
+                if index > 1 && !self.lookup_more_open {
+                    break;
+                }
                 if x > 12.0 && x + action_width > width - 12.0 {
                     x = 12.0;
                     action_top += ROW2_H + GAP;
                 }
-                let rect =
-                    Rect::from_min_size(pos2(origin.x + x, action_top), vec2(action_width.min(width - 24.0), ROW2_H));
+                let rect = Rect::from_min_size(
+                    pos2(origin.x + x, action_top),
+                    vec2(action_width.min(width - 24.0), ROW2_H),
+                );
                 if button(ui, rect, label, Btn::Secondary, pal, enabled).clicked() {
                     match index {
                         0 => self.start_search(context, true),
@@ -175,7 +197,10 @@ impl Launcher {
             if self.lookup_more_open && self.lookup_web_search_open {
                 for (index, platform) in Platform::ALL.into_iter().enumerate() {
                     let step = (width - 24.0) / 4.0;
-                    let rect = Rect::from_min_size(origin + vec2(12.0 + index as f32 * step, y), vec2(step - GAP, 30.0));
+                    let rect = Rect::from_min_size(
+                        origin + vec2(12.0 + index as f32 * step, y),
+                        vec2(step - GAP, 30.0),
+                    );
                     if button(ui, rect, platform.label(), Btn::Secondary, pal, true).clicked() {
                         self.open_platform_search_for(platform);
                     }
@@ -192,10 +217,14 @@ impl Launcher {
                 } else {
                     104.0
                 };
-                let ai_panel =
-                    Rect::from_min_size(origin + vec2(0.0, y), vec2(width, ai_height));
+                let ai_panel = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, ai_height));
                 rounded(ui.painter(), ai_panel, 8.0, pal.card);
-                rounded_stroke(ui.painter(), ai_panel, 8.0, Stroke::new(1.0, pal.border));
+                rounded_stroke(
+                    ui.painter(),
+                    ai_panel,
+                    8.0,
+                    Stroke::new(1.0_f32, pal.border),
+                );
                 let mut ai_ui = child(ui, ai_panel.shrink(10.0));
                 egui::ScrollArea::vertical()
                     .id_salt("lookup-ai-controls")
@@ -302,10 +331,15 @@ impl Launcher {
             y += 34.0 + 12.0;
             // ---- candidates + details / sources --------------------------
             let side_by_side = width >= 780.0;
-            let list_width = if side_by_side { (width - 36.0) * 0.48 } else { width - 24.0 };
-            let list = Rect::from_min_size(origin + vec2(12.0, y), vec2(list_width.max(80.0), 340.0));
+            let list_width = if side_by_side {
+                (width - 36.0) * 0.48
+            } else {
+                width - 24.0
+            };
+            let list =
+                Rect::from_min_size(origin + vec2(12.0, y), vec2(list_width.max(80.0), 340.0));
             rounded(ui.painter(), list, 10.0, pal.card);
-            rounded_stroke(ui.painter(), list, 10.0, Stroke::new(1.0, pal.border));
+            rounded_stroke(ui.painter(), list, 10.0, Stroke::new(1.0_f32, pal.border));
             text_in(
                 ui.painter(),
                 Rect::from_min_size(list.min + vec2(12.0, 6.0), vec2(list.width() - 24.0, 26.0)),
@@ -320,9 +354,15 @@ impl Launcher {
             );
             self.lookup_candidates(ui, list_area, context, pal);
             let right_panel = if side_by_side {
-                Rect::from_min_size(pos2(list.right() + 12.0, list.top()), vec2((width - list_width - 36.0).max(80.0), 340.0))
+                Rect::from_min_size(
+                    pos2(list.right() + 12.0, list.top()),
+                    vec2((width - list_width - 36.0).max(80.0), 340.0),
+                )
             } else {
-                Rect::from_min_size(pos2(list.left(), list.bottom() + 12.0), vec2(list_width.max(80.0), 340.0))
+                Rect::from_min_size(
+                    pos2(list.left(), list.bottom() + 12.0),
+                    vec2(list_width.max(80.0), 340.0),
+                )
             };
             self.lookup_evidence_panel(ui, right_panel);
             // ---- bottom favourite / room row ----------------------------
@@ -424,38 +464,83 @@ impl Launcher {
                 }
                 bx += button_width + GAP;
             }
-            let more = Rect::from_min_size(pos2(origin.x + 12.0, action_y + 44.0), vec2(132.0, 32.0));
-            if button(ui, more, "加载下一页", Btn::Secondary, pal, self.search_has_more && !self.searching).clicked() {
+            let more =
+                Rect::from_min_size(pos2(origin.x + 12.0, action_y + 44.0), vec2(132.0, 32.0));
+            if button(
+                ui,
+                more,
+                "加载下一页",
+                Btn::Secondary,
+                pal,
+                self.search_can_load_more(),
+            )
+            .clicked()
+            {
                 self.search_next_page(context);
             }
-            text_in(ui.painter(), Rect::from_min_size(pos2(more.right() + 8.0, more.top()), vec2((width - 172.0).max(80.0), 32.0)),
-                format!("已加载至第{}页；最多400个候选，新页自动去重。", self.search_page), font(11.0), pal.text_secondary, Align2::LEFT_CENTER);
+            text_in(
+                ui.painter(),
+                Rect::from_min_size(
+                    pos2(more.right() + 8.0, more.top()),
+                    vec2((width - 172.0).max(80.0), 32.0),
+                ),
+                format!(
+                    "已加载至第{}页；最多400个候选，新页自动去重。",
+                    self.search_page
+                ),
+                font(11.0),
+                pal.text_secondary,
+                Align2::LEFT_CENTER,
+            );
             ui.allocate_space(vec2(width, action_y + 84.0 - origin.y));
         });
     }
 
     fn lookup_evidence_panel(&mut self, ui: &mut Ui, rect: Rect) {
         let mut area = child(ui, rect);
-        egui::ScrollArea::vertical().id_salt("lookup-evidence-scroll").max_height(rect.height()).show(&mut area, |ui| {
-            ui.set_width(rect.width().max(80.0) - 12.0);
-            ui.strong("账号详情与核验");
-            ui.label(self.lookup_details_text());
-            ui.separator();
-            ui.strong("搜索来源 · 选择可查看摘录");
-            let sources = self.lookup_source_items();
-            if sources.is_empty() { ui.label("暂无来源。平台核验或AI研究后会显示依据。"); }
-            for (index, (title, _, _)) in sources.iter().enumerate() {
-                if ui.selectable_label(self.lookup_source == Some(index), title).clicked() { self.lookup_source = Some(index); }
-            }
-            if let Some((title, address, excerpt)) = self.lookup_source.and_then(|index| sources.get(index)) {
+        egui::ScrollArea::vertical()
+            .id_salt("lookup-evidence-scroll")
+            .max_height(rect.height())
+            .show(&mut area, |ui| {
+                ui.set_width(rect.width().max(80.0) - 12.0);
+                ui.strong("账号详情与核验");
+                ui.label(self.lookup_details_text());
                 ui.separator();
-                ui.strong("所选来源摘录");
-                ui.label(title);
-                let mut body = if excerpt.is_empty() { address.clone() } else { format!("{excerpt}\n\n{address}") };
-                ui.add(egui::TextEdit::multiline(&mut body).desired_rows(7).desired_width(f32::INFINITY).interactive(false));
-                if ui.button("打开所选来源").clicked() { self.open_external_url(address); }
-            }
-        });
+                ui.strong("搜索来源 · 选择可查看摘录");
+                let sources = self.lookup_source_items();
+                if sources.is_empty() {
+                    ui.label("暂无来源。平台核验或AI研究后会显示依据。");
+                }
+                for (index, (title, _, _)) in sources.iter().enumerate() {
+                    if ui
+                        .selectable_label(self.lookup_source == Some(index), title)
+                        .clicked()
+                    {
+                        self.lookup_source = Some(index);
+                    }
+                }
+                if let Some((title, address, excerpt)) =
+                    self.lookup_source.and_then(|index| sources.get(index))
+                {
+                    ui.separator();
+                    ui.strong("所选来源摘录");
+                    ui.label(title);
+                    let mut body = if excerpt.is_empty() {
+                        address.clone()
+                    } else {
+                        format!("{excerpt}\n\n{address}")
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut body)
+                            .desired_rows(7)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                    if ui.button("打开所选来源").clicked() {
+                        self.open_external_url(address);
+                    }
+                }
+            });
     }
 
     fn lookup_details_text(&self) -> String {
@@ -608,7 +693,7 @@ impl Launcher {
                         ui.painter(),
                         row,
                         8.0,
-                        Stroke::new(1.5, pal.selection_border),
+                        Stroke::new(1.5_f32, pal.selection_border),
                     );
                 }
                 let texture = self.lookup_avatar(ui.ctx(), candidate);
@@ -843,7 +928,6 @@ impl Launcher {
         items
     }
 
-
     fn open_platform_search_for(&mut self, platform: Platform) {
         match crate::search::platform_search_url(platform, self.search_input.trim()) {
             Ok(url) => self.open_external_url(&url),
@@ -861,24 +945,50 @@ impl Launcher {
                 use std::os::windows::ffi::OsStrExt;
                 #[link(name = "shell32")]
                 unsafe extern "system" {
-                    fn ShellExecuteW(hwnd: isize, operation: *const u16, file: *const u16,
-                        parameters: *const u16, directory: *const u16, show: i32) -> isize;
+                    fn ShellExecuteW(
+                        hwnd: isize,
+                        operation: *const u16,
+                        file: *const u16,
+                        parameters: *const u16,
+                        directory: *const u16,
+                        show: i32,
+                    ) -> isize;
                 }
                 let operation: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
-                let target: Vec<u16> = std::ffi::OsStr::new(&address).encode_wide().chain(Some(0)).collect();
-                let result = unsafe { ShellExecuteW(0, operation.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+                let target: Vec<u16> = std::ffi::OsStr::new(&address)
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                let result = unsafe {
+                    ShellExecuteW(
+                        0,
+                        operation.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
                 anyhow::ensure!(result > 32, "系统无法打开此链接（错误码{result}）");
             }
             #[cfg(not(windows))]
             {
-                let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                std::process::Command::new(program).arg(&address).spawn().map_err(|_| anyhow::anyhow!("系统无法打开此链接"))?;
+                let program = if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                std::process::Command::new(program)
+                    .arg(&address)
+                    .spawn()
+                    .map_err(|_| anyhow::anyhow!("系统无法打开此链接"))?;
             }
             Ok(())
         });
-        if let Err(error) = result { self.set_status(error.to_string(), true); }
+        if let Err(error) = result {
+            self.set_status(error.to_string(), true);
+        }
     }
-
 }
 
 /// Shorten one line of text with an ellipsis so it cannot overflow its rect.
@@ -943,24 +1053,46 @@ mod tests {
         let pal = Pal::of(theme::ThemeMode::Dark);
         let mut text = String::new();
         let mut submissions = 0;
-        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None,
-            pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
         for (frame, events) in [
             vec![],
-            vec![egui::Event::Ime(egui::ImeEvent::Enabled), egui::Event::Ime(egui::ImeEvent::Preedit("halo".into()))],
-            vec![egui::Event::Ime(egui::ImeEvent::Commit("你好".into())), egui::Event::Ime(egui::ImeEvent::Disabled)],
-            vec![key(true)], vec![key(true)], vec![key(false)],
-        ].into_iter().enumerate() {
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("halo".into())),
+            ],
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("你好".into())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+            vec![key(true)],
+            vec![key(true)],
+            vec![key(false)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let _ = ctx.run(frame_input_at(frame as f64 / 10.0, events), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let rect = Rect::from_min_size(ui.cursor().min, vec2(280.0, ROW1_H));
                     let response = workbench_input(ui, rect, &mut text, "搜索", &pal, true);
-                    if frame == 0 { response.request_focus(); }
+                    if frame == 0 {
+                        response.request_focus();
+                    }
                     assert!(response.has_focus());
-                    if response.has_focus() && ui.input(fresh_enter) { submissions += 1; }
+                    if response.has_focus() && ui.input(fresh_enter) {
+                        submissions += 1;
+                    }
                 });
             });
-            if frame >= 2 { assert_eq!(text, "你好"); }
+            if frame >= 2 {
+                assert_eq!(text, "你好");
+            }
             assert_eq!(submissions, usize::from(frame >= 3));
         }
     }
@@ -1093,7 +1225,6 @@ mod tests {
         app.poll_events();
         assert!(!app.ai_busy);
     }
-
 
     #[test]
     fn regression_cancel_button_cancels_ai_when_only_ai_is_busy() {
@@ -1268,13 +1399,31 @@ mod tests {
     fn deepseek_settings_button_opens_the_ai_dialog() {
         let (mut app, _directory, context) = synthetic_launcher();
         let more = egui::pos2(150.0, 71.0);
-        let settings = egui::pos2(12.0 + 80.0 + 104.0 + 80.0 + 96.0 + 96.0 + 5.0 * GAP + 55.0, 71.0);
-        let click = |pos, pressed, time| frame_input_at(time, vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() },
-        ]);
-        for input in [frame_input_at(0.0, vec![]), click(more, true, 0.1), click(more, false, 0.2),
-                      click(settings, true, 0.3), click(settings, false, 0.4)] {
+        let settings = egui::pos2(
+            12.0 + 80.0 + 104.0 + 80.0 + 96.0 + 96.0 + 5.0 * GAP + 55.0,
+            71.0,
+        );
+        let click = |pos, pressed, time| {
+            frame_input_at(
+                time,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            )
+        };
+        for input in [
+            frame_input_at(0.0, vec![]),
+            click(more, true, 0.1),
+            click(more, false, 0.2),
+            click(settings, true, 0.3),
+            click(settings, false, 0.4),
+        ] {
             let _ = context.run(input, |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -1292,7 +1441,10 @@ mod tests {
             app.ai_settings_open,
             "clicking the DeepSeek 设置 button must open the dialog"
         );
-        assert!(!app.ai_busy, "the settings action must not start a paid request");
+        assert!(
+            !app.ai_busy,
+            "the settings action must not start a paid request"
+        );
     }
 
     #[test]

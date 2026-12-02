@@ -66,23 +66,36 @@ pub struct SimpleRegex {
     regex: regex::Regex,
 }
 impl PartialEq for SimpleRegex {
-    fn eq(&self, other: &Self) -> bool { self.pattern == other.pattern }
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
 }
 impl Eq for SimpleRegex {}
 impl SimpleRegex {
     pub fn compile(pattern: &str) -> Result<Self, RuleErrorKind> {
-        if pattern.is_empty() { return Err(RuleErrorKind::Empty); }
-        if pattern.chars().count() > MAX_REGEX_CHARS { return Err(RuleErrorKind::TooLong); }
+        if pattern.is_empty() {
+            return Err(RuleErrorKind::Empty);
+        }
+        if pattern.chars().count() > MAX_REGEX_CHARS {
+            return Err(RuleErrorKind::TooLong);
+        }
         let regex = regex::RegexBuilder::new(pattern)
             .case_insensitive(true)
             .size_limit(1 << 20)
             .dfa_size_limit(1 << 20)
             .build()
             .map_err(|error| regex_error_kind(&error))?;
-        Ok(Self { pattern: pattern.to_owned(), regex })
+        Ok(Self {
+            pattern: pattern.to_owned(),
+            regex,
+        })
     }
     pub fn is_match(&self, text: &str) -> bool {
-        let end = text.char_indices().nth(MAX_REGEX_TEXT_CHARS).map(|(n, _)| n).unwrap_or(text.len());
+        let end = text
+            .char_indices()
+            .nth(MAX_REGEX_TEXT_CHARS)
+            .map(|(n, _)| n)
+            .unwrap_or(text.len());
         self.regex.is_match(&text[..end])
     }
 }
@@ -165,7 +178,11 @@ pub fn parse_rule(rule: &str, user_prefixes: bool) -> Result<Matcher, RuleError>
             rule: trimmed.to_owned(),
             kind,
         })?;
-        return Ok(if user_prefixes { Matcher::UserRegex(regex) } else { Matcher::Regex(regex) });
+        return Ok(if user_prefixes {
+            Matcher::UserRegex(regex)
+        } else {
+            Matcher::Regex(regex)
+        });
     }
     if user_prefixes {
         if let Some(rest) = lower.strip_prefix("uid:") {
@@ -197,7 +214,11 @@ pub fn parse_rule(rule: &str, user_prefixes: bool) -> Result<Matcher, RuleError>
             return Ok(Matcher::NameExact(name.to_owned()));
         }
     }
-    Ok(if user_prefixes { Matcher::NameContains(trimmed.to_owned()) } else { Matcher::TextContains(trimmed.to_owned()) })
+    Ok(if user_prefixes {
+        Matcher::NameContains(trimmed.to_owned())
+    } else {
+        Matcher::TextContains(trimmed.to_owned())
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,7 +259,12 @@ pub fn compile(blocked: &[String], highlight: &[String], pin: &[String]) -> Comp
 }
 
 /// Compile separately scoped lists; ordinary user rules match names, not text.
-pub fn compile_with_users(blocked: &[String], users: &[String], highlight: &[String], pin: &[String]) -> CompiledRules {
+pub fn compile_with_users(
+    blocked: &[String],
+    users: &[String],
+    highlight: &[String],
+    pin: &[String],
+) -> CompiledRules {
     let mut compiled = compile(blocked, highlight, pin);
     for rule in users.iter().take(MAX_RULES) {
         match parse_rule(rule, true) {
@@ -376,7 +402,17 @@ mod tests {
     }
     #[test]
     fn user_lists_and_common_regex_syntax_keep_their_scope() {
-        let rules = compile_with_users(&[], &["uid:42".into(), "name:Alice".into(), "re:^Bob\\d+$".into(), "观众".into()], &[], &[]);
+        let rules = compile_with_users(
+            &[],
+            &[
+                "uid:42".into(),
+                "name:Alice".into(),
+                "re:^Bob\\d+$".into(),
+                "观众".into(),
+            ],
+            &[],
+            &[],
+        );
         assert!(rules.is_blocked(&message("hello", "x", 42)));
         assert!(rules.is_blocked(&message("hello", "alice", 1)));
         assert!(rules.is_blocked(&message("hello", "Bob123", 1)));
@@ -385,7 +421,11 @@ mod tests {
         let digits = SimpleRegex::compile(r"^\d+$").unwrap();
         assert!(digits.is_match("123"));
         assert!(!digits.is_match("ddd"));
-        assert!(SimpleRegex::compile(r"^(foo|bar){1,2}\s+\w+$").unwrap().is_match("FOO x"));
+        assert!(
+            SimpleRegex::compile(r"^(foo|bar){1,2}\s+\w+$")
+                .unwrap()
+                .is_match("FOO x")
+        );
     }
 
     #[test]
@@ -429,5 +469,4 @@ mod tests {
         assert!(rules.is_blocked(&message("123", "u", 1)));
         assert!(!rules.is_blocked(&message("x123", "u", 1)));
     }
-
 }

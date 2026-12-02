@@ -71,32 +71,61 @@ fn routable(address: IpAddr) -> bool {
         }
     }
 }
-#[allow(deprecated)] // Preserve compatibility before Atomic::try_update's rename.
-pub fn client(url: &Url, exact: &[&str], families: &[&str], timeout: Duration) -> Result<Client> {
-    let url = approved_url(url.as_str(), exact, families)?;
-    let host = url.host_str().unwrap().to_owned();
+/// Resolve behind one shared worker limit. An expired caller can stop waiting
+/// while the same permit remains occupied until the system resolver returns.
+pub(crate) fn resolve_addresses(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>> {
+    resolve_addresses_cancellable(host, port, timeout, || false)
+}
+
+pub(crate) fn resolve_addresses_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<SocketAddr>> {
+    ensure!(!cancelled(), "地址解析已取消");
+    ensure!(!timeout.is_zero(), "资源地址解析超时");
+    let deadline = std::time::Instant::now() + timeout;
     DNS_WORKERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count < 8).then_some(count + 1)
         })
         .map_err(|_| anyhow!("资源解析任务繁忙，请稍后重试"))?;
     let permit = DnsPermit;
-    let query = host.clone();
+    let query = host.to_owned();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("approved-dns".into())
         .spawn(move || {
             let _permit = permit;
-            let result = (query.as_str(), 443)
+            let result = (query.as_str(), port)
                 .to_socket_addrs()
-                .map(|items| items.collect::<Vec<_>>());
+                .map(|items| items.take(32).collect::<Vec<_>>());
             let _ = tx.send(result);
         })
         .map_err(|_| anyhow!("无法安排地址解析"))?;
-    let mut addresses: Vec<SocketAddr> = rx
-        .recv_timeout(Duration::from_secs(4))
-        .map_err(|_| anyhow!("资源地址解析超时"))?
-        .map_err(|_| anyhow!("资源地址解析失败"))?
+    loop {
+        ensure!(!cancelled(), "地址解析已取消");
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "资源地址解析超时");
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(result) => return result.map_err(|_| anyhow!("资源地址解析失败")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("资源地址解析任务已退出"));
+            }
+        }
+    }
+}
+
+pub fn client(url: &Url, exact: &[&str], families: &[&str], timeout: Duration) -> Result<Client> {
+    let url = approved_url(url.as_str(), exact, families)?;
+    let host = url.host_str().unwrap();
+    let mut addresses: Vec<SocketAddr> = resolve_addresses(host, 443, Duration::from_secs(4))?
         .into_iter()
         .filter(|a| routable(a.ip()))
         .collect();
@@ -105,7 +134,7 @@ pub fn client(url: &Url, exact: &[&str], families: &[&str], timeout: Duration) -
     Client::builder()
         .no_proxy()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .resolve_to_addrs(&host, &addresses)
+        .resolve_to_addrs(host, &addresses)
         .connect_timeout(timeout)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())

@@ -131,7 +131,10 @@ pub fn parse_douyin_page(page: &str) -> RoomObservation {
             .map(|a| a.iter().collect())
             .unwrap_or_else(|| vec![&root]);
         for entry in entries {
-            if let Some(room) = entry.pointer("/state/roomStore/roomInfo/room").filter(|value| value.is_object()) {
+            if let Some(room) = entry
+                .pointer("/state/roomStore/roomInfo/room")
+                .filter(|value| value.is_object())
+            {
                 let observation = parse_douyin_room(room);
                 if observation.state != RoomState::Unknown {
                     return observation;

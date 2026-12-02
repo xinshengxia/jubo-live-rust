@@ -460,6 +460,7 @@ fn metadata_segment(kbps: f64) -> Vec<u8> {
     payload.extend_from_slice(&amf_number("videocodecid", 7.0));
     payload.extend_from_slice(&[0, 0, 9]);
     let mut body = HEADER.to_vec();
+    body.extend_from_slice(FlvTag::new(9, 0, &[0x17, 0, 1]).unwrap().as_bytes());
     body.extend_from_slice(FlvTag::new(18, 0, &payload).unwrap().as_bytes());
     body.extend_from_slice(&productive_segment(1)[HEADER.len()..]);
     body

@@ -82,10 +82,17 @@ mod native {
             ensure!(!job.0.is_null(), "无法建立专属浏览器进程链");
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            ensure!(unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32) } != 0,
-                "无法设置专属浏览器退出清理策略");
+            ensure!(
+                unsafe {
+                    SetInformationJobObject(
+                        job.0,
+                        JobObjectExtendedLimitInformation,
+                        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        std::mem::size_of_val(&limits) as u32,
+                    )
+                } != 0,
+                "无法设置专属浏览器退出清理策略"
+            );
             let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
             startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -285,15 +292,30 @@ mod tests {
             !process.owns(std::process::id()).unwrap(),
             "unrelated process rejected"
         );
-        let port = std::fs::read_to_string(&status).unwrap().split(':').nth(1).unwrap().parse::<u16>().unwrap();
+        let port = std::fs::read_to_string(&status)
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        assert!(std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200)).is_ok());
+        assert!(
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
+                .is_ok()
+        );
         drop(process);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100)).is_ok()
-            && std::time::Instant::now() < deadline {
+        while std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100))
+            .is_ok()
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100)).is_err(), "dropping the owned job must reap its remaining child");
+        assert!(
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100))
+                .is_err(),
+            "dropping the owned job must reap its remaining child"
+        );
     }
 }

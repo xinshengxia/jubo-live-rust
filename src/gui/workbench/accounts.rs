@@ -20,7 +20,8 @@ impl Launcher {
         let mut area = child(ui, host);
         scroll_area(&mut area, "accounts-page-scroll", |ui| {
             let origin = ui.cursor().min;
-            let content = Rect::from_min_size(origin, vec2(ui.available_width().max(200.0), host.height()));
+            let content =
+                Rect::from_min_size(origin, vec2(ui.available_width().max(200.0), host.height()));
             self.accounts_workbench_body(ui, content, context);
         });
     }
@@ -74,7 +75,7 @@ impl Launcher {
                 vec2(card_width, CARD_H),
             );
             rounded(ui.painter(), card, 10.0, pal.card);
-            rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0, pal.border));
+            rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0_f32, pal.border));
             let pad = 14.0;
             text_in(
                 ui.painter(),
@@ -92,7 +93,7 @@ impl Launcher {
                 vec2(TAG_W, TAG_H),
             );
             rounded(ui.painter(), tag, 6.0, Color32::TRANSPARENT);
-            rounded_stroke(ui.painter(), tag, 6.0, Stroke::new(1.0, pal.border));
+            rounded_stroke(ui.painter(), tag, 6.0, Stroke::new(1.0_f32, pal.border));
             text_in(
                 ui.painter(),
                 tag,
@@ -142,21 +143,18 @@ impl Launcher {
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
             );
-            // Four ghost action buttons, 25% columns. Douyin's first action is
-            // its dedicated web-verification window (the same window also allows
-            // signing in); the other platforms keep their QR/open-login entry.
             let actions = [
-                if platform == Platform::Douyin {
-                    "抖音网页验证".to_owned()
-                } else {
-                    format!("{}扫码", platform.label())
+                match platform {
+                    Platform::Bili => "扫码登录",
+                    Platform::Douyin => "网页验证",
+                    Platform::Huya | Platform::Douyu => "网页登录",
                 },
-                "检测 Cookie".to_owned(),
-                "状态详情".to_owned(),
-                "退出登录".to_owned(),
+                "检测登录",
+                "状态详情",
+                "退出登录",
             ];
             let action_width = (card_width - pad * 2.0) / 4.0;
-            for (action_index, label) in actions.iter().enumerate() {
+            for (action_index, &label) in actions.iter().enumerate() {
                 let rect = Rect::from_min_size(
                     pos2(
                         card.left() + pad + action_index as f32 * action_width,
@@ -167,11 +165,26 @@ impl Launcher {
                 let id = ui
                     .id()
                     .with(("account-action", platform.to_string(), action_index));
-                let response = ui.interact(rect, id, Sense::click());
+                let enabled = action_index >= 2 || !self.account_exit_pending.contains(&platform);
+                let sense = if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let response = ui.interact(rect, id, sense);
+                response.widget_info(|| {
+                    WidgetInfo::labeled(
+                        WidgetType::Button,
+                        enabled,
+                        format!("{} · {label}", platform.label()),
+                    )
+                });
                 if response.hovered() {
                     rounded(ui.painter(), rect, 6.0, pal.hover);
                 }
-                let color = if action_index == 3 {
+                let color = if !enabled {
+                    pal.text_disabled
+                } else if action_index == 3 {
                     pal.danger
                 } else {
                     pal.text
@@ -184,8 +197,11 @@ impl Launcher {
                     color,
                     Align2::CENTER_CENTER,
                 );
+                focus_outline(ui, &response, 6.0, &pal);
                 if response.clicked() {
-                    if self.login_busy && self.platform != platform { self.cancel_login(); }
+                    if self.login_busy && self.platform != platform {
+                        self.cancel_login();
+                    }
                     self.platform = platform;
                     match action_index {
                         0 => {
@@ -230,7 +246,7 @@ impl Launcher {
         if let Some(platform) = self.logout_confirm {
             let dialog = Rect::from_min_size(host.min + vec2(0.0, y), vec2(width, 48.0));
             rounded(ui.painter(), dialog, 8.0, pal.card);
-            rounded_stroke(ui.painter(), dialog, 8.0, Stroke::new(1.0, pal.border));
+            rounded_stroke(ui.painter(), dialog, 8.0, Stroke::new(1.0_f32, pal.border));
             text_in(
                 ui.painter(),
                 Rect::from_min_size(dialog.min + vec2(14.0, 0.0), vec2(width - 280.0, 48.0)),
@@ -253,9 +269,9 @@ impl Launcher {
             if button(ui, cancel, "取消", Btn::Secondary, &pal, true).clicked() {
                 self.logout_confirm = None;
             }
-            if button(ui, confirm, "确认退出", Btn::Primary, &pal, true).clicked() {
-                self.send_store(StoreAction::CredentialRemove(platform));
-                self.send_store(StoreAction::ClearBrowserProfiles(platform));
+            if button(ui, confirm, "确认退出", Btn::Primary, &pal, true).clicked()
+                && self.send_store(StoreAction::AccountLogout(platform))
+            {
                 self.logout_confirm = None;
                 self.set_status(
                     format!("已请求清除 {} 的登录凭据与独立资料目录。", platform.label()),
@@ -265,13 +281,14 @@ impl Launcher {
             y += 56.0;
         }
         // ---- Rust extras: login activity, QR and status details -----------
-        let show_activity = self.login_busy || self.login_qr.is_some() || !self.login_message.is_empty();
+        let show_activity =
+            self.login_busy || self.login_qr.is_some() || !self.login_message.is_empty();
         let detail_text = self.account_details.clone();
         if show_activity {
             let panel_height = if self.login_qr.is_some() { 176.0 } else { 88.0 };
             let panel = Rect::from_min_size(host.min + vec2(0.0, y), vec2(width, panel_height));
             rounded(ui.painter(), panel, 10.0, pal.card);
-            rounded_stroke(ui.painter(), panel, 10.0, Stroke::new(1.0, pal.border));
+            rounded_stroke(ui.painter(), panel, 10.0, Stroke::new(1.0_f32, pal.border));
             if let Some(texture) = &self.login_qr {
                 let qr_rect = Rect::from_min_size(panel.min + vec2(16.0, 16.0), Vec2::splat(144.0));
                 ui.painter().image(
@@ -338,7 +355,8 @@ impl Launcher {
         pal: &Pal,
     ) -> (String, Color32, String) {
         if self.snapshot.credentials.imported_for(platform)
-            && let Some(health) = self.login_health.get(&platform) {
+            && let Some(health) = self.login_health.get(&platform)
+        {
             let color = match health.state {
                 HealthState::Valid => {
                     if health.is_stale(now) {
@@ -361,7 +379,7 @@ impl Launcher {
             (
                 format!("{} Cookie：凭据已保存，尚未向平台确认", platform.label()),
                 pal.text_secondary,
-                "点「检测 Cookie」向平台确认当前登录状态。".to_owned(),
+                "点「检测登录」向平台确认当前登录状态。".to_owned(),
             )
         } else {
             (

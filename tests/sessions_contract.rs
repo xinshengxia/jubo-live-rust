@@ -23,6 +23,7 @@ enum Mode {
     Fail,
     StaleAfterCancel,
     DelayedStop,
+    StartedOnly,
 }
 struct SyntheticLauncher {
     mode: Mode,
@@ -59,10 +60,20 @@ impl SessionLauncher for SyntheticLauncher {
         observer(PlaybackEvent::WaitingRelay);
         observer(PlaybackEvent::StartingPlayer);
         observer(PlaybackEvent::RegisteringPlayer);
-        observer(PlaybackEvent::Playing {
-            title: format!("synthetic {index}"),
-            player_pid: 1000 + index as u32,
-        });
+        let title = format!("synthetic {index}");
+        let player_pid = 1000 + index as u32;
+        if matches!(self.mode, Mode::StartedOnly) {
+            observer(PlaybackEvent::PlayerStarted { title, player_pid });
+            observer(PlaybackEvent::RelayStatistics {
+                telemetry: live_hub_rust::playback::RelayTelemetry {
+                    state: "streaming".into(),
+                    forwarded_tags: 1,
+                    ..Default::default()
+                },
+            });
+        } else {
+            observer(PlaybackEvent::Playing { title, player_pid });
+        }
         let control = control.clone();
         let mode = self.mode;
         thread::spawn(move || {
@@ -79,7 +90,8 @@ impl SessionLauncher for SyntheticLauncher {
                 observer(PlaybackEvent::RelayExited { exit_code: Some(7) });
                 observer(PlaybackEvent::RelayStatistics {
                     telemetry: live_hub_rust::playback::RelayTelemetry {
-                        state: "policy_rejected".into(), ..Default::default()
+                        state: "policy_rejected".into(),
+                        ..Default::default()
                     },
                 });
                 thread::sleep(Duration::from_millis(150));
@@ -117,6 +129,18 @@ fn wait(manager: &SessionManager, id: &str, phase: SessionPhase) {
         thread::sleep(Duration::from_millis(2));
     }
     panic!("expected {phase:?}, got {:?}", manager.snapshot(id));
+}
+
+#[test]
+fn started_player_can_be_stopped_and_a_relay_tag_does_not_confirm_playback() {
+    let manager = manager(Mode::StartedOnly);
+    let id = manager
+        .start(target(), Player::Mpv, settings(), None)
+        .unwrap();
+    wait(&manager, &id, SessionPhase::AwaitingMedia);
+    assert_eq!(manager.snapshot(&id).unwrap().player_pid, Some(1000));
+    manager.stop(&id).unwrap();
+    wait(&manager, &id, SessionPhase::Stopped);
 }
 
 #[test]
@@ -291,10 +315,17 @@ fn state_events_include_title_pid_and_ordered_utc_timestamps() {
 #[test]
 fn stop_is_not_undone_by_late_relay_or_room_events() {
     let manager = manager(Mode::DelayedStop);
-    let id = manager.start(target(), Player::Mpv, settings(), None).unwrap();
+    let id = manager
+        .start(target(), Player::Mpv, settings(), None)
+        .unwrap();
     wait(&manager, &id, SessionPhase::Playing);
     manager.stop(&id).unwrap();
-    manager.update_room_status(&id, SessionRoomState::Offline, Some("late title".into()), "late room check".into());
+    manager.update_room_status(
+        &id,
+        SessionRoomState::Offline,
+        Some("late title".into()),
+        "late room check".into(),
+    );
     thread::sleep(Duration::from_millis(40));
     let row = manager.snapshot(&id).unwrap();
     assert_eq!(row.phase, SessionPhase::Stopping);
@@ -312,29 +343,53 @@ fn explicit_resync_waits_for_owned_completion_and_opens_one_replacement() {
     let mut original_settings = settings();
     original_settings.playback.buffer_mode = live_hub_rust::core::BufferMode::Stable;
     original_settings.overlay.enabled = false;
-    let id = manager.start(original.clone(), Player::PotPlayer, original_settings.clone(), None).unwrap();
-    let unrelated = manager.start(target(), Player::Mpv, settings(), None).unwrap();
+    let id = manager
+        .start(
+            original.clone(),
+            Player::PotPlayer,
+            original_settings.clone(),
+            None,
+        )
+        .unwrap();
+    let unrelated = manager
+        .start(target(), Player::Mpv, settings(), None)
+        .unwrap();
     wait(&manager, &id, SessionPhase::Playing);
     wait(&manager, &unrelated, SessionPhase::Playing);
     manager.resync(&id).unwrap();
     assert!(manager.resync(&id).is_err());
     thread::sleep(Duration::from_millis(40));
-    assert_eq!(manager.snapshots().len(), 2, "no replacement before the owned player finishes");
+    assert_eq!(
+        manager.snapshots().len(),
+        2,
+        "no replacement before the owned player finishes"
+    );
     assert_eq!(manager.snapshot(&id).unwrap().phase, SessionPhase::Stopping);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let replacement = loop {
-        if let Some(row) = manager.snapshots().into_iter()
-            .find(|row| row.id != id && row.id != unrelated && row.phase == SessionPhase::Playing) {
-            break row;
-        }
-        assert!(Instant::now() < deadline, "resync never opened its replacement");
-        thread::sleep(Duration::from_millis(2));
-    };
+    let replacement =
+        loop {
+            if let Some(row) = manager.snapshots().into_iter().find(|row| {
+                row.id != id && row.id != unrelated && row.phase == SessionPhase::Playing
+            }) {
+                break row;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "resync never opened its replacement"
+            );
+            thread::sleep(Duration::from_millis(2));
+        };
     assert_eq!(replacement.target, original);
     assert_eq!(replacement.player, Player::PotPlayer);
-    assert_eq!(manager.launch_settings(&replacement.id).unwrap(), original_settings);
+    assert_eq!(
+        manager.launch_settings(&replacement.id).unwrap(),
+        original_settings
+    );
     assert_eq!(manager.snapshot(&id).unwrap().phase, SessionPhase::Stopped);
-    assert_eq!(manager.snapshot(&unrelated).unwrap().phase, SessionPhase::Playing);
+    assert_eq!(
+        manager.snapshot(&unrelated).unwrap().phase,
+        SessionPhase::Playing
+    );
     assert_eq!(manager.snapshots().len(), 3);
     manager.stop(&replacement.id).unwrap();
     manager.stop(&unrelated).unwrap();

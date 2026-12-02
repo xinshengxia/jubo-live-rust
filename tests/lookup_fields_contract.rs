@@ -32,7 +32,10 @@ fn platform_search_rows_populate_only_returned_detail_fields() {
     assert_eq!(candidate.live_status.as_deref(), Some("live"));
     assert_eq!(candidate.provider, "platform_search");
     assert!(!candidate.match_reasons.is_empty());
-    assert_eq!(candidate.verified_at, 0, "search results are not verified rooms");
+    assert_eq!(
+        candidate.verified_at, 0,
+        "search results are not verified rooms"
+    );
     assert!(candidate.sources.is_empty());
     assert!(candidate.sec_uid.is_none());
     assert!(candidate.platform_update.is_none());
@@ -80,7 +83,10 @@ fn platform_search_rows_populate_only_returned_detail_fields() {
         }}]
     });
     let candidate = &parse_douyin_search(&douyin).unwrap()[0];
-    assert!(candidate.room.is_empty(), "account rows never invent a web room");
+    assert!(
+        candidate.room.is_empty(),
+        "account rows never invent a web room"
+    );
     assert_eq!(candidate.sec_uid.as_deref(), Some(SEC_UID));
     assert_eq!(candidate.live_status.as_deref(), Some("live"));
     assert_eq!(candidate.provider, "platform_search");
@@ -153,10 +159,23 @@ fn verified_douyin_candidate_carries_identity_live_state_and_sources() {
     assert!(!verified.verification_note.is_empty());
     assert_eq!(verified.live_status.as_deref(), Some("live"));
     assert_eq!(verified.sources.len(), 2, "account profile + live room");
-    assert!(verified.sources.iter().all(|source| source.url.starts_with("https://")));
-    assert!(verified.sources.iter().all(|source| !source.retrieved_at.is_empty()));
+    assert!(
+        verified
+            .sources
+            .iter()
+            .all(|source| source.url.starts_with("https://"))
+    );
+    assert!(
+        verified
+            .sources
+            .iter()
+            .all(|source| !source.retrieved_at.is_empty())
+    );
     assert!(!verified.match_reasons.is_empty());
-    assert!(verified.platform_update.is_none(), "no invented update time");
+    assert!(
+        verified.platform_update.is_none(),
+        "no invented update time"
+    );
     let stamp = retrieval_timestamp();
     assert!(stamp.ends_with('Z') && stamp.contains('T'), "{stamp}");
 }
@@ -253,7 +272,9 @@ fn search_rows_extract_platform_avatars_with_the_shared_allowlist() {
             "uface": "https://example.com/avatar.jpg"
         }]}
     });
-    assert!(parse_search(Platform::Bili, &untrusted).unwrap()[0]
-        .avatar_url
-        .is_none());
+    assert!(
+        parse_search(Platform::Bili, &untrusted).unwrap()[0]
+            .avatar_url
+            .is_none()
+    );
 }

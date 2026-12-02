@@ -31,9 +31,12 @@ fn old_saved_preferences_without_the_field_keep_the_hint_visible() {
         "an old state file must load the documented default (visible)"
     );
     assert_eq!(store.settings().overlay.font_size, 33);
-    assert_eq!(fs::read(&path).unwrap(), legacy, "opening must not rewrite old state");
-    let partial: OverlaySettings =
-        serde_json::from_str(r#"{"font_size":40}"#).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        legacy,
+        "opening must not rewrite old state"
+    );
+    let partial: OverlaySettings = serde_json::from_str(r#"{"font_size":40}"#).unwrap();
     assert!(partial.show_shortcut_hint);
     let explicit: OverlaySettings =
         serde_json::from_str(r#"{"show_shortcut_hint":false}"#).unwrap();
@@ -70,7 +73,11 @@ fn hiding_the_hint_round_trips_through_the_store() {
         .unwrap();
     let reopened = Store::open(directory.path().to_owned()).unwrap();
     assert!(reopened.settings().overlay.show_shortcut_hint);
-    assert_eq!(reopened.settings().overlay.font_size, 31, "unrelated overlay fields survive");
+    assert_eq!(
+        reopened.settings().overlay.font_size,
+        31,
+        "unrelated overlay fields survive"
+    );
 }
 
 #[test]
@@ -93,7 +100,10 @@ fn hint_text_stays_the_same_when_the_switch_is_off() {
     use live_hub_rust::overlay::{DisplaySettings, hint_text};
     let shown = DisplaySettings::default();
     let text = hint_text(&shown);
-    assert!(text.contains(&format!("F7/F8 字号 {}px", shown.font_size.round() as i32)), "{text}");
+    assert!(
+        text.contains(&format!("F7/F8 字号 {}px", shown.font_size.round() as i32)),
+        "{text}"
+    );
     assert!(text.contains("F9 弹幕开"), "{text}");
     assert!(text.contains("F10 SC开"), "{text}");
     let muted = DisplaySettings {

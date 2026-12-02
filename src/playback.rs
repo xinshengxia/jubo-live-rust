@@ -1,7 +1,7 @@
 //! Playback planning is pure; spawning is restricted to the launch entry point.
 //!
-//! Launching outside the Bili platform starts a loopback relay child and waits
-//! for its single 'READY <port>' stdout line before the player is spawned.
+//! Relayed FLV starts a loopback child and waits for its single 'READY <port>'
+//! stdout line before the player is spawned. Explicit Bili direct/HLS can opt out.
 //! The relay acknowledges its own process-handle watch before launch succeeds,
 //! so closing the launcher does not remove player-lifetime supervision.
 use crate::auth::CookieVault;
@@ -82,6 +82,13 @@ pub enum PlaybackEvent {
     WaitingRelay,
     StartingPlayer,
     RegisteringPlayer,
+    PlayerStarted {
+        title: String,
+        player_pid: u32,
+    },
+    PlayerTitle {
+        title: String,
+    },
     Playing {
         title: String,
         player_pid: u32,
@@ -119,6 +126,8 @@ pub struct RelayTelemetry {
     /// probed the same metadata before launch; the relay already owns that tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_description: Option<String>,
     // ---- Read-only synchronization diagnostics (see docs/relay-playback.md) ----
     // These are populated from the bounded relay counters and are safe to show in
     // the session page: they carry no media URL, query, Cookie or room id.
@@ -215,6 +224,22 @@ impl RelayTelemetry {
                 .as_ref()
                 .map(|info| info.video_kbps)
                 .filter(|kbps| *kbps > 0),
+            stream_description: statistics.stream_info.as_ref().and_then(|info| {
+                let mut fields = Vec::new();
+                if info.width > 0 && info.height > 0 {
+                    fields.push(format!("{}x{}", info.width, info.height));
+                }
+                if info.fps.is_finite() && info.fps > 0.0 {
+                    fields.push(format!("{}fps", info.fps.round() as u32));
+                }
+                if let Some(codec) = info.codec.as_deref() {
+                    fields.push(codec.to_owned());
+                }
+                if info.video_kbps > 0 {
+                    fields.push(format!("{}kbps", info.video_kbps));
+                }
+                (!fields.is_empty()).then(|| fields.join(" · "))
+            }),
             timeline_jumps: statistics.timeline_jumps,
             timeline_epochs: statistics.timeline_epochs,
             timeline_discarded_tags: statistics.timeline_discarded_tags,
@@ -245,7 +270,11 @@ pub struct PlaybackControl(Arc<ControlState>);
 
 impl PlaybackControl {
     pub(crate) fn player_metrics(&self, pid: u32, force: bool, player: Player) -> String {
-        self.0.metrics.lock().unwrap_or_else(|e| e.into_inner()).summary(pid, force, player)
+        self.0
+            .metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary(pid, force, player)
     }
 
     pub fn cancel_start(&self) -> bool {
@@ -507,8 +536,15 @@ fn resolve_until_ready(
                     }
                 }
             }
-            Err(error) if matches!(error.downcast_ref::<platforms::AdapterError>(),
-                None | Some(platforms::AdapterError::InvalidResponse(_) | platforms::AdapterError::Transport)) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<platforms::AdapterError>(),
+                    None | Some(
+                        platforms::AdapterError::InvalidResponse(_)
+                            | platforms::AdapterError::Transport
+                    )
+                ) =>
+            {
                 // Some platforms report only "no media" from their playback
                 // endpoint. Only the independent official room status may turn
                 // this into an offline notice; keep unknown and live failures.
@@ -516,21 +552,31 @@ fn resolve_until_ready(
                 let checked = cancellable_request(control, move || worker());
                 match checked {
                     Ok(observation) if observation.state == RoomState::Offline => {
-                        notify(observer, PlaybackEvent::RoomObserved {
-                            state: observation.state, title: observation.title, note: observation.note,
-                        });
+                        notify(
+                            observer,
+                            PlaybackEvent::RoomObserved {
+                                state: observation.state,
+                                title: observation.title,
+                                note: observation.note,
+                            },
+                        );
                         if !wait_for_live {
                             return Err(platforms::AdapterError::Offline.into());
                         }
-                        notify(observer, PlaybackEvent::WaitingForLive {
-                            note: "平台已确认下播，等待重新开播；可随时取消".into(),
-                        });
+                        notify(
+                            observer,
+                            PlaybackEvent::WaitingForLive {
+                                note: "平台已确认下播，等待重新开播；可随时取消".into(),
+                            },
+                        );
                         cancellable_delay(control, retry)?;
                     }
                     Ok(observation) if observation.state == RoomState::Replay => {
                         return Err(error).context("平台显示重播，暂未取得可播放媒体");
                     }
-                    Err(cancelled) if cancelled.downcast_ref::<LaunchCancelled>().is_some() => return Err(cancelled),
+                    Err(cancelled) if cancelled.downcast_ref::<LaunchCancelled>().is_some() => {
+                        return Err(cancelled);
+                    }
                     _ => return Err(error),
                 }
             }
@@ -779,7 +825,12 @@ pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
     // The audio policy applies to the mpv child only; the function itself keeps
     // the player check so PotPlayer can never receive mpv output settings.
     #[cfg(windows)]
-    crate::mpv_audio::configure_launch(plan.player, &plan.executable, &plan.arguments, &mut process)?;
+    crate::mpv_audio::configure_launch(
+        plan.player,
+        &plan.executable,
+        &plan.arguments,
+        &mut process,
+    )?;
     #[cfg(windows)]
     if plan.player == Player::PotPlayer {
         use std::os::windows::process::CommandExt;
@@ -1028,6 +1079,8 @@ struct Children {
 /// and a relay that died on its own is reaped as soon as it is noticed.
 fn supervise_controlled(
     mut player: Child,
+    player_kind: Player,
+    title: String,
     mut relay: Option<Child>,
     relay_url: Option<String>,
     control: PlaybackControl,
@@ -1037,8 +1090,16 @@ fn supervise_controlled(
     let telemetry_stop = Arc::new(AtomicBool::new(false));
     // Keep pre-incident player counters alongside the overlay's window events.
     // The two live metric slots are overwritten every second.
-    let display_metrics = control.0.metrics.lock().unwrap_or_else(|e| e.into_inner()).state_file.clone();
+    let display_metrics = control
+        .0
+        .metrics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state_file
+        .clone();
     let mut next_display_sample = Instant::now();
+    let mut next_readiness_sample = Instant::now();
+    let mut playback_reported = false;
     if let Some(relay_url) = relay_url {
         let stop = telemetry_stop.clone();
         let observer = observer.clone();
@@ -1086,12 +1147,38 @@ fn supervise_controlled(
         }
         let player_status = player.try_wait();
         let player_exited = matches!(player_status, Ok(Some(_)) | Err(_));
-        if !player_exited && let Some(path) = &display_metrics
-            && crate::diag::is_initialized() && Instant::now() >= next_display_sample
+        if !player_exited && !playback_reported && Instant::now() >= next_readiness_sample {
+            next_readiness_sample = Instant::now() + Duration::from_millis(250);
+            let player_pid = player.id();
+            let playing = match player_kind {
+                Player::Mpv => display_metrics.as_deref().is_some_and(|path| {
+                    crate::player_metrics::mpv_playback_started(path, player_pid)
+                }),
+                Player::PotPlayer => crate::player_metrics::pot_playback_started(player_pid),
+            };
+            if playing {
+                playback_reported = true;
+                notify(
+                    &observer,
+                    PlaybackEvent::Playing {
+                        title: title.clone(),
+                        player_pid,
+                    },
+                );
+            }
+        }
+        if !player_exited
+            && let Some(path) = &display_metrics
+            && crate::diag::is_initialized()
+            && Instant::now() >= next_display_sample
         {
             next_display_sample = Instant::now() + Duration::from_secs(10);
             if let Some(sample) = crate::player_metrics::latest_mpv_sample(path, player.id()) {
-                crate::diag::log("mpv-display", crate::diag::Level::Info, &format!("pid={} {sample}", player.id()));
+                crate::diag::log(
+                    "mpv-display",
+                    crate::diag::Level::Info,
+                    &format!("pid={} {sample}", player.id()),
+                );
             }
         }
         if let Some(child) = relay.as_mut() {
@@ -1161,7 +1248,6 @@ where
         bind_player,
         &direct_compatibility,
         &PlaybackControl::default(),
-        false,
         Arc::new(|_| {}),
     )
 }
@@ -1305,7 +1391,13 @@ pub struct HintPaths {
 }
 
 impl HintPaths {
-    fn for_session(root: &Path, session: uuid::Uuid, platform: Platform, room: &str, relay: bool) -> Self {
+    fn for_session(
+        root: &Path,
+        session: uuid::Uuid,
+        platform: Platform,
+        room: &str,
+        relay: bool,
+    ) -> Self {
         let session = session.simple().to_string();
         let directory = root.join(&session);
         let platform = platform_slug(platform);
@@ -1395,7 +1487,13 @@ impl SessionHints {
     /// Prepare hint files in an explicit root (contract tests and diagnostics).
     pub fn prepare_in(root: &Path, spec: HintSpec<'_>) -> Option<Self> {
         prune_stale_hint_directories(root, TITLE_HINT_STALE_AFTER);
-        let paths = HintPaths::for_session(root, uuid::Uuid::new_v4(), spec.platform, spec.room, spec.relay);
+        let paths = HintPaths::for_session(
+            root,
+            uuid::Uuid::new_v4(),
+            spec.platform,
+            spec.room,
+            spec.relay,
+        );
         fs::create_dir_all(&paths.directory).ok()?;
         let lease = hint_lease(&paths.directory).ok()?;
         let fallback = title_hint_texts(spec.platform, spec.base);
@@ -1419,17 +1517,18 @@ impl SessionHints {
         };
         let initial_state = room_state_hint_text(
             spec.platform,
-            spec.room_observation.map_or(RoomState::Unknown, |observation| observation.state),
+            spec.room_observation
+                .map_or(RoomState::Unknown, |observation| observation.state),
         );
         let initial_bitrate = spec.bitrate_kbps.filter(|kbps| *kbps > 0);
-        write_hint(&paths.base, &base_title);
-        write_hint(&paths.media, &media);
+        let _ = write_hint(&paths.base, &base_title);
+        let _ = write_hint(&paths.media, &media);
         if let Some(kbps) = initial_bitrate {
-            write_hint(&paths.bitrate, &kbps.to_string());
+            let _ = write_hint(&paths.bitrate, &kbps.to_string());
         }
-        write_hint(&paths.state, &initial_state);
+        let _ = write_hint(&paths.state, &initial_state);
         if let Some(relay) = paths.relay.as_deref() {
-            write_hint(relay, "");
+            let _ = write_hint(relay, "");
         }
         Some(Self(Arc::new(HintState {
             paths,
@@ -1465,6 +1564,9 @@ impl SessionHints {
         arguments.push(format!("--script-opts-append=live_title_base_file={base}").into());
         arguments.push(format!("--script-opts-append=live_title_media_file={media}").into());
         arguments.push(format!("--script-opts-append=live_title_state_file={state}").into());
+        if self.0.wait_for_live {
+            arguments.push("--script-opts-append=live_resync_wait_for_live=yes".into());
+        }
         if let Some(relay) = self.0.paths.relay.as_deref().and_then(mpv_option_path) {
             arguments.push(format!("--script-opts-append=live_title_relay_file={relay}").into());
             if self.0.wait_for_live {
@@ -1483,7 +1585,7 @@ impl SessionHints {
 
     /// Inserts the hint options before the -- separator so they stay options.
     pub fn apply_to(&self, plan: &mut PlaybackPlan, title_script: &Path, resync: Option<&Path>) {
-        let arguments = self.script_opts(title_script, resync);
+        let mut arguments = self.script_opts(title_script, resync);
         if arguments.is_empty() {
             return;
         }
@@ -1492,6 +1594,18 @@ impl SessionHints {
             .iter()
             .position(|argument| argument == "--")
             .unwrap_or(plan.arguments.len());
+        if resync.and_then(mpv_option_path).is_some()
+            && !plan.arguments[..position].iter().any(|argument| {
+                argument.to_str().is_some_and(|arg| {
+                    matches!(arg, "--idle" | "--no-idle") || arg.starts_with("--idle=")
+                })
+            })
+        {
+            // Keep the controlled player alive even if its first source fails
+            // before the Lua script can see file-loaded.
+            arguments.push("--idle=yes".into());
+            arguments.push("--script-opts-append=live_resync_startup_idle=yes".into());
+        }
         plan.arguments.splice(position..position, arguments);
     }
 
@@ -1523,11 +1637,18 @@ impl SessionHints {
         self.write_state(&room_state_hint_text(self.0.platform, observation.state));
         // Completed connections remain in relay statistics. A newer official
         // room check must be able to clear their old offline/replay banner.
-        if matches!(observation.state, RoomState::Live | RoomState::Replay) {
-            let previous = self.0.last_relay_hint.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*previous, Some("OFFLINE")) ||
-                (observation.state == RoomState::Live && previous.is_some_and(|s| s.starts_with("REPLAY-UNAVAILABLE"))) {
-                self.write_relay("RECONNECTING");
+        if self.0.wait_for_live && matches!(observation.state, RoomState::Live | RoomState::Replay)
+        {
+            let mut previous = self
+                .0
+                .last_relay_hint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(*previous, Some("OFFLINE"))
+                || (observation.state == RoomState::Live
+                    && previous.is_some_and(|s| s.starts_with("REPLAY-UNAVAILABLE")))
+            {
+                self.write_relay("RECONNECTING", &mut previous);
             }
         }
         if let Some(title) = observation.title.as_deref() {
@@ -1543,16 +1664,28 @@ impl SessionHints {
             return;
         }
         {
-            let next = relay_hint(telemetry);
-            let mut previous = self.0.last_relay_hint.lock().unwrap_or_else(|e| e.into_inner());
-            if next != *previous {
-                *previous = next;
-                if let Some(text) = next {
-                    self.write_relay(text);
-                }
+            // A completed connection can retain an old wait reason. For a
+            // retry-enabled session only an active waiter owns that reason.
+            let waiting = telemetry.state == "waiting" || !self.0.wait_for_live;
+            let next = if waiting || telemetry.waiting_state.is_none() {
+                relay_hint(telemetry).unwrap_or("RECONNECTING")
+            } else {
+                "RECONNECTING"
+            };
+            let mut previous = self
+                .0
+                .last_relay_hint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.write_relay(next, &mut previous);
+            if waiting {
                 match telemetry.waiting_state.as_deref() {
-                    Some("offline") => self.write_state(&room_state_hint_text(self.0.platform, RoomState::Offline)),
-                    Some("replay_unavailable") => self.write_state(&room_state_hint_text(self.0.platform, RoomState::Replay)),
+                    Some("offline") => {
+                        self.write_state(&room_state_hint_text(self.0.platform, RoomState::Offline))
+                    }
+                    Some("replay_unavailable") => {
+                        self.write_state(&room_state_hint_text(self.0.platform, RoomState::Replay))
+                    }
                     _ => {}
                 }
             }
@@ -1614,7 +1747,10 @@ impl SessionHints {
     }
 
     fn relay_has_recent_media(&self, now: Instant) -> bool {
-        self.0.last_media.lock().unwrap_or_else(|e| e.into_inner())
+        self.0
+            .last_media
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|(_, at)| now.saturating_duration_since(at) < ROOM_STATE_POLL)
     }
 
@@ -1627,8 +1763,9 @@ impl SessionHints {
         if *current == text {
             return;
         }
-        *current = text.to_owned();
-        write_hint(&self.0.paths.media, text);
+        if write_hint(&self.0.paths.media, text).is_ok() {
+            *current = text.to_owned();
+        }
     }
 
     fn write_state(&self, text: &str) {
@@ -1640,8 +1777,9 @@ impl SessionHints {
         if *current == text {
             return;
         }
-        *current = text.to_owned();
-        write_hint(&self.0.paths.state, text);
+        if write_hint(&self.0.paths.state, text).is_ok() {
+            *current = text.to_owned();
+        }
     }
 
     fn write_bitrate(&self, kbps: u32) {
@@ -1656,8 +1794,9 @@ impl SessionHints {
         if *current == Some(kbps) {
             return;
         }
-        *current = Some(kbps);
-        write_hint(&self.0.paths.bitrate, &kbps.to_string());
+        if write_hint(&self.0.paths.bitrate, &kbps.to_string()).is_ok() {
+            *current = Some(kbps);
+        }
     }
 
     /// Only a missing bitrate is replaced by the measured fallback; a nominal
@@ -1675,15 +1814,24 @@ impl SessionHints {
         self.write_bitrate(kbps);
     }
 
-    fn write_relay(&self, text: &str) {
-        if let Some(path) = self.0.paths.relay.as_deref() {
-            write_hint(path, text);
+    fn write_relay(&self, text: &'static str, previous: &mut Option<&'static str>) {
+        if *previous != Some(text)
+            && let Some(path) = self.0.paths.relay.as_deref()
+            && write_hint(path, text).is_ok()
+        {
+            *previous = Some(text);
         }
     }
 
     fn relay_unavailable(&self) {
-        *self.0.last_relay_hint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.write_relay("RECONNECTING");
+        let mut previous = self
+            .0
+            .last_relay_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.0.wait_for_live || *previous != Some("OFFLINE") {
+            self.write_relay("RECONNECTING", &mut previous);
+        }
     }
 }
 
@@ -1733,7 +1881,10 @@ pub fn prune_stale_hint_directories(root: &Path, max_age: Duration) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > max_age);
         if stale {
-            if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(entry.path().join("active.lock"))
+            if let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path().join("active.lock"))
                 && fs2::FileExt::try_lock_exclusive(&file).is_err()
             {
                 continue;
@@ -1744,8 +1895,12 @@ pub fn prune_stale_hint_directories(root: &Path, max_age: Duration) {
 }
 
 fn hint_lease(directory: &Path) -> Result<fs::File> {
-    let lease = fs::OpenOptions::new().read(true).write(true).create(true)
-        .truncate(false).open(directory.join("active.lock"))?;
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("active.lock"))?;
     fs2::FileExt::lock_shared(&lease)?;
     Ok(lease)
 }
@@ -1779,7 +1934,9 @@ struct HintFollower {
     vault: Option<PathBuf>,
 }
 
-fn default_wait_for_live() -> bool { true }
+fn default_wait_for_live() -> bool {
+    true
+}
 
 impl HintFollower {
     fn follow(self) -> Result<()> {
@@ -1789,7 +1946,13 @@ impl HintFollower {
         // process handle before taking over, including after a CLI play returns.
         let owner = crate::relay::WatchedProcess::open(self.owner_pid)?;
         let root = std::env::temp_dir().join(TITLE_HINT_DIR);
-        let paths = HintPaths::for_session(&root, uuid::Uuid::parse_str(&self.session)?, self.target.platform, &self.target.room, self.relay.is_some());
+        let paths = HintPaths::for_session(
+            &root,
+            uuid::Uuid::parse_str(&self.session)?,
+            self.target.platform,
+            &self.target.room,
+            self.relay.is_some(),
+        );
         ensure!(paths.base.is_file(), "播放标题文件已清理");
         let lease = hint_lease(&paths.directory)?;
         // Acknowledge both handles while the launcher still holds the player.
@@ -1806,25 +1969,38 @@ impl HintFollower {
         }
         let media = fs::read_to_string(&paths.media).unwrap_or_default();
         let state = fs::read_to_string(&paths.state).unwrap_or_default();
-        let bitrate = fs::read_to_string(&paths.bitrate).ok().and_then(|v| v.trim().parse().ok());
+        let bitrate = fs::read_to_string(&paths.bitrate)
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
         let hints = SessionHints(Arc::new(HintState {
             paths,
             lease: Some(lease),
             platform: self.target.platform,
-            media: Mutex::new(media), state: Mutex::new(state), bitrate: Mutex::new(bitrate),
-            wait_for_live: self.wait_for_live, last_media: Mutex::new(None), last_relay_hint: Mutex::new(None),
-            estimator: Mutex::new(BitrateEstimator::default()), last_sample: Mutex::new(None),
+            media: Mutex::new(media),
+            state: Mutex::new(state),
+            bitrate: Mutex::new(bitrate),
+            wait_for_live: self.wait_for_live,
+            last_media: Mutex::new(None),
+            last_relay_hint: Mutex::new(None),
+            estimator: Mutex::new(BitrateEstimator::default()),
+            last_sample: Mutex::new(None),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         if self.monitor {
             let vault = self.vault.map(CookieVault::open).transpose()?;
-            let watch = RoomWatch { target: self.target, vault, yt_dlp: None, monitor: true };
+            let watch = RoomWatch {
+                target: self.target,
+                vault,
+                yt_dlp: None,
+                monitor: true,
+            };
             spawn_room_state_watcher(hints.clone(), watch, stop.clone());
         }
         while player.is_running() {
             if let Some(url) = &self.relay {
                 match crate::relay::query_statistics(url) {
-                    Ok(stats) => hints.observe_relay(&RelayTelemetry::from_statistics(&stats), Instant::now()),
+                    Ok(stats) => hints
+                        .observe_relay(&RelayTelemetry::from_statistics(&stats), Instant::now()),
                     Err(_) => hints.relay_unavailable(),
                 }
             }
@@ -1840,25 +2016,53 @@ impl HintFollower {
         Ok(())
     }
 
-    fn start(hints: &SessionHints, watch: &RoomWatch, player_pid: u32, relay: Option<String>) -> Result<()> {
-        let name = hints.paths().directory.file_name().and_then(|v| v.to_str()).context("invalid hint directory")?;
+    fn start(
+        hints: &SessionHints,
+        watch: &RoomWatch,
+        player_pid: u32,
+        relay: Option<String>,
+    ) -> Result<()> {
+        let name = hints
+            .paths()
+            .directory
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("invalid hint directory")?;
         let request = Self {
-            target: watch.target.clone(), session: name.to_owned(),
-            owner_pid: std::process::id(), player_pid, relay, monitor: watch.monitor, wait_for_live: hints.0.wait_for_live,
+            target: watch.target.clone(),
+            session: name.to_owned(),
+            owner_pid: std::process::id(),
+            player_pid,
+            relay,
+            monitor: watch.monitor,
+            wait_for_live: hints.0.wait_for_live,
             vault: watch.vault.as_ref().map(|v| v.root().to_owned()),
         };
         let bytes = serde_json::to_vec(&request)?;
-        let mut child = command(&std::env::current_exe()?).arg("mpv-helper")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut child = command(&std::env::current_exe()?)
+            .arg("mpv-helper")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
         let registration = (|| -> Result<()> {
-            child.stdin.take().context("missing helper input")?.write_all(&bytes)?;
+            child
+                .stdin
+                .take()
+                .context("missing helper input")?
+                .write_all(&bytes)?;
             let mut ready = child.stdout.take().context("missing helper output")?;
             let (tx, rx) = mpsc::channel();
-            thread::Builder::new().name("mpv-hint-registration".into()).spawn(move || {
-                let mut line = [0u8; 6];
-                let _ = tx.send(ready.read_exact(&mut line).is_ok() && line == *b"READY\n");
-            })?;
-            ensure!(rx.recv_timeout(Duration::from_secs(4)) == Ok(true), "mpv 标题辅助进程未就绪");
+            thread::Builder::new()
+                .name("mpv-hint-registration".into())
+                .spawn(move || {
+                    let mut line = [0u8; 6];
+                    let _ = tx.send(ready.read_exact(&mut line).is_ok() && line == *b"READY\n");
+                })?;
+            ensure!(
+                rx.recv_timeout(Duration::from_secs(4)) == Ok(true),
+                "mpv 标题辅助进程未就绪"
+            );
             Ok(())
         })();
         if let Err(error) = registration {
@@ -1881,8 +2085,14 @@ pub fn run_mpv_helper(refresh_request: Option<&str>) -> Result<()> {
     ensure!(input.len() <= 65536, "mpv refresh request is too large");
     let request: DirectRefresh = serde_json::from_str(input)?;
     request.target.validate()?;
-    ensure!(request.target.platform == Platform::Bili, "仅支持刷新 B 站直链");
-    let settings = Settings { yt_dlp: request.yt_dlp, ..Default::default() };
+    ensure!(
+        request.target.platform == Platform::Bili,
+        "仅支持刷新 B 站直链"
+    );
+    let settings = Settings {
+        yt_dlp: request.yt_dlp,
+        ..Default::default()
+    };
     let resolved = if let Some(root) = request.vault {
         platforms::resolve_authenticated(&request.target, &settings, &CookieVault::open(root)?)?
     } else {
@@ -1906,6 +2116,9 @@ fn spawn_room_state_watcher(hints: SessionHints, watch: RoomWatch, stop: Arc<Ato
                 } else {
                     let observation = crate::room_state::check(&watch.target, watch.vault.as_ref())
                         .unwrap_or_else(|_| RoomObservation::unknown("房间状态暂未确认"));
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     hints.observe_room(&observation);
                     interval = if observation.state == RoomState::Unknown {
                         (interval * 2).min(ROOM_STATE_MAX_BACKOFF)
@@ -1923,6 +2136,61 @@ fn spawn_room_state_watcher(hints: SessionHints, watch: RoomWatch, stop: Arc<Ato
                             .min(deadline.saturating_duration_since(Instant::now())),
                     );
                 }
+            }
+        });
+}
+
+fn spawn_room_title_enrichment(
+    session: SessionHints,
+    watch: &RoomWatch,
+    known: crate::platforms::StreamHints,
+    stop: Arc<AtomicBool>,
+    observer: PlaybackObserver,
+) {
+    if known.anchor.is_some() && known.room_title.is_some() {
+        return;
+    }
+    let initial_media = session
+        .0
+        .media
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let target = watch.target.clone();
+    let vault = watch.vault.clone();
+    let _ = thread::Builder::new()
+        .name("playback-room-title".into())
+        .spawn(move || {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let enriched = platforms::playback_title_hints(&target, vault.as_ref());
+            if stop.load(Ordering::Acquire)
+                || (enriched.anchor.is_none() && enriched.room_title.is_none())
+            {
+                return;
+            }
+            // A room watcher or playback event can publish a fresher title while
+            // enrichment is in flight. Keep that value and fill the window base.
+            let mut current = session.0.media.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == initial_media
+                && let Some(room) = known.room_title.or(enriched.room_title)
+            {
+                let room = sanitize_title_text(&room);
+                if !room.is_empty() && write_hint(&session.0.paths.media, &room).is_ok() {
+                    *current = room;
+                }
+            }
+            let anchor = known.anchor.or(enriched.anchor).unwrap_or_default();
+            let anchor = sanitize_title_text(&anchor);
+            let base = if anchor.is_empty() || *current == anchor {
+                current.clone()
+            } else {
+                sanitize_title_text(&format!("{anchor} - {current}"))
+            };
+            if !base.is_empty() && write_hint(&session.0.paths.base, &base).is_ok() {
+                drop(current);
+                notify(&observer, PlaybackEvent::PlayerTitle { title: base });
             }
         });
 }
@@ -1972,11 +2240,10 @@ fn sanitize_title_text(title: &str) -> String {
 }
 
 /// Atomic-ish replacement for the tiny hint files the Lua script polls.
-fn write_hint(path: &Path, text: &str) {
+fn write_hint(path: &Path, text: &str) -> std::io::Result<()> {
     let temporary = path.with_extension("tmp");
-    if fs::write(&temporary, text.as_bytes()).is_ok() {
-        let _ = fs::rename(&temporary, path);
-    }
+    fs::write(&temporary, text.as_bytes())?;
+    fs::rename(&temporary, path)
 }
 
 /// The original launcher's relay hint vocabulary: ONLINE / RECONNECTING /
@@ -2010,76 +2277,10 @@ fn observer_with_hints(
     })
 }
 
-/// Probe the first FLV onMetaData tag for PotPlayer's title suffix. The legacy
-/// launcher read the same metadata synchronously before spawn and appended
-/// "<w>x<h> <fps>fps <codec> <kbps>kbps" to the window title; mpv gets the
-/// equivalent information from its Lua script instead.
-fn probe_flv_stream_info(resolved: &ResolvedStream) -> Option<crate::flv::StreamInfo> {
-    let response = crate::relay::open_media_stream(resolved).ok()?;
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, response);
-    crate::flv::read_stream_info(&mut reader).ok().flatten()
-}
-
-/// Probe the relay's first media connection for PotPlayer's title suffix.
-///
-/// This runs before the player is spawned but after the relay is ready. It opens
-/// one loopback connection, reads the FLV header/onMetaData and disconnects; the
-/// relay then serves PotPlayer's own connections. Using the relay avoids a
-/// second upstream connection (which some CDNs account for per URL) and keeps
-/// the relay's reconnect/CDN redirection policy in one place.
-fn probe_relay_stream_info(relay_url: &str) -> Option<crate::flv::StreamInfo> {
-    use std::io::{BufRead, BufReader, Write};
-    let parsed = url::Url::parse(relay_url).ok()?;
-    let host = parsed.host_str()?;
-    let port = parsed.port()?;
-    let path = match parsed.query() {
-        Some(query) => format!("{}?{query}", parsed.path()),
-        None => parsed.path().to_owned(),
-    };
-    let mut stream = std::net::TcpStream::connect((host, port)).ok()?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(6)))
-        .ok()?;
-    stream
-        .set_write_timeout(Some(std::time::Duration::from_secs(3)))
-        .ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, stream);
-    let mut line = String::new();
-    let mut header_bytes = 0usize;
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).ok()?;
-        header_bytes += read;
-        if read == 0 || header_bytes > 16 * 1024 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    crate::flv::read_stream_info(&mut reader).ok().flatten()
-}
-
-fn compose_potplayer_title(base: &str, info: &crate::flv::StreamInfo) -> String {
-    let mut parts = Vec::new();
-    if info.width > 0 && info.height > 0 {
-        parts.push(format!("{}x{}", info.width, info.height));
-    }
-    if info.fps > 0.0 {
-        parts.push(format!("{}fps", info.fps.round() as u32));
-    }
-    if let Some(codec) = info.codec {
-        parts.push(codec.label().to_owned());
-    }
-    if info.video_kbps > 0 {
-        parts.push(format!("{}kbps", info.video_kbps));
-    }
-    if parts.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base}  ·  {}", parts.join(" "))
+fn compose_potplayer_title(base: &str, bitrate_kbps: Option<u32>) -> String {
+    match bitrate_kbps.filter(|bitrate| *bitrate > 0) {
+        Some(bitrate) => format!("{base}  ·  {bitrate}kbps"),
+        None => base.to_owned(),
     }
 }
 
@@ -2095,7 +2296,6 @@ fn launch_resolved_controlled<F, B>(
     bind_player: B,
     preferences: &PlaybackPreferences,
     control: &PlaybackControl,
-    probe_potplayer_title: bool,
     observer: PlaybackObserver,
 ) -> Result<LaunchOutcome>
 where
@@ -2117,25 +2317,10 @@ where
     } else {
         resolved.clone()
     };
-    if probe_potplayer_title && player == Player::PotPlayer {
-        let probed = if relayed {
-            // The relay is already serving the resolved URL; prefer reading the
-            // metadata through it. If that connection could not be established
-            // (CDN edge/redirect race), fall back to one direct probe so the
-            // title does not silently lose its resolution/fps/codec suffix.
-            probe_relay_stream_info(&playable.url).or_else(|| probe_flv_stream_info(resolved))
-        } else {
-            probe_flv_stream_info(resolved)
-        };
-        if let Some(info) = probed {
-            playable.title = compose_potplayer_title(&playable.title, &info);
-        } else {
-            crate::diag::log(
-                "playback",
-                crate::diag::Level::Warn,
-                "potplayer title metadata probe returned no FLV onMetaData",
-            );
-        }
+    if player == Player::PotPlayer {
+        // Playback owns the only media request. Optional title decoration uses
+        // metadata the platform resolver already returned.
+        playable.title = compose_potplayer_title(&playable.title, stream_hints.bitrate_kbps);
     }
     let mut plan = match control
         .check_start()
@@ -2182,22 +2367,38 @@ where
                 let metrics = scripts.title.with_file_name("session-metrics.lua");
                 if let Some(path) = mpv_option_path(&metrics) {
                     plan.arguments.insert(0, format!("--script={path}").into());
-                    control.0.metrics.lock().unwrap_or_else(|e| e.into_inner()).state_file = Some(hints.paths().state.clone());
+                    control
+                        .0
+                        .metrics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state_file = Some(hints.paths().state.clone());
                 }
-                if target.platform == Platform::Bili && !relayed
+                if target.platform == Platform::Bili
+                    && !relayed
                     && let Some(watch) = &room_watch
                     && let Ok(binary) = std::env::current_exe()
                 {
                     let refresh = DirectRefresh {
-                        target: target.clone(), yt_dlp: watch.yt_dlp.clone(),
+                        target: target.clone(),
+                        yt_dlp: watch.yt_dlp.clone(),
                         vault: watch.vault.as_ref().map(|v| v.root().to_owned()),
                     };
-                    if let (Some(binary), Ok(input)) = (binary.to_str(), serde_json::to_string(&refresh)) {
-                        let before_media = plan.arguments.iter().position(|arg| arg == "--").unwrap_or(plan.arguments.len());
-                        plan.arguments.splice(before_media..before_media, [
-                            format!("--script-opts-append=live_resync_binary={binary}").into(),
-                            format!("--script-opts-append=live_resync_request={input}").into()
-                        ]);
+                    if let (Some(binary), Ok(input)) =
+                        (binary.to_str(), serde_json::to_string(&refresh))
+                    {
+                        let before_media = plan
+                            .arguments
+                            .iter()
+                            .position(|arg| arg == "--")
+                            .unwrap_or(plan.arguments.len());
+                        plan.arguments.splice(
+                            before_media..before_media,
+                            [
+                                format!("--script-opts-append=live_resync_binary={binary}").into(),
+                                format!("--script-opts-append=live_resync_request={input}").into(),
+                            ],
+                        );
                     }
                 }
                 hints
@@ -2241,7 +2442,11 @@ where
     if player == Player::PotPlayer
         && let Err(error) = potplayer_reload::start(&player_child)
     {
-        crate::diag::log("playback", crate::diag::Level::Warn, &format!("PotPlayer 刷新快捷键未启动：{error}"));
+        crate::diag::log(
+            "playback",
+            crate::diag::Level::Warn,
+            &format!("PotPlayer 刷新快捷键未启动：{error}"),
+        );
     }
     let title = resolved.title.clone();
     let telemetry_url = relay.is_some().then(|| playable.url.clone());
@@ -2249,7 +2454,11 @@ where
         && (telemetry_url.is_some() || watch.monitor)
         && let Err(error) = HintFollower::start(hints, watch, player_pid, telemetry_url.clone())
     {
-        crate::diag::log("playback", crate::diag::Level::Warn, &format!("mpv hint follower failed to start: {error}"));
+        crate::diag::log(
+            "playback",
+            crate::diag::Level::Warn,
+            &format!("mpv hint follower failed to start: {error}"),
+        );
     }
     // The children move into a supervisor thread. The shared slot keeps them
     // recoverable if that thread cannot be created, so no child outlives launch
@@ -2263,6 +2472,9 @@ where
     let supervisor_control = control.clone();
     let supervisor_observer = observer.clone();
     let supervisor_hints = title_hints;
+    let supervisor_title = title.clone();
+    let player_kind = player;
+    let known_titles = stream_hints.clone();
     let spawned = thread::Builder::new()
         .name("playback-supervisor".into())
         .spawn(move || {
@@ -2284,13 +2496,22 @@ where
             // The helper takes over after this launcher's exit. Until then the
             // supervisor owns the single room watcher and its stop flag.
             let room_watch_stop = Arc::new(AtomicBool::new(false));
-            if let (Some(hints), Some(watch)) = (supervisor_hints, room_watch)
-                && watch.monitor
-            {
-                spawn_room_state_watcher(hints, watch, Arc::clone(&room_watch_stop));
+            if let (Some(hints), Some(watch)) = (supervisor_hints, room_watch) {
+                spawn_room_title_enrichment(
+                    hints.clone(),
+                    &watch,
+                    known_titles,
+                    Arc::clone(&room_watch_stop),
+                    supervisor_observer.clone(),
+                );
+                if watch.monitor {
+                    spawn_room_state_watcher(hints, watch, Arc::clone(&room_watch_stop));
+                }
             }
             supervise_controlled(
                 player,
+                player_kind,
+                supervisor_title,
                 relay,
                 telemetry_url,
                 supervisor_control,
@@ -2320,7 +2541,7 @@ where
     }
     notify(
         &observer,
-        PlaybackEvent::Playing {
+        PlaybackEvent::PlayerStarted {
             title: title.clone(),
             player_pid,
         },
@@ -2389,9 +2610,8 @@ pub fn launch_controlled(
             None => platforms::resolve_with_hints(&worker_target, &worker_settings, None),
         };
         let cancel_control = recovery_control.clone();
-        let cancelled = move || {
-            cancel_control.is_start_cancelled() || cancel_control.is_stop_requested()
-        };
+        let cancelled =
+            move || cancel_control.is_start_cancelled() || cancel_control.is_stop_requested();
         resolve_with_recovery(
             worker_target.platform,
             attempt,
@@ -2464,7 +2684,6 @@ pub fn launch_controlled(
         crate::relay::register_player,
         &settings.playback,
         control,
-        true,
         observer,
     )
 }
@@ -2499,22 +2718,12 @@ mod tests {
     const SYNTHETIC_LOCK_ENV: &str = "LIVE_HUB_SYNTHETIC_LOCK";
 
     #[test]
-    fn potplayer_title_appends_the_legacy_resolution_fps_codec_bitrate_suffix() {
-        let info = crate::flv::StreamInfo {
-            width: 1920,
-            height: 1080,
-            fps: 59.94,
-            video_kbps: 4000,
-            codec: Some(crate::flv::CodecKind::H264),
-        };
+    fn potplayer_title_uses_available_metadata_without_probing_media() {
         assert_eq!(
-            compose_potplayer_title("主播 - 标题", &info),
-            "主播 - 标题  ·  1920x1080 60fps h264 4000kbps"
+            compose_potplayer_title("主播 - 标题", Some(4000)),
+            "主播 - 标题  ·  4000kbps"
         );
-        assert_eq!(
-            compose_potplayer_title("只有标题", &crate::flv::StreamInfo::default()),
-            "只有标题"
-        );
+        assert_eq!(compose_potplayer_title("只有标题", None), "只有标题");
     }
 
     #[test]
@@ -2872,6 +3081,59 @@ mod tests {
         assert!(!session_directory.exists());
     }
 
+    #[test]
+    fn disconnected_relay_clears_verification_hint_and_retries_failed_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spec = HintSpec::new(Platform::Douyin, "synthetic", "Synthetic", "Synthetic");
+        spec.relay = true;
+        let hints = SessionHints::prepare_in(directory.path(), spec).unwrap();
+        let relay = hints.paths().relay.as_ref().unwrap();
+        hints.observe_relay(
+            &RelayTelemetry {
+                state: "waiting".into(),
+                waiting_state: Some("verification".into()),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(fs::read_to_string(relay).unwrap(), "VERIFICATION");
+
+        let disconnected = RelayTelemetry {
+            state: "player_disconnected".into(),
+            ..Default::default()
+        };
+        let blocked_temporary_path = relay.with_extension("tmp");
+        fs::create_dir(&blocked_temporary_path).unwrap();
+        hints.observe_relay(&disconnected, Instant::now());
+        assert_eq!(fs::read_to_string(relay).unwrap(), "VERIFICATION");
+        fs::remove_dir(&blocked_temporary_path).unwrap();
+        hints.observe_relay(&disconnected, Instant::now());
+        assert_eq!(fs::read_to_string(relay).unwrap(), "RECONNECTING");
+    }
+
+    #[test]
+    fn explicitly_disabled_wait_stays_offline_after_confirmed_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spec = HintSpec::new(Platform::Douyin, "synthetic", "Synthetic", "Synthetic");
+        spec.relay = true;
+        spec.wait_for_live = false;
+        let hints = SessionHints::prepare_in(directory.path(), spec).unwrap();
+        hints.observe_relay(
+            &RelayTelemetry {
+                state: "ended".into(),
+                waiting_state: Some("offline".into()),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        hints.relay_unavailable();
+        assert_eq!(
+            fs::read_to_string(hints.paths().relay.as_ref().unwrap()).unwrap(),
+            "OFFLINE"
+        );
+        assert_eq!(fs::read_to_string(&hints.paths().state).unwrap(), "OFFLINE");
+    }
+
     fn synthetic_stream() -> ResolvedStream {
         ResolvedStream {
             url: "https://media.example.test/live.flv".into(),
@@ -3135,6 +3397,8 @@ mod tests {
         let worker = thread::spawn(move || {
             supervise_controlled(
                 player,
+                Player::Mpv,
+                "synthetic".into(),
                 Some(relay),
                 None,
                 worker_control,
@@ -3225,7 +3489,10 @@ mod tests {
             1
         );
         assert!(arguments.contains(&"--stop-playback-on-init-failure=yes".to_owned()));
-        let separator = arguments.iter().position(|argument| argument == "--").unwrap();
+        let separator = arguments
+            .iter()
+            .position(|argument| argument == "--")
+            .unwrap();
         let output = arguments
             .iter()
             .position(|argument| argument == "--ao=openal")
@@ -3337,16 +3604,35 @@ mod tests {
 
     #[test]
     fn ambiguous_media_errors_require_independent_offline_confirmation() {
-        for state in [RoomState::Offline, RoomState::Unknown, RoomState::Live, RoomState::Replay] {
+        for state in [
+            RoomState::Offline,
+            RoomState::Unknown,
+            RoomState::Live,
+            RoomState::Replay,
+        ] {
             let lookup: StreamLookup = Arc::new(|| anyhow::bail!("synthetic empty media list"));
-            let room: RoomLookup = Arc::new(move || Ok(RoomObservation {
-                state, title: None, note: String::new(),
-            }));
+            let room: RoomLookup = Arc::new(move || {
+                Ok(RoomObservation {
+                    state,
+                    title: None,
+                    note: String::new(),
+                })
+            });
             let observer: PlaybackObserver = Arc::new(|_| {});
-            let error = resolve_until_ready(&PlaybackControl::default(), &observer, false, lookup, room, Duration::ZERO)
-                .unwrap_err();
-            assert_eq!(error.downcast_ref::<platforms::AdapterError>() == Some(&platforms::AdapterError::Offline),
-                       state == RoomState::Offline);
+            let error = resolve_until_ready(
+                &PlaybackControl::default(),
+                &observer,
+                false,
+                lookup,
+                room,
+                Duration::ZERO,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<platforms::AdapterError>()
+                    == Some(&platforms::AdapterError::Offline),
+                state == RoomState::Offline
+            );
         }
     }
 
@@ -3544,6 +3830,9 @@ mod recovery_tests {
             || Err(verification_error()),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("静默刷新后抖音仍要求网页验证"), "{error}");
+        assert!(
+            error.to_string().contains("静默刷新后抖音仍要求网页验证"),
+            "{error}"
+        );
     }
 }

@@ -176,7 +176,10 @@ fn mpv_plan_defaults_to_openal_without_adding_a_new_sync_strategy() {
 
     // The audio fix: exactly one default output, before the media separator.
     assert_eq!(
-        arguments.iter().filter(|argument| *argument == "--ao=openal").count(),
+        arguments
+            .iter()
+            .filter(|argument| *argument == "--ao=openal")
+            .count(),
         1
     );
     assert!(
@@ -192,7 +195,13 @@ fn mpv_plan_defaults_to_openal_without_adding_a_new_sync_strategy() {
         .position(|argument| argument == "--ao=openal")
         .unwrap();
     assert!(output_at < separator);
-    assert!(output_at > arguments.iter().position(|a| a == "--hwdec=auto-safe").unwrap());
+    assert!(
+        output_at
+            > arguments
+                .iter()
+                .position(|a| a == "--hwdec=auto-safe")
+                .unwrap()
+    );
     assert_eq!(arguments.last().unwrap(), &stream.url);
 }
 
@@ -217,12 +226,18 @@ fn explicit_mpv_output_choices_override_the_default_and_stay_last() {
             !arguments.iter().any(|argument| argument == "--ao=openal"),
             "{extra}"
         );
-        let user_at = arguments.iter().position(|argument| argument == extra).unwrap();
+        let user_at = arguments
+            .iter()
+            .position(|argument| argument == extra)
+            .unwrap();
         let defaults_at = arguments
             .iter()
             .position(|argument| argument == "--autosync=30")
             .unwrap();
-        assert!(user_at > defaults_at, "{extra} must come after the defaults");
+        assert!(
+            user_at > defaults_at,
+            "{extra} must come after the defaults"
+        );
         let separator = arguments
             .iter()
             .position(|argument| argument == "--")
@@ -245,7 +260,10 @@ fn explicit_mpv_output_choices_override_the_default_and_stay_last() {
     let arguments = argument_text(&plan);
     assert!(arguments.contains(&"--video-sync=display-resample".to_owned()));
     assert_eq!(
-        arguments.iter().filter(|argument| *argument == "--ao=openal").count(),
+        arguments
+            .iter()
+            .filter(|argument| *argument == "--ao=openal")
+            .count(),
         1
     );
 }
@@ -276,11 +294,21 @@ fn potplayer_plan_is_never_touched_by_the_mpv_audio_policy() {
         "ALSOFT_CONF",
     ] {
         assert!(
-            !arguments.iter().any(|argument| argument.contains(forbidden)),
+            !arguments
+                .iter()
+                .any(|argument| argument.contains(forbidden)),
             "PotPlayer must not receive {forbidden}: {arguments:?}"
         );
     }
-    assert_eq!(arguments, ["/new", stream.url.as_str(), "/title=Synthetic 直播间", "/seek=0"]);
+    assert_eq!(
+        arguments,
+        [
+            "/new",
+            stream.url.as_str(),
+            "/title=Synthetic 直播间",
+            "/seek=0"
+        ]
+    );
 }
 
 #[test]
@@ -291,8 +319,11 @@ fn player_appearance_is_opt_in_and_persists_independently() {
     assert!(unchanged.get("custom_mpv_style").is_none());
     assert!(unchanged.get("custom_potplayer_style").is_none());
     let stream = synthetic_stream();
-    let original = playback::plan_with_preferences(Player::Mpv, "mpv.exe".into(), &stream, &previous).unwrap();
-    assert!(!original.arguments.iter().any(|arg| arg == "--load-scripts=no" || arg.to_string_lossy().starts_with("--config-dir=")));
+    let original =
+        playback::plan_with_preferences(Player::Mpv, "mpv.exe".into(), &stream, &previous).unwrap();
+    assert!(!original.arguments.iter().any(
+        |arg| arg == "--load-scripts=no" || arg.to_string_lossy().starts_with("--config-dir=")
+    ));
     let directory = tempfile::tempdir().unwrap();
     let mut store = live_hub_rust::core::Store::open(directory.path().to_path_buf()).unwrap();
     for (mpv, potplayer) in [(true, false), (false, true), (false, false)] {

@@ -21,6 +21,17 @@ use std::time::{Duration, Instant};
 pub trait StreamResolver: Send + Sync {
     /// Implementations must bound their own network operations.
     fn resolve(&self) -> Result<ResolvedStream>;
+
+    fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
+        anyhow::ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "upstream resolution cancelled"
+        );
+        self.resolve()
+    }
+
+    /// Drop a cached address that just failed to deliver playable media.
+    fn discard_failed_stream(&self, _stream: &ResolvedStream) {}
 }
 
 impl<F> StreamResolver for F
@@ -115,6 +126,7 @@ const MIN_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// player without media for the whole failure backoff; duplicate overlap is
 /// trimmed by the reconnect timeline either way.
 const MEDIA_SEGMENT_RETRY_DELAY: Duration = Duration::from_millis(150);
+const MEDIA_PROGRESS_TIMEOUT: Duration = Duration::from_secs(12);
 const RECENT_CONNECTIONS: usize = 8;
 /// Upstream response bytes are copied through this buffer once. Without it the
 /// blocking reqwest Response reader was entered once per 1-11 byte header read,
@@ -176,6 +188,7 @@ pub enum RelayFailure {
     ConnectFailed,
     InvalidFlv,
     ReadFailed,
+    MediaNotAdvancing,
     UpstreamEof,
     RetryBudgetExhausted,
     UpstreamPolicyRejected,
@@ -190,6 +203,7 @@ impl RelayFailure {
             Self::ConnectFailed => "connect_failed",
             Self::InvalidFlv => "invalid_flv",
             Self::ReadFailed => "read_failed",
+            Self::MediaNotAdvancing => "media_not_advancing",
             Self::UpstreamEof => "upstream_eof",
             Self::RetryBudgetExhausted => "retry_budget_exhausted",
             Self::UpstreamPolicyRejected => "upstream_policy_rejected",
@@ -281,7 +295,9 @@ impl std::error::Error for ResolveWaiting {}
 #[derive(Debug)]
 pub struct ResolveUnavailable(pub(crate) &'static str);
 impl std::fmt::Display for ResolveUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
 }
 impl std::error::Error for ResolveUnavailable {}
 
@@ -555,12 +571,10 @@ impl StreamStatistics {
         }
     }
 
-    /// Record the stream's onMetaData summary once per relay process.
+    /// Replace the media summary when an actual upstream segment supplies one.
     fn stream_info(&self, info: RelayStreamInfo) {
         self.update(|stats, _| {
-            if stats.stream_info.is_none() {
-                stats.stream_info = Some(info);
-            }
+            stats.stream_info = Some(info);
         });
     }
 
@@ -896,6 +910,7 @@ impl RelayServer {
 
     pub fn run(self) -> Result<()> {
         let active = Arc::new(AtomicUsize::new(0));
+        let resolver_workers = Arc::new(AtomicUsize::new(0));
         let confirmed_offline = Arc::new(AtomicBool::new(false));
         let last_client = Arc::new(Mutex::new(Instant::now()));
         loop {
@@ -933,6 +948,7 @@ impl RelayServer {
                     };
                     let config = self.config.clone();
                     let resolver = Arc::clone(&self.resolver);
+                    let resolver_workers = Arc::clone(&resolver_workers);
                     let player_lifetime = Arc::clone(&self.player_lifetime);
                     let statistics = Arc::clone(&self.statistics);
                     let confirmed_offline = Arc::clone(&confirmed_offline);
@@ -948,11 +964,15 @@ impl RelayServer {
                                 &player_lifetime,
                                 statistics,
                                 &confirmed_offline,
+                                &resolver_workers,
                             ) {
                                 relay_log(
                                     config.log_dir.as_deref(),
                                     diag::Level::Warn,
-                                    &format!("relay client stopped: {}", safe_error_summary(&error)),
+                                    &format!(
+                                        "relay client stopped: {}",
+                                        safe_error_summary(&error)
+                                    ),
                                 );
                             }
                         })
@@ -1297,11 +1317,7 @@ fn public_media_addresses(
 /// assumed to expose an equivalent https endpoint for every http URL. The target is
 /// syntax-validated here; its public DNS answers are checked and pinned by the
 /// caller before any connection is opened.
-fn redirect_target(
-    current: &url::Url,
-    location: &str,
-    status: Option<u16>,
-) -> Result<url::Url> {
+fn redirect_target(current: &url::Url, location: &str, status: Option<u16>) -> Result<url::Url> {
     let reject = |rule: &'static str, detail: &'static str, host: Option<String>| {
         let mut policy = UpstreamPolicy::new(rule, "redirect", detail).with_host(host);
         if let Some(status) = status {
@@ -1376,9 +1392,12 @@ fn next_redirect(
     }
     let next = redirect_target(current, location, status)?;
     if !visited.insert(next.as_str().to_owned()) {
-        let mut policy =
-            UpstreamPolicy::new("redirect-loop", "redirect", "upstream redirect loop rejected")
-                .with_host(policy_host(&next));
+        let mut policy = UpstreamPolicy::new(
+            "redirect-loop",
+            "redirect",
+            "upstream redirect loop rejected",
+        )
+        .with_host(policy_host(&next));
         if let Some(status) = status {
             policy = policy.with_status(status);
         }
@@ -1497,19 +1516,12 @@ fn open_upstream_with(
     visited.insert(request.url.as_str().to_owned());
     for hop in 0..=MAX_MEDIA_REDIRECTS {
         let stage = if hop == 0 { "initial" } else { "redirect" };
-        let host = request
-            .url
-            .host_str()
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                UpstreamPolicy::new("media-host-missing", stage, "upstream address lacks host")
-            })?;
-        let port = request
-            .url
-            .port_or_known_default()
-            .ok_or_else(|| {
-                UpstreamPolicy::new("media-port-missing", stage, "upstream address lacks port")
-            })?;
+        let host = request.url.host_str().map(str::to_owned).ok_or_else(|| {
+            UpstreamPolicy::new("media-host-missing", stage, "upstream address lacks host")
+        })?;
+        let port = request.url.port_or_known_default().ok_or_else(|| {
+            UpstreamPolicy::new("media-port-missing", stage, "upstream address lacks port")
+        })?;
         let addresses: Vec<SocketAddr> = if fixture {
             let ip = match request.url.host().unwrap() {
                 url::Host::Ipv4(ip) => IpAddr::V4(ip),
@@ -1582,17 +1594,102 @@ pub fn open_media_stream(resolved: &ResolvedStream) -> Result<Response> {
     open_upstream(resolved, &RelayConfig::default())
 }
 
-/// Probe one media candidate exactly like the relay validates and opens it, then
-/// drop the response without reading. Platform adapters use this to pick a CDN
-/// line; a failure carries the same structured policy diagnostics as the relay.
+/// Open and check initial FLV media before accepting a CDN candidate.
 pub fn probe_media_stream(resolved: &ResolvedStream) -> Result<()> {
-    let config = RelayConfig {
-        upstream_timeout: Duration::from_secs(4),
-        ..RelayConfig::default()
-    };
-    let response = open_upstream(resolved, &config)?;
-    drop(response);
-    Ok(())
+    probe_media_stream_with_timeout(resolved, Duration::from_secs(4))
+}
+
+#[derive(Debug)]
+enum MediaProbeError {
+    Timeout,
+    Busy,
+    Header,
+    Data,
+    Empty,
+}
+
+impl std::fmt::Display for MediaProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "媒体线路探测超时",
+            Self::Busy => "媒体线路探测繁忙",
+            Self::Header => "未读到有效 FLV 文件头",
+            Self::Data => "初始 FLV 数据异常",
+            Self::Empty => "未返回初始音视频数据",
+        })
+    }
+}
+
+impl std::error::Error for MediaProbeError {}
+
+pub(crate) fn probe_media_stream_with_timeout(
+    resolved: &ResolvedStream,
+    timeout: Duration,
+) -> Result<()> {
+    static PROBE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+    struct ProbePermit;
+    impl Drop for ProbePermit {
+        fn drop(&mut self) {
+            PROBE_WORKERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    let timeout = timeout.min(Duration::from_secs(4));
+    anyhow::ensure!(!timeout.is_zero(), MediaProbeError::Timeout);
+    let deadline = Instant::now() + timeout;
+    PROBE_WORKERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 4).then_some(count + 1)
+        })
+        .map_err(|_| MediaProbeError::Busy)?;
+    let permit = ProbePermit;
+    let resolved = resolved.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("media-probe".into())
+        .spawn(move || {
+            let _permit = permit;
+            let config = RelayConfig {
+                upstream_timeout: timeout,
+                ..RelayConfig::default()
+            };
+            let result = open_upstream(&resolved, &config)
+                .and_then(|response| check_probe_flv(response, deadline));
+            let _ = sender.send(result);
+        })?;
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| MediaProbeError::Timeout)?
+}
+
+fn check_probe_flv(reader: impl Read, deadline: Instant) -> Result<()> {
+    let mut reader = BufReader::new(reader.take(4 * 1024 * 1024));
+    flv::read_header(&mut reader).map_err(|_| MediaProbeError::Header)?;
+    for _ in 0..128 {
+        anyhow::ensure!(Instant::now() < deadline, MediaProbeError::Timeout);
+        let Some(tag) = flv::read_tag(&mut reader).map_err(|_| MediaProbeError::Data)? else {
+            break;
+        };
+        if matches!(tag.kind(), 8 | 9) && !tag.payload().is_empty() && !tag.is_codec_header() {
+            return Ok(());
+        }
+    }
+    Err(MediaProbeError::Empty.into())
+}
+
+#[test]
+fn media_probe_rejects_status_only_and_requires_initial_flv_media() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(check_probe_flv(&b""[..], deadline).is_err());
+    assert!(check_probe_flv(&b"<html>fixture</html>"[..], deadline).is_err());
+    let mut flv_data = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+    assert!(check_probe_flv(flv_data.as_slice(), deadline).is_err());
+    let init = flv::FlvTag::new(9, 0, &[0x17, 0, 0, 0, 0, 1]).unwrap();
+    flv_data.extend_from_slice(init.as_bytes());
+    assert!(check_probe_flv(flv_data.as_slice(), deadline).is_err());
+    let keyframe = flv::FlvTag::new(9, 1, &[0x17, 1, 0, 0, 0, 1]).unwrap();
+    flv_data.extend_from_slice(keyframe.as_bytes());
+    assert!(check_probe_flv(flv_data.as_slice(), deadline).is_ok());
 }
 
 /// Short redacted label for a media-probe failure, safe for platform logs: a
@@ -1600,6 +1697,8 @@ pub fn probe_media_stream(resolved: &ResolvedStream) -> Result<()> {
 pub(crate) fn upstream_failure_label(error: &anyhow::Error) -> String {
     if let Some(policy) = error.downcast_ref::<UpstreamPolicy>() {
         format!("策略拒绝({} {})", policy.stage, policy.rule)
+    } else if let Some(probe) = error.downcast_ref::<MediaProbeError>() {
+        probe.to_string()
     } else {
         let text = format!("{error:#}");
         if text.contains("HTTP status rejected") {
@@ -1821,16 +1920,20 @@ pub fn query_statistics(relay_url: &str) -> Result<RelayStatistics> {
 
 /// Write one coalesced batch to the player and account it atomically.
 fn flush_player(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     statistics: &StreamStatistics,
     write_buffer: &mut Vec<u8>,
     pending_media_tags: &mut u64,
+    pending_stable: &mut bool,
 ) -> io::Result<()> {
     if write_buffer.is_empty() {
         return Ok(());
     }
     stream.write_all(write_buffer)?;
     statistics.forwarded_batch(write_buffer.len(), *pending_media_tags);
+    if std::mem::take(pending_stable) {
+        statistics.stable();
+    }
     write_buffer.clear();
     *pending_media_tags = 0;
     Ok(())
@@ -2001,11 +2104,30 @@ fn parse_metadata(payload: &[u8]) -> Option<RelayStreamInfo> {
     (found || info.codec.is_some()).then_some(info)
 }
 
-/// How often a blocking resolver call is checked against the player connection.
-/// Douyin's silent verification refresh can block for up to ~25 s and has no
-/// cancellation handle of its own, so the connection thread must not sit inside
-/// `resolve()` where a closed player would only be noticed after it returns.
+/// The connection thread remains responsive while a platform worker waits on
+/// blocking HTTP or a verification refresh.
 const RESOLVE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(35);
+const MAX_RESOLVER_WORKERS: usize = 8;
+
+struct ResolverSlot(Arc<AtomicUsize>);
+
+impl ResolverSlot {
+    fn acquire(workers: &Arc<AtomicUsize>) -> Option<Self> {
+        workers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_RESOLVER_WORKERS).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(workers)))
+    }
+}
+
+impl Drop for ResolverSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// One resolver call made while the player connection stays observable.
 enum ResolveAttempt {
@@ -2017,23 +2139,28 @@ enum ResolveAttempt {
 /// Run `resolver.resolve()` on a worker thread instead of the connection thread,
 /// then wait for its result in short slices while polling the player socket. A
 /// player that closes during a long resolve (e.g. the Douyin verification refresh)
-/// makes this return immediately; the worker keeps only its own resolver-provided
-/// bound and its eventual result is discarded because the receiver is dropped.
+/// makes this return promptly. A worker retains its permit until it really stops.
 fn resolve_while_player_connected(
     resolver: Arc<dyn StreamResolver>,
     stream: &TcpStream,
+    workers: &Arc<AtomicUsize>,
 ) -> ResolveAttempt {
+    let Some(slot) = ResolverSlot::acquire(workers) else {
+        return ResolveAttempt::Failed(anyhow::anyhow!("upstream resolver is busy"));
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let deadline = Instant::now() + RESOLVE_DEADLINE;
     let (sender, receiver) = mpsc::sync_channel(1);
     if thread::Builder::new()
         .name("relay-upstream-resolve".into())
         .spawn(move || {
-            let _ = sender.send(resolver.resolve());
+            let _slot = slot;
+            let _ = sender.send(resolver.resolve_cancellable(&worker_cancelled));
         })
         .is_err()
     {
-        return ResolveAttempt::Failed(anyhow::anyhow!(
-            "upstream resolver worker could not start"
-        ));
+        return ResolveAttempt::Failed(anyhow::anyhow!("upstream resolver worker could not start"));
     }
     loop {
         match receiver.recv_timeout(RESOLVE_POLL_INTERVAL) {
@@ -2041,13 +2168,18 @@ fn resolve_while_player_connected(
             Ok(Err(error)) => return ResolveAttempt::Failed(error),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if client_gone(stream) {
+                    cancelled.store(true, Ordering::Release);
                     return ResolveAttempt::PlayerGone;
+                }
+                if Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Release);
+                    return ResolveAttempt::Failed(anyhow::anyhow!(
+                        "upstream resolution deadline elapsed"
+                    ));
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return ResolveAttempt::Failed(anyhow::anyhow!(
-                    "upstream resolver worker stopped"
-                ));
+                return ResolveAttempt::Failed(anyhow::anyhow!("upstream resolver worker stopped"));
             }
         }
     }
@@ -2065,6 +2197,7 @@ fn pump(
     lifetime: &PlayerLifetime,
     statistics: Arc<Mutex<RelayStatistics>>,
     confirmed_offline: &AtomicBool,
+    resolver_workers: &Arc<AtomicUsize>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(config.write_timeout))?;
@@ -2170,9 +2303,7 @@ fn pump(
     let mut last_raw_ts: [Option<u32>; 2] = [None, None];
     let mut last_out_ts: [Option<u32>; 2] = [None, None];
     let mut next_clock_report = Instant::now();
-    // The stream's onMetaData tag arrives immediately after the FLV header; read it
-    // once so the title hints can show a bitrate without a second upstream probe.
-    let mut metadata_checked = false;
+    let mut media_high_water: [Option<u32>; 2] = [None, None];
     'attempts: loop {
         if client_gone(stream) {
             statistics.finish(
@@ -2203,7 +2334,7 @@ fn pump(
             let attempt = if confirmed_offline.load(Ordering::Acquire) {
                 ResolveAttempt::Failed(ResolveUnavailable("offline").into())
             } else {
-                resolve_while_player_connected(Arc::clone(resolver), stream)
+                resolve_while_player_connected(Arc::clone(resolver), stream, resolver_workers)
             };
             let resolved = match attempt {
                 ResolveAttempt::Resolved(resolved) => resolved,
@@ -2217,7 +2348,10 @@ fn pump(
                             record.waiting_state = Some(confirmed.0.to_owned());
                             record.last_error = None;
                         });
-                        statistics.log(diag::Level::Info, format!("confirmed {}: stream ended", confirmed.0));
+                        statistics.log(
+                            diag::Level::Info,
+                            format!("confirmed {}: stream ended", confirmed.0),
+                        );
                         return Ok(());
                     }
                     if let Some(waiting) = error.downcast_ref::<ResolveWaiting>() {
@@ -2245,8 +2379,7 @@ fn pump(
                     }
                     break 'segment RelayFailure::ResolveFailed;
                 }
-                // The worker may still be blocked inside the resolver (bounded by
-                // its own 25 s deadline); its result is discarded with the receiver.
+                // A blocking platform call may still be finishing its own bound.
                 ResolveAttempt::PlayerGone => {
                     statistics.finish(
                         RelayConnectionState::PlayerDisconnected,
@@ -2265,6 +2398,7 @@ fn pump(
             let response = match open_upstream(&resolved, config) {
                 Ok(response) => response,
                 Err(error) if error.downcast_ref::<UpstreamPolicy>().is_some() => {
+                    resolver.discard_failed_stream(&resolved);
                     // Persist the redacted rule/stage/host/status before closing:
                     // this is the evidence needed to review a CDN policy gap.
                     if let Some(policy) = error.downcast_ref::<UpstreamPolicy>() {
@@ -2276,12 +2410,18 @@ fn pump(
                     );
                     return Err(error);
                 }
-                Err(_) => break 'segment RelayFailure::ConnectFailed,
+                Err(_) => {
+                    resolver.discard_failed_stream(&resolved);
+                    break 'segment RelayFailure::ConnectFailed;
+                }
             };
             let mut upstream = BufReader::with_capacity(UPSTREAM_READ_BUFFER, response);
             let header = match flv::read_header(&mut upstream) {
                 Ok(header) => header,
-                Err(_) => break 'segment RelayFailure::InvalidFlv,
+                Err(_) => {
+                    resolver.discard_failed_stream(&resolved);
+                    break 'segment RelayFailure::InvalidFlv;
+                }
             };
             if !header_sent {
                 // A player write error always ends the session, never a retry.
@@ -2298,6 +2438,11 @@ fn pump(
             let mut tag_buffer = Vec::new();
             let mut write_buffer = Vec::with_capacity(WRITE_BATCH_BYTES * 2);
             let mut pending_media_tags = 0_u64;
+            let mut pending_stable = false;
+            let mut media_deadline = Instant::now() + MEDIA_PROGRESS_TIMEOUT;
+            // Some encoders write a codec header before onMetaData. Inspect
+            // only the early tags of the already-open production stream.
+            let mut metadata_remaining = 16;
             let mut next_player_poll = Instant::now();
             loop {
                 if Instant::now() >= next_player_poll {
@@ -2312,22 +2457,24 @@ fn pump(
                 }
                 let mut tag = match flv::read_tag_reusing(&mut upstream, &mut tag_buffer) {
                     Ok(Some(tag)) => {
-                        if !metadata_checked {
-                            metadata_checked = true;
+                        if metadata_remaining > 0 {
+                            metadata_remaining -= 1;
                             if tag.kind() == 18 && tag.payload().len() <= MAX_METADATA_BYTES {
                                 if let Some(info) = parse_metadata(tag.payload()) {
                                     statistics.stream_info(info);
+                                    metadata_remaining = 0;
                                 }
                             }
                         }
                         tag
                     }
-                    Ok(None) => {
+                    ended => {
                         if let Err(error) = flush_player(
                             stream,
                             &statistics,
                             &mut write_buffer,
                             &mut pending_media_tags,
+                            &mut pending_stable,
                         ) {
                             statistics.finish(
                                 RelayConnectionState::WriteFailed,
@@ -2335,18 +2482,17 @@ fn pump(
                             );
                             return Err(error.into());
                         }
-                        break 'segment RelayFailure::UpstreamEof;
-                    }
-                    Err(_) => {
-                        let _ = flush_player(
-                            stream,
-                            &statistics,
-                            &mut write_buffer,
-                            &mut pending_media_tags,
-                        );
-                        break 'segment RelayFailure::ReadFailed;
+                        if !progress.stable {
+                            resolver.discard_failed_stream(&resolved);
+                        }
+                        break 'segment if ended.is_ok() {
+                            RelayFailure::UpstreamEof
+                        } else {
+                            RelayFailure::ReadFailed
+                        };
                     }
                 };
+                let arrival = Instant::now();
                 let raw_timestamp = tag.timestamp();
                 if timeline.accept(&mut tag) {
                     if timeline.jumps() != reported_jumps {
@@ -2355,15 +2501,17 @@ fn pump(
                     }
                     if matches!(tag.kind(), 8 | 9) && !tag.is_codec_header() {
                         let slot = if tag.kind() == 8 { 0 } else { 1 };
+                        if media_high_water[slot].is_none_or(|previous| tag.timestamp() > previous)
+                        {
+                            media_deadline = arrival + MEDIA_PROGRESS_TIMEOUT;
+                            media_high_water[slot] = Some(tag.timestamp());
+                        }
                         last_raw_ts[slot] = Some(raw_timestamp);
                         last_out_ts[slot] = Some(tag.timestamp());
                         pending_media_tags = pending_media_tags.saturating_add(1);
                     }
                     write_buffer.extend_from_slice(tag.as_bytes());
-                    if progress.observe(&tag) {
-                        consecutive_failures = 0;
-                        statistics.stable();
-                    }
+                    pending_stable |= progress.observe(&tag);
                 }
                 if timeline.exhausted() {
                     statistics.timeline_exhausted();
@@ -2375,12 +2523,17 @@ fn pump(
                 if tag.as_bytes().len() <= TAG_RECYCLE_LIMIT {
                     tag_buffer = tag.into_bytes();
                 }
-                if write_buffer.len() >= WRITE_BATCH_BYTES || upstream.buffer().is_empty() {
+                let media_stalled = arrival >= media_deadline;
+                if media_stalled
+                    || write_buffer.len() >= WRITE_BATCH_BYTES
+                    || upstream.buffer().is_empty()
+                {
                     if let Err(error) = flush_player(
                         stream,
                         &statistics,
                         &mut write_buffer,
                         &mut pending_media_tags,
+                        &mut pending_stable,
                     ) {
                         statistics.finish(
                             RelayConnectionState::WriteFailed,
@@ -2388,6 +2541,10 @@ fn pump(
                         );
                         return Err(error.into());
                     }
+                }
+                if media_stalled {
+                    resolver.discard_failed_stream(&resolved);
+                    break 'segment RelayFailure::MediaNotAdvancing;
                 }
                 // Publish read-only synchronization diagnostics at most once a
                 // second (also while a whole stale generation is being dropped,
@@ -2435,6 +2592,56 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_media_is_accounted_only_after_downstream_write_succeeds() {
+        let storage = Arc::new(Mutex::new(RelayStatistics::default()));
+        let statistics = StreamStatistics::begin(Arc::clone(&storage), None);
+        let mut payload = b"synthetic media batch".to_vec();
+        let mut tags = STABLE_MEDIA_TAGS;
+        let mut stable = true;
+        let mut failing_writer: &mut [u8] = &mut [];
+        assert!(
+            flush_player(
+                &mut failing_writer,
+                &statistics,
+                &mut payload,
+                &mut tags,
+                &mut stable
+            )
+            .is_err()
+        );
+        assert_eq!(storage.lock().unwrap().stable_segments, 0);
+        assert!(stable);
+
+        let mut destination = Vec::new();
+        flush_player(
+            &mut destination,
+            &statistics,
+            &mut payload,
+            &mut tags,
+            &mut stable,
+        )
+        .unwrap();
+        let snapshot = storage.lock().unwrap();
+        assert_eq!(snapshot.stable_segments, 1);
+        assert_eq!(snapshot.forwarded_tags, STABLE_MEDIA_TAGS);
+        assert_eq!(destination, b"synthetic media batch");
+        assert!(!stable);
+    }
+
+    #[test]
+    fn resolving_workers_hold_their_slots_until_drop() {
+        let workers = Arc::new(AtomicUsize::new(0));
+        let mut permits = (0..MAX_RESOLVER_WORKERS)
+            .map(|_| ResolverSlot::acquire(&workers).unwrap())
+            .collect::<Vec<_>>();
+        assert!(ResolverSlot::acquire(&workers).is_none());
+        drop(permits.pop());
+        permits.push(ResolverSlot::acquire(&workers).unwrap());
+        drop(permits);
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+    }
     #[test]
     fn rejects_wrong_method_path_token_and_duplicate_tokens() {
         for target in [
@@ -2529,8 +2736,14 @@ mod tests {
     fn initial_media_request_keeps_the_original_scheme_and_accepts_an_unknown_public_cdn() {
         let config = RelayConfig::default();
         for (address, scheme) in [
-            ("http://pull-flv-new-cdn.example/live.flv?synthetic=1", "http"),
-            ("https://pull-flv-new-cdn.example/live.flv?synthetic=1", "https"),
+            (
+                "http://pull-flv-new-cdn.example/live.flv?synthetic=1",
+                "http",
+            ),
+            (
+                "https://pull-flv-new-cdn.example/live.flv?synthetic=1",
+                "https",
+            ),
         ] {
             let resolved = ResolvedStream {
                 url: address.into(),
@@ -2557,10 +2770,7 @@ mod tests {
                 "media-host-literal-private",
             ),
             ("http://localhost/live.flv", "media-host-local"),
-            (
-                "http://cdn.example/live.flv#fragment",
-                "media-fragment",
-            ),
+            ("http://cdn.example/live.flv#fragment", "media-fragment"),
             (
                 "http://user:password@cdn.example/live.flv",
                 "media-credentials",
@@ -2711,9 +2921,8 @@ mod tests {
         .unwrap();
         assert_eq!(tun, vec!["198.18.0.5:443".parse::<SocketAddr>().unwrap()]);
         for host in ["private-cdn.example", "no-answer.example"] {
-            let error =
-                public_media_addresses(host, 443, Duration::from_secs(1), Arc::clone(&dns))
-                    .unwrap_err();
+            let error = public_media_addresses(host, 443, Duration::from_secs(1), Arc::clone(&dns))
+                .unwrap_err();
             let policy = error
                 .downcast_ref::<UpstreamPolicy>()
                 .expect("structured policy error");
@@ -2725,7 +2934,8 @@ mod tests {
 
     #[test]
     fn dns_lookup_deadline_releases_the_in_flight_budget() {
-        let slow: Arc<dyn MediaDnsResolver> = Arc::new(BlockingMediaDns(Duration::from_millis(300)));
+        let slow: Arc<dyn MediaDnsResolver> =
+            Arc::new(BlockingMediaDns(Duration::from_millis(300)));
         let error = public_media_addresses(
             "slow.example",
             443,
@@ -2738,9 +2948,8 @@ mod tests {
         // finished, a new lookup must acquire the slot instead of "resolver busy".
         thread::sleep(Duration::from_millis(400));
         let empty: Arc<dyn MediaDnsResolver> = Arc::new(FakeMediaDns::new(&[]));
-        let error =
-            public_media_addresses("empty.example", 443, Duration::from_secs(1), empty)
-                .unwrap_err();
+        let error = public_media_addresses("empty.example", 443, Duration::from_secs(1), empty)
+            .unwrap_err();
         let policy = error
             .downcast_ref::<UpstreamPolicy>()
             .expect("structured policy error");
@@ -2778,7 +2987,10 @@ mod tests {
                 "Referer".to_owned(),
                 "https://live.example.invalid/room".to_owned(),
             ),
-            ("Origin".to_owned(), "https://live.example.invalid".to_owned()),
+            (
+                "Origin".to_owned(),
+                "https://live.example.invalid".to_owned(),
+            ),
         ]))
         .unwrap();
         // Initial hop: the target equals the initial host, so the Referer survives.
@@ -2830,8 +3042,7 @@ mod tests {
 
     #[test]
     fn policy_rejections_carry_redacted_rule_stage_host_and_status() {
-        let current =
-            url::Url::parse("https://a.bilivideo.com/live.flv?synthetic=secret").unwrap();
+        let current = url::Url::parse("https://a.bilivideo.com/live.flv?synthetic=secret").unwrap();
         let error = redirect_target(
             &current,
             "http://b.bilivideo.com/live.flv?token=secret",
@@ -2905,7 +3116,14 @@ mod tests {
             .unwrap();
         }
         assert!(
-            next_redirect(&current, "/sixth.flv", &mut visited, MAX_MEDIA_REDIRECTS, None).is_err()
+            next_redirect(
+                &current,
+                "/sixth.flv",
+                &mut visited,
+                MAX_MEDIA_REDIRECTS,
+                None
+            )
+            .is_err()
         );
     }
 
@@ -2913,13 +3131,10 @@ mod tests {
     fn media_probe_labels_stay_redacted_and_av_delta_uses_both_tracks() {
         assert_eq!(av_delta_ms([Some(1000), Some(1040)]), Some(40));
         assert_eq!(av_delta_ms([Some(1000), None]), None);
-        let error: anyhow::Error = UpstreamPolicy::new(
-            "media-fragment",
-            "initial",
-            "媒体地址不允许包含片段",
-        )
-        .with_host(Some("cdn.bilivideo.com".into()))
-        .into();
+        let error: anyhow::Error =
+            UpstreamPolicy::new("media-fragment", "initial", "媒体地址不允许包含片段")
+                .with_host(Some("cdn.bilivideo.com".into()))
+                .into();
         let label = upstream_failure_label(&error);
         assert!(label.contains("media-fragment"));
         assert!(!label.contains("bilivideo.com/live"));

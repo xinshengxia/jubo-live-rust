@@ -30,7 +30,10 @@ fn bili_7777_avatar_resolves_and_downloads_png() {
 
     let bytes = AvatarTransport::fetch(&OfficialTransport, &url).expect("bounded avatar download");
     println!("bili:7777 avatar bytes = {}", bytes.len());
-    assert!(!bytes.is_empty() && bytes.len() <= 256 * 1024, "unbounded payload");
+    assert!(
+        !bytes.is_empty() && bytes.len() <= 256 * 1024,
+        "unbounded payload"
+    );
     assert!(
         bytes.starts_with(PNG_SIGNATURE),
         "expected the 96px PNG thumbnail, got {} bytes starting {:02x?}",
@@ -64,7 +67,11 @@ fn bili_7777_avatar_resolves_and_downloads_png() {
         "disk cache must serve a restart without network"
     );
     assert!(
-        directory.path().join("avatars").join("index.json").is_file(),
+        directory
+            .path()
+            .join("avatars")
+            .join("index.json")
+            .is_file(),
         "avatar index not persisted"
     );
 }
@@ -93,7 +100,11 @@ fn huya_douyu_douyin_avatar_availability() {
                 }
             }
             Err(failure) => {
-                println!("{platform}:{room} resolve: {:?} ({})", failure, failure.label())
+                println!(
+                    "{platform}:{room} resolve: {:?} ({})",
+                    failure,
+                    failure.label()
+                )
             }
         }
     }

@@ -81,7 +81,8 @@ impl ClientArea {
         if !self.is_usable() || self.width > MAX_CLIENT_SIDE || self.height > MAX_CLIENT_SIDE {
             return None;
         }
-        if self.left.checked_add(self.width).is_none() || self.top.checked_add(self.height).is_none()
+        if self.left.checked_add(self.width).is_none()
+            || self.top.checked_add(self.height).is_none()
         {
             return None;
         }
@@ -363,7 +364,13 @@ mod tests {
         assert!(should_exit_after_missing_window(Some(false), 0));
         assert!(!should_exit_after_missing_window(Some(true), 0));
         assert!(!should_exit_after_missing_window(None, 0));
-        assert!(!should_exit_after_missing_window(Some(true), WINDOW_MISSING_GRACE_MS - 1));
-        assert!(should_exit_after_missing_window(Some(true), WINDOW_MISSING_GRACE_MS));
+        assert!(!should_exit_after_missing_window(
+            Some(true),
+            WINDOW_MISSING_GRACE_MS - 1
+        ));
+        assert!(should_exit_after_missing_window(
+            Some(true),
+            WINDOW_MISSING_GRACE_MS
+        ));
     }
 }

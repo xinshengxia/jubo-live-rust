@@ -1,5 +1,6 @@
-﻿param([Parameter(Mandatory)][string]$Workspace,[string]$Source=(Split-Path -Parent $PSScriptRoot))
+﻿param([Parameter(Mandatory)][string]$Workspace,[string]$Source)
 $ErrorActionPreference='Stop'
+if(!$Source){$Source=Split-Path -Parent $PSScriptRoot}
 if(Test-Path -LiteralPath $Workspace){throw 'New fixture directory required'}
 [IO.Directory]::CreateDirectory($Workspace)|Out-Null
 $Product='cs';$variant='lite';$devLayout=$false;$exeName='看直播.exe'
@@ -17,12 +18,17 @@ $rows=@(foreach($f in Get-ChildItem -LiteralPath $fixture -File -Recurse){
 })
 Write-AtomicText "$fixture/manifest.json" (@{releaseVersion='1.0.1';variant='lite';artifacts=$rows}|ConvertTo-Json -Depth 4)
 $zip="$Workspace/jubo-live-1.0.1-win-x64-lite.zip"
-$stream=[IO.File]::Open($zip,'CreateNew','Write','None')
-$archive=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create)
-try{foreach($f in Get-ChildItem -LiteralPath $fixture -File -Recurse){
-    $entry=$archive.CreateEntry($f.FullName.Substring($fixture.Length+1).Replace('\','/'))
-    $out=$entry.Open();$src=$f.OpenRead();try{$src.CopyTo($out)}finally{$src.Dispose();$out.Dispose()}
-}}finally{$archive.Dispose();$stream.Dispose()}
+function New-FixtureZip([string]$Root,[string]$Zip){
+    $stream=[IO.File]::Open($Zip,'CreateNew','Write','None')
+    $archive=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create)
+    try{foreach($file in Get-ChildItem -LiteralPath $Root -File -Recurse){
+        $relative=$file.FullName.Substring($Root.Length+1).Replace('\','/')
+        $entry=$archive.CreateEntry($relative)
+        $out=$entry.Open();$src=$file.OpenRead()
+        try{$src.CopyTo($out)}finally{$src.Dispose();$out.Dispose()}
+    }}finally{$archive.Dispose();$stream.Dispose()}
+}
+New-FixtureZip $fixture $zip
 $asset=@{name=[IO.Path]::GetFileName($zip);size=(Get-Item $zip).Length;sha256=(Get-FileHash $zip).Hash}
 $second=$asset.Clone();$second.name='jubo-live-1.0.1-win-x64-full.zip'
 $record=@{product='cs';version='1.0.1';schema=1;assets=@($asset,$second)}
@@ -65,12 +71,87 @@ try{
 if([IO.File]::ReadAllText("$installRoot/assets/updater/Start-Update.ps1") -ne '# synthetic input' -or
     [IO.File]::ReadAllText("$installRoot/看直播.exe") -ne 'fixture replacement'){throw 'partial installation not restored'}
 $Product='rust'
+$rustFixture=Join-Path $Workspace 'rust-package'
+foreach($name in @('live-hub-rust.exe','portable.marker','assets/updater/Start-Update.ps1','assets/updater/Core.ps1',
+        'assets/updater/Install.ps1','assets/updater/channel-key.xml')){
+    Write-AtomicText (Join-Path $rustFixture $name) ('fixture: '+$name)
+}
+$rustFiles=@(foreach($file in Get-ChildItem -LiteralPath $rustFixture -File -Recurse){
+    @{path=$file.FullName.Substring($rustFixture.Length+1).Replace('\','/');size=$file.Length;sha256=(Get-FileHash $file.FullName).Hash}
+})
+$rustManifest=Join-Path $rustFixture 'manifest.json'
+Write-AtomicText $rustManifest (@{schema='livehub-rust-release/1';version='1.0.1';target='windows-x64';files=$rustFiles}|ConvertTo-Json -Depth 4)
+Write-AtomicText ($rustManifest+'.sha256') ((Get-FileHash -LiteralPath $rustManifest).Hash.ToLowerInvariant()+'  manifest.json')
+$rustZip=Join-Path $Workspace 'jubo-live-rust-1.0.1-win-x64-lite.zip'
+New-FixtureZip $rustFixture $rustZip
+$rustAsset=@{name=[IO.Path]::GetFileName($rustZip);size=(Get-Item $rustZip).Length;sha256=(Get-FileHash $rustZip).Hash}
+$now=[DateTimeOffset]::UtcNow
+$signer=[Security.Cryptography.RSACryptoServiceProvider]::new(2048,[Security.Cryptography.CspParameters]::new(24));$signer.PersistKeyInCsp=$false
+$v2Signer=[Security.Cryptography.RSACryptoServiceProvider]::new(2048,[Security.Cryptography.CspParameters]::new(24));$v2Signer.PersistKeyInCsp=$false
+try {
+    Write-AtomicText "$code/channel-key.xml" $signer.ToXmlString($false)
+    Write-AtomicText "$code/channel-next-key.xml" $v2Signer.ToXmlString($false)
+    function Test-SignRustRecord($data,$key){
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($data|ConvertTo-Json -Depth 5 -Compress))
+        return (@{payload=[Convert]::ToBase64String($bytes);signature=[Convert]::ToBase64String($key.SignData($bytes,'SHA256'))}|ConvertTo-Json -Compress)
+    }
+    $legacy=@{product='rust';version='1.0.1';schema=1;assets=@($rustAsset)}
+    $legacyText=Test-SignRustRecord $legacy $signer
+    $legacyRecord=Read-SignedCatalog $legacyText -ExpectedAnchor legacy
+    if($legacyRecord.version -ne '1.0.1' -or (Test-CatalogFreshness $legacyRecord $now)){throw 'Legacy Rust channel compatibility failed'}
+    $rustRecord=$legacy.Clone()
+    $rustRecord.sequence=1
+    $rustRecord.issuedAt=$now.AddMinutes(-1).ToString('o')
+    $rustRecord.expiresAt=$now.AddMinutes(5).ToString('o')
+    $rustRecord.keyId=Get-UpdateKeyId $v2Signer
+    $freshText=Test-SignRustRecord $rustRecord $v2Signer
+    $fresh=Read-SignedCatalog $freshText -ExpectedAnchor v2
+    if(!(Test-CatalogFreshness $fresh $now) -or (Test-CatalogFreshness $fresh $now.AddMinutes(10))){throw 'Rust channel freshness failed'}
+    $denied=$false
+    try{$null=Read-SignedCatalog $legacyText -ExpectedAnchor v2}catch{$denied=$true}
+    if(!$denied){throw 'Legacy signing key was accepted for the v2 URL'}
+    $denied=$false
+    try{$null=Read-SignedCatalog $freshText -ExpectedAnchor legacy}catch{$denied=$true}
+    if(!$denied){throw 'Legacy URL accepted a v2 signature'}
+    $denied=$false
+    try{Assert-CatalogHistory $legacyRecord $fresh}catch{$denied=$true}
+    if(!$denied){throw 'Rust channel trusted high-water mark not enforced'}
+    function Test-RustChannelSources {
+        $cache=Join-Path $Workspace 'catalog-cache'
+        [IO.Directory]::CreateDirectory($cache)|Out-Null
+        $catalogPath=Join-Path $cache 'channel.json'
+        function Receive-PublicFile([string]$uri,[string]$path){
+            $text=if($uri -eq 'legacy'){$legacyText}else{$freshText}
+            Write-AtomicText $path $text
+        }
+        $result=Get-RustCatalog @('fresh') (Join-Path $cache 'test.catalog') 'legacy'
+        if($result.sequence -ne 1){throw 'Rust updater did not choose the newest authentic catalog'}
+        $result=Get-RustCatalog @() (Join-Path $cache 'test.catalog') 'legacy'
+        if($result.sequence -ne 1){throw 'Rust updater did not preserve the authenticated catalog'}
+    }
+    Test-RustChannelSources
+} finally {$v2Signer.Dispose();$signer.Dispose()}
+$rustDest=Join-Path $Workspace 'rust-stage'
+$null=Expand-VerifiedPackage $rustZip $rustDest $fresh.assets[0] '1.0.1'
+
+$exeName='live-hub-rust.exe'
 $installRoot=Join-Path $Workspace 'artifacts/release-1.0.0';[IO.Directory]::CreateDirectory($installRoot)|Out-Null
+$installRoot=[IO.Path]::GetFullPath($installRoot)
+Write-AtomicText (Join-Path $installRoot $exeName) 'old Rust build'
 $ticket=[guid]::NewGuid().ToString('N');$junction=Join-Path (Split-Path $installRoot -Parent) 'current'
+$parent=Split-Path $installRoot -Parent
 New-Item -Path $junction -ItemType Junction -Target $installRoot|Out-Null
-Install-ManagedRust $dest '1.0.1'
-if((Get-Item $junction -Force).Target -ne (Join-Path (Split-Path $installRoot -Parent) 'release-1.0.1') -or !(Test-Path $installRoot)){throw 'version switch or rollback lost'}
+$journal=Install-ManagedRust $rustDest '1.0.1'
+if((Get-Item $junction -Force).Target -ne (Join-Path $parent 'release-1.0.1') -or !(Test-Path $installRoot)){throw 'version switch or rollback lost'}
+Repair-ManagedRust $parent
+if((Get-Item $junction -Force).Target -ne $installRoot -or (Test-Path -LiteralPath $journal)){throw 'interrupted version switch did not roll back'}
+$journal=Install-ManagedRust $rustDest '1.0.1'
+$health=Join-Path $Workspace 'health.ok'
+Write-AtomicText $health "$ticket`n1.0.1"
+Wait-HealthyStart ([pscustomobject]@{HasExited=$false}) $health '1.0.1'
+Confirm-ManagedRust $parent $journal (Split-Path $installRoot -Leaf)
+if((Get-Item $junction -Force).Target -ne (Join-Path $parent 'release-1.0.1') -or (Test-Path -LiteralPath $journal)){throw 'confirmed Rust install did not persist'}
 # Remove only the disposable test junction, never follow its target.
 if((Get-Item $junction -Force).LinkType -ne 'Junction'){throw 'unexpected test link'}
 [IO.Directory]::Delete($junction,$false)
-Write-Output 'PASS in-place failure rollback and Rust version directory switch'
+Write-Output 'PASS in-place failure rollback, signed Rust package and catalog, interrupted managed rollback, and acknowledged version switch'

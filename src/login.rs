@@ -453,9 +453,21 @@ fn evaluate_session_health(
 ) -> LoginHealth {
     let checked = evaluate_health(platform, reply);
     if platform == Platform::Douyu && checked.state == HealthState::Invalid {
-        let keys: Vec<_> = cookie.unwrap_or("").split(';').filter_map(|p| p.trim().split_once('=').map(|p| p.0)).collect();
-        if keys.iter().any(|key| matches!(*key, "dy_auth" | "acf_auth" | "acf_stk")) && !keys.contains(&"LTP0") {
-            return health(platform, HealthState::Unknown, "只有网页业务凭据，缺少完整 SSO 登录凭据；请重新同步完整会话，未判定失效");
+        let keys: Vec<_> = cookie
+            .unwrap_or("")
+            .split(';')
+            .filter_map(|p| p.trim().split_once('=').map(|p| p.0))
+            .collect();
+        if keys
+            .iter()
+            .any(|key| matches!(*key, "dy_auth" | "acf_auth" | "acf_stk"))
+            && !keys.contains(&"LTP0")
+        {
+            return health(
+                platform,
+                HealthState::Unknown,
+                "只有网页业务凭据，缺少完整 SSO 登录凭据；请重新同步完整会话，未判定失效",
+            );
         }
     }
     if platform != Platform::Bili || !checked.is_valid() {
@@ -753,6 +765,7 @@ impl BiliQrLogin {
         if cancellation.is_cancelled() {
             return Ok(QrStatus::Cancelled);
         }
+        vault.verify_login_epoch(Platform::Bili)?;
         ensure!(!self.finished, "此二维码流程已经结束，请重新申请");
         if self.created.elapsed() >= QR_LIFETIME {
             return Ok(QrStatus::Expired);

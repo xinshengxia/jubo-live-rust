@@ -6,9 +6,10 @@
 
 use crate::core::Platform;
 use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -20,11 +21,19 @@ const MAX_ENCRYPTED_BYTES: u64 = 1024 * 1024;
 const MAX_COOKIES: usize = 2048;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAGIC: &[u8] = b"JLCOOKIE\x01";
+const MAX_LOGIN_EPOCH_BYTES: u64 = 256;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LoginEpoch {
+    generation: Option<String>,
+    logged_out: bool,
+}
 
 /// A clone carries only the explicitly chosen vault root, never plaintext data.
 #[derive(Debug, Clone)]
 pub struct CookieVault {
     root: PathBuf,
+    login_epoch: Option<(Platform, LoginEpoch)>,
 }
 
 impl CookieVault {
@@ -52,8 +61,105 @@ impl CookieVault {
             reject_link(&root)?;
             fs::create_dir_all(&root).context("Cannot create credential directory")?;
             ensure!(root.is_dir(), "Credential root must be a directory");
-            Ok(Self { root })
+            Ok(Self {
+                root,
+                login_epoch: None,
+            })
         }
+    }
+
+    /// Fence an explicitly started login worker against a later local logout.
+    pub(crate) fn for_login(&self, platform: Platform) -> Result<Self> {
+        Ok(Self {
+            root: self.root.clone(),
+            login_epoch: Some((platform, self.read_login_epoch(platform)?)),
+        })
+    }
+
+    pub(crate) fn for_automatic_verification(&self) -> Result<Option<Self>> {
+        let vault = self.for_login(Platform::Douyin)?;
+        let epoch = vault
+            .login_epoch
+            .as_ref()
+            .expect("login vault has an epoch");
+        Ok((!epoch.1.logged_out).then_some(vault))
+    }
+
+    pub(crate) fn verify_login_epoch(&self, platform: Platform) -> Result<()> {
+        if let Some((expected_platform, expected)) = &self.login_epoch {
+            ensure!(
+                *expected_platform == platform
+                    && expected.generation == self.read_login_epoch(platform)?.generation,
+                "登录操作已失效，请重新打开专属窗口"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_login_epoch<T>(
+        &self,
+        platform: Platform,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _lock = self.lock_login_epoch(platform)?;
+        self.verify_login_epoch(platform)?;
+        action()
+    }
+
+    pub(crate) fn douyin_profile_generation(&self) -> Result<Option<String>> {
+        self.verify_login_epoch(Platform::Douyin)?;
+        match &self.login_epoch {
+            Some((_, captured)) => Ok(captured.generation.clone()),
+            None => Ok(self.read_login_epoch(Platform::Douyin)?.generation),
+        }
+    }
+
+    fn login_epoch_path(&self, platform: Platform) -> PathBuf {
+        self.root.join(format!(".{platform}-login-epoch.json"))
+    }
+
+    fn read_login_epoch(&self, platform: Platform) -> Result<LoginEpoch> {
+        reject_link(&self.root)?;
+        let path = self.login_epoch_path(platform);
+        reject_link(&path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoginEpoch::default());
+            }
+            Err(error) => return Err(error).context("无法读取登录状态"),
+        };
+        ensure!(file.metadata()?.is_file(), "登录状态不是普通文件");
+        let mut bytes = Vec::new();
+        file.take(MAX_LOGIN_EPOCH_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_LOGIN_EPOCH_BYTES,
+            "登录状态超出大小限制"
+        );
+        let epoch: LoginEpoch = serde_json::from_slice(&bytes).context("登录状态格式有误")?;
+        ensure!(
+            epoch.generation.as_ref().is_some_and(|generation| {
+                generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+            "登录状态代际无效"
+        );
+        Ok(epoch)
+    }
+
+    fn lock_login_epoch(&self, platform: Platform) -> Result<File> {
+        reject_link(&self.root)?;
+        let path = self.root.join(format!(".{platform}-login-epoch.lock"));
+        reject_link(&path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .context("无法打开登录状态锁")?;
+        FileExt::lock_exclusive(&file).context("无法锁定登录状态")?;
+        Ok(file)
     }
 
     /// Import only caller-supplied text. Invalid or foreign-domain content fails
@@ -112,7 +218,17 @@ impl CookieVault {
         let mut bytes = Vec::with_capacity(MAGIC.len() + encrypted.len());
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&encrypted);
-        self.atomic_write(platform, &bytes)?;
+        let _lock = self.lock_login_epoch(platform)?;
+        self.verify_login_epoch(platform)?;
+        let mut epoch = self.read_login_epoch(platform)?;
+        self.atomic_write_to(&self.path(platform), &bytes)?;
+        if epoch.logged_out {
+            epoch.logged_out = false;
+            self.atomic_write_to(
+                &self.login_epoch_path(platform),
+                &serde_json::to_vec(&epoch)?,
+            )?;
+        }
         if platform == Platform::Douyin {
             // New Douyin credentials invalidate the room-page cache and the
             // proxy-first preference from the previous session, so a status/title
@@ -141,12 +257,22 @@ impl CookieVault {
     /// a command line or an environment variable. The caller must reap its child
     /// before dropping the file. The original encrypted vault is never changed.
     pub fn temporary_cookie_file(&self, platform: Platform) -> Result<Option<TemporaryCookieFile>> {
-        let Some(data) = self.read(platform)? else { return Ok(None) };
+        let Some(data) = self.read(platform)? else {
+            return Ok(None);
+        };
         TemporaryCookieFile::from_records(platform, &data.cookies, now_seconds()?)
     }
 
     pub fn remove(&self, platform: Platform) -> Result<()> {
-        reject_link(&self.root)?;
+        let _lock = self.lock_login_epoch(platform)?;
+        let epoch = LoginEpoch {
+            generation: Some(uuid::Uuid::new_v4().simple().to_string()),
+            logged_out: true,
+        };
+        self.atomic_write_to(
+            &self.login_epoch_path(platform),
+            &serde_json::to_vec(&epoch)?,
+        )?;
         let path = self.path(platform);
         reject_link(&path)?;
         let result = match fs::remove_file(path) {
@@ -165,6 +291,9 @@ impl CookieVault {
     /// only to discard a login-health result that described an older credential;
     /// the value is never displayed, logged or exported.
     pub fn credential_stamp(&self, platform: Platform) -> Result<Option<String>> {
+        if self.read_login_epoch(platform)?.logged_out {
+            return Ok(None);
+        }
         reject_link(&self.root)?;
         let path = self.path(platform);
         reject_link(&path)?;
@@ -229,6 +358,9 @@ impl CookieVault {
     }
 
     fn read(&self, platform: Platform) -> Result<Option<VaultData>> {
+        if self.read_login_epoch(platform)?.logged_out {
+            return Ok(None);
+        }
         reject_link(&self.root)?;
         let path = self.path(platform);
         reject_link(&path)?;
@@ -271,10 +403,9 @@ impl CookieVault {
         Ok(Some(data))
     }
 
-    fn atomic_write(&self, platform: Platform, bytes: &[u8]) -> Result<()> {
+    fn atomic_write_to(&self, destination: &Path, bytes: &[u8]) -> Result<()> {
         reject_link(&self.root)?;
-        let destination = self.path(platform);
-        reject_link(&destination)?;
+        reject_link(destination)?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".credentials-")
             .suffix(".tmp")
@@ -290,7 +421,7 @@ impl CookieVault {
         // Antivirus/indexer handles may briefly deny Windows replacement. Keep
         // the same encrypted temporary file and retry; never delete the old one.
         for delay in [5_u64, 10, 20, 40, 80, 0] {
-            match temporary.persist(&destination) {
+            match temporary.persist(destination) {
                 Ok(_) => return Ok(()),
                 Err(failure) => {
                     let retryable = failure.error.kind() == std::io::ErrorKind::PermissionDenied
@@ -327,7 +458,9 @@ impl std::fmt::Debug for TemporaryCookieFile {
 }
 
 impl TemporaryCookieFile {
-    pub fn path(&self) -> &Path { self.0.path() }
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
 
     pub(crate) fn from_header(platform: Platform, header: &str) -> Result<Option<Self>> {
         let now = now_seconds()?;
@@ -337,13 +470,22 @@ impl TemporaryCookieFile {
         Self::from_records(platform, &records, now)
     }
 
-    fn from_records(platform: Platform, records: &[CookieRecord], now: u64) -> Result<Option<Self>> {
+    fn from_records(
+        platform: Platform,
+        records: &[CookieRecord],
+        now: u64,
+    ) -> Result<Option<Self>> {
         let mut bytes = netscape_bytes(platform, records, now)?;
         let result = (|| {
-            if bytes.is_empty() { return Ok(None) }
+            if bytes.is_empty() {
+                return Ok(None);
+            }
             let mut file = private_cookie_tempfile()?;
-            file.write_all(&bytes).context("Cannot write temporary resolver credentials")?;
-            file.as_file().sync_all().context("Cannot flush temporary resolver credentials")?;
+            file.write_all(&bytes)
+                .context("Cannot write temporary resolver credentials")?;
+            file.as_file()
+                .sync_all()
+                .context("Cannot flush temporary resolver credentials")?;
             Ok(Some(Self(file)))
         })();
         bytes.fill(0);
@@ -356,17 +498,33 @@ fn netscape_bytes(platform: Platform, records: &[CookieRecord], now: u64) -> Res
     let mut count = 0;
     for cookie in records {
         cookie.validate(platform)?;
-        if cookie.expires_at.is_some_and(|expiry| expiry <= now) { continue }
+        if cookie.expires_at.is_some_and(|expiry| expiry <= now) {
+            continue;
+        }
         count += 1;
-        let domain = format!("{}{}{}", if cookie.http_only { "#HttpOnly_" } else { "" },
-            if cookie.host_only { "" } else { "." }, cookie.domain);
-        output.push_str(&format!("{domain}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            if cookie.host_only { "FALSE" } else { "TRUE" }, cookie.path,
-            if cookie.secure { "TRUE" } else { "FALSE" }, cookie.expires_at.unwrap_or(0),
-            cookie.name, cookie.value));
+        let domain = format!(
+            "{}{}{}",
+            if cookie.http_only { "#HttpOnly_" } else { "" },
+            if cookie.host_only { "" } else { "." },
+            cookie.domain
+        );
+        output.push_str(&format!(
+            "{domain}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if cookie.host_only { "FALSE" } else { "TRUE" },
+            cookie.path,
+            if cookie.secure { "TRUE" } else { "FALSE" },
+            cookie.expires_at.unwrap_or(0),
+            cookie.name,
+            cookie.value
+        ));
     }
-    if count == 0 { return Ok(Vec::new()) }
-    ensure!(output.len() <= MAX_IMPORT_BYTES, "Temporary resolver credentials exceed size limit");
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        output.len() <= MAX_IMPORT_BYTES,
+        "Temporary resolver credentials exceed size limit"
+    );
     Ok(output.into_bytes())
 }
 
@@ -385,40 +543,82 @@ fn private_cookie_tempfile() -> Result<tempfile::NamedTempFile> {
     use windows_sys::Win32::Foundation::LocalFree;
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32,
-            descriptor: *mut *mut c_void, size: *mut u32) -> i32;
-        fn GetSecurityDescriptorDacl(descriptor: *const c_void, present: *mut i32,
-            dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
-        fn SetSecurityInfo(handle: *mut c_void, object_type: u32, information: u32,
-            owner: *const c_void, group: *const c_void, dacl: *const c_void, sacl: *const c_void) -> u32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *const c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            information: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *const c_void,
+            sacl: *const c_void,
+        ) -> u32;
     }
-    let file = tempfile::Builder::new().prefix("live-hub-resolver-").suffix(".cookies")
-        .make(|path| fs::OpenOptions::new().read(true).write(true).create_new(true)
-            // GENERIC_READ | GENERIC_WRITE | WRITE_DAC, so the empty file can
-            // receive a protected DACL before the first plaintext byte is written.
-            .access_mode(0xc004_0000).open(path))
+    let file = tempfile::Builder::new()
+        .prefix("live-hub-resolver-")
+        .suffix(".cookies")
+        .make(|path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                // GENERIC_READ | GENERIC_WRITE | WRITE_DAC, so the empty file can
+                // receive a protected DACL before the first plaintext byte is written.
+                .access_mode(0xc004_0000)
+                .open(path)
+        })
         .context("Cannot prepare temporary resolver credentials")?;
     let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)\0".encode_utf16().collect();
     let mut descriptor = ptr::null_mut();
     // The descriptor is allocated by advapi32, read only during SetSecurityInfo,
     // then released by LocalFree. The original file handle remains owned above.
     unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1,
-            &mut descriptor, ptr::null_mut()) == 0 {
-            return Err(std::io::Error::last_os_error()).context("Cannot restrict resolver credential access");
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("Cannot restrict resolver credential access");
         }
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl = ptr::null_mut();
-        let read_ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        let read_ok =
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
         let result = if read_ok != 0 && present != 0 && !dacl.is_null() {
             // SE_FILE_OBJECT; protected DACL grants access to its owner/System
             // only, regardless of a broader inherited temporary-directory ACL.
-            SetSecurityInfo(file.as_file().as_raw_handle(), 1, 0x8000_0004,
-                ptr::null(), ptr::null(), dacl, ptr::null())
-        } else { 87 };
+            SetSecurityInfo(
+                file.as_file().as_raw_handle(),
+                1,
+                0x8000_0004,
+                ptr::null(),
+                ptr::null(),
+                dacl,
+                ptr::null(),
+            )
+        } else {
+            87
+        };
         LocalFree(descriptor);
-        ensure!(result == 0, "Cannot restrict resolver credential access (Windows error {result})");
+        ensure!(
+            result == 0,
+            "Cannot restrict resolver credential access (Windows error {result})"
+        );
     }
     Ok(file)
 }
@@ -439,12 +639,27 @@ pub(crate) fn restrict_private_directory(path: &Path) -> Result<()> {
     use windows_sys::Win32::Foundation::LocalFree;
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32,
-            descriptor: *mut *mut c_void, size: *mut u32) -> i32;
-        fn GetSecurityDescriptorDacl(descriptor: *const c_void, present: *mut i32,
-            dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
-        fn SetSecurityInfo(handle: *mut c_void, object_type: u32, information: u32,
-            owner: *const c_void, group: *const c_void, dacl: *const c_void, sacl: *const c_void) -> u32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *const c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            information: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *const c_void,
+            sacl: *const c_void,
+        ) -> u32;
     }
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
@@ -458,23 +673,44 @@ pub(crate) fn restrict_private_directory(path: &Path) -> Result<()> {
     // OICI lets files and subdirectories the browser creates inherit the same
     // owner/System-only access, so the profile remains usable by this user while
     // other local accounts cannot read the session cookies.
-    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)\0".encode_utf16().collect();
+    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)\0"
+        .encode_utf16()
+        .collect();
     let mut descriptor = ptr::null_mut();
     unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1,
-            &mut descriptor, ptr::null_mut()) == 0 {
-            return Err(std::io::Error::last_os_error()).context("Cannot build the application profile DACL");
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("Cannot build the application profile DACL");
         }
         let mut present = 0;
         let mut defaulted = 0;
         let mut dacl = ptr::null_mut();
-        let read_ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        let read_ok =
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
         let result = if read_ok != 0 && present != 0 && !dacl.is_null() {
-            SetSecurityInfo(directory.as_raw_handle() as *mut c_void, 1, 0x8000_0004,
-                ptr::null(), ptr::null(), dacl, ptr::null())
-        } else { 87 };
+            SetSecurityInfo(
+                directory.as_raw_handle() as *mut c_void,
+                1,
+                0x8000_0004,
+                ptr::null(),
+                ptr::null(),
+                dacl,
+                ptr::null(),
+            )
+        } else {
+            87
+        };
         LocalFree(descriptor);
-        ensure!(result == 0, "Cannot restrict application profile access (Windows error {result})");
+        ensure!(
+            result == 0,
+            "Cannot restrict application profile access (Windows error {result})"
+        );
     }
     Ok(())
 }
@@ -1025,7 +1261,10 @@ mod tests {
         let bytes = netscape_bytes(Platform::Bili, &records, 1000).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("EXPIRED"));
-        assert_eq!(parse_import(Platform::Bili, &text, 1000).unwrap(), records[..2]);
+        assert_eq!(
+            parse_import(Platform::Bili, &text, 1000).unwrap(),
+            records[..2]
+        );
         let mut foreign = records[0].clone();
         foreign.domain = "douyin.com".into();
         assert!(netscape_bytes(Platform::Bili, &[foreign], 1000).is_err());
@@ -1037,17 +1276,29 @@ mod tests {
         let path;
         {
             let file = TemporaryCookieFile::from_header(Platform::Bili, "SESSDATA=SYNTHETIC_ONLY")
-                .unwrap().unwrap();
+                .unwrap()
+                .unwrap();
             path = file.path().to_path_buf();
             let content = fs::read_to_string(&path).unwrap();
-            assert!(content.contains("live.bilibili.com\tFALSE\t/\tTRUE\t0\tSESSDATA\tSYNTHETIC_ONLY"));
+            assert!(
+                content.contains("live.bilibili.com\tFALSE\t/\tTRUE\t0\tSESSDATA\tSYNTHETIC_ONLY")
+            );
             assert!(!format!("{file:?}").contains("SYNTHETIC_ONLY"));
             let records = parse_import(Platform::Bili, &content, now_seconds().unwrap()).unwrap();
-            assert!(cookie_header(&records,
-                &Url::parse("https://api.live.bilibili.com/room/info").unwrap(), now_seconds().unwrap())
-                .unwrap().is_none());
+            assert!(
+                cookie_header(
+                    &records,
+                    &Url::parse("https://api.live.bilibili.com/room/info").unwrap(),
+                    now_seconds().unwrap()
+                )
+                .unwrap()
+                .is_none()
+            );
         }
-        assert!(!path.exists(), "the resolver handoff must remove its plaintext file on drop");
+        assert!(
+            !path.exists(),
+            "the resolver handoff must remove its plaintext file on drop"
+        );
     }
 
     #[test]
@@ -1182,6 +1433,38 @@ mod tests {
             fs::read_to_string(root.join("unrelated.txt")).unwrap(),
             "synthetic marker"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logout_prevents_old_login_generation_from_restoring_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = CookieVault::open(directory.path().join("credentials")).unwrap();
+        vault
+            .import(Platform::Douyin, "sessionid=SYNTHETIC_OLD")
+            .unwrap();
+        let stale = vault.for_login(Platform::Douyin).unwrap();
+        assert!(vault.for_automatic_verification().unwrap().is_some());
+
+        vault.remove(Platform::Douyin).unwrap();
+        assert!(vault.for_automatic_verification().unwrap().is_none());
+        assert!(vault.header_for(Platform::Douyin).unwrap().is_none());
+        assert!(
+            stale
+                .import(Platform::Douyin, "sessionid=SYNTHETIC_STALE")
+                .is_err()
+        );
+        assert!(vault.header_for(Platform::Douyin).unwrap().is_none());
+
+        let fresh = vault.for_login(Platform::Douyin).unwrap();
+        fresh
+            .import(Platform::Douyin, "sessionid=SYNTHETIC_NEW")
+            .unwrap();
+        assert_eq!(
+            vault.header_for(Platform::Douyin).unwrap().as_deref(),
+            Some("sessionid=SYNTHETIC_NEW")
+        );
+        assert!(vault.for_automatic_verification().unwrap().is_some());
     }
 
     #[cfg(windows)]

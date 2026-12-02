@@ -22,9 +22,19 @@ impl PlayerMetrics {
             return text.clone();
         }
         let text = if player == crate::core::Player::PotPlayer {
+            let status = match pot_snapshot(pid) {
+                Some((state, position)) if matches!(state, 1 | 2) => {
+                    let label = if state == 2 { "播放中" } else { "暂停" };
+                    match position {
+                        Some(ms) => format!("{label} · 播放位置 {:.1} s", ms as f64 / 1000.0),
+                        None => label.into(),
+                    }
+                }
+                Some(_) => "停止或无媒体".into(),
+                None => "状态不可用".into(),
+            };
             format!(
-                "PotPlayer {}  ·  A-V —  ·  丢帧 解码 — / 输出 —  ·  缓存 —（PotPlayer 未提供）",
-                pot_status(pid)
+                "PotPlayer {status}  ·  A-V —  ·  丢帧 解码 — / 输出 —  ·  缓存 —（PotPlayer 未提供）"
             )
         } else {
             self.state_file
@@ -38,14 +48,26 @@ impl PlayerMetrics {
 }
 
 pub(crate) fn latest_mpv_sample(path: &Path, pid: u32) -> Option<String> {
+    mpv_sample(path, pid).map(|(_, text, _)| text)
+}
+
+pub(crate) fn mpv_playback_started(path: &Path, pid: u32) -> bool {
+    mpv_sample(path, pid).is_some_and(|(_, _, started)| started)
+}
+
+pub(crate) fn pot_playback_started(pid: u32) -> bool {
+    pot_snapshot(pid)
+        .is_some_and(|(state, position)| state == 2 && position.is_some_and(|ms| ms > 0))
+}
+
+fn mpv_sample(path: &Path, pid: u32) -> Option<(i64, String, bool)> {
     let now = Utc::now().timestamp();
     (0..2)
         .filter_map(|slot| read_slot(path, slot, pid, now))
         .max_by_key(|item| item.0)
-        .map(|(_, text)| text)
 }
 
-fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<(i64, String)> {
+fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<(i64, String, bool)> {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".metrics{slot}"));
     let mut text = String::new();
@@ -60,9 +82,10 @@ fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<(i64, String)>
     parse(text.strip_suffix('\n')?.trim_end_matches('\r'), pid, now)
 }
 
-fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String)> {
+fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
     let mut parts = line.split(' ');
-    if parts.next()? != "v1" {
+    let version = parts.next()?;
+    if !matches!(version, "v1" | "v2") {
         return None;
     }
     let stamp = parts.next()?.parse::<i64>().ok()?;
@@ -74,6 +97,15 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String)> {
     let decoder = count(parts.next()?);
     let output = count(parts.next()?);
     let cache = number(parts.next()?, false);
+    let started = if version == "v2" {
+        match parts.next()? {
+            "playing" => true,
+            "waiting" => false,
+            _ => return None,
+        }
+    } else {
+        false
+    };
     if parts.next().is_some() {
         return None;
     }
@@ -84,6 +116,7 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String)> {
             "A-V {av} ms  ·  丢帧 解码 {decoder} / 输出 {output}  ·  缓存 {cache} s  ·  采样 {}",
             time.format("%H:%M:%S")
         ),
+        started,
     ))
 }
 
@@ -108,7 +141,7 @@ fn count(field: &str) -> String {
 }
 
 #[cfg(windows)]
-fn pot_status(pid: u32) -> String {
+fn pot_snapshot(pid: u32) -> Option<(usize, Option<usize>)> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
@@ -158,21 +191,16 @@ fn pot_status(pid: u32) -> String {
         };
         (ok != 0).then_some(result)
     };
-    let state = match read(0x5006) {
-        Some(1) => "暂停",
-        Some(2) => "播放中",
-        Some(_) => return "停止或无媒体".into(),
-        None => return "状态不可用".into(),
-    };
-    match read(0x5004).filter(|p| *p <= i32::MAX as usize) {
-        Some(pos) => format!("{state} · 播放位置 {:.1} s", pos as f64 / 1000.0),
-        None => state.into(),
-    }
+    let state = read(0x5006)?;
+    let position = matches!(state, 1 | 2)
+        .then(|| read(0x5004).filter(|p| *p <= i32::MAX as usize))
+        .flatten();
+    Some((state, position))
 }
 
 #[cfg(not(windows))]
-fn pot_status(_: u32) -> String {
-    "状态不可用".into()
+fn pot_snapshot(_: u32) -> Option<(usize, Option<usize>)> {
+    None
 }
 
 #[cfg(test)]
@@ -181,7 +209,8 @@ mod tests {
     #[test]
     fn player_metrics_require_current_session_and_fresh_complete_sample() {
         let sample = "v1 100 9 +2.63 0 31 1.8";
-        let (_, label) = parse(sample, 9, 101).unwrap();
+        let (_, label, started) = parse(sample, 9, 101).unwrap();
+        assert!(!started);
         assert!(
             label.contains("+2.63 ms")
                 && label.contains("解码 0 / 输出 31")
@@ -189,7 +218,10 @@ mod tests {
         );
         assert!(parse(sample, 8, 101).is_none() && parse(sample, 9, 105).is_none());
         assert!(parse(sample, 9, 99).is_none() && parse("v1 100 9 1 2", 9, 100).is_none());
-        let (_, unknown) = parse("v1 100 9 NaN - 0 -", 9, 100).unwrap();
+        let (_, unknown, _) = parse("v1 100 9 NaN - 0 -", 9, 100).unwrap();
         assert!(unknown.contains("A-V —") && unknown.contains("解码 — / 输出 0"));
+        assert!(parse("v2 100 9 +2.63 0 31 1.8 playing", 9, 100).unwrap().2);
+        assert!(!parse("v2 100 9 - - - - waiting", 9, 100).unwrap().2);
+        assert!(parse("v2 100 9 - - - -", 9, 100).is_none());
     }
 }

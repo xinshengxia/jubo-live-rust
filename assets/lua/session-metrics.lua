@@ -6,6 +6,7 @@ if not state or state == "" then return end
 local pid = mp.get_property_number("pid")
 if not pid then return end
 local loaded = false
+local started = false
 local function number(property, scale, format, signed)
     local value = mp.get_property_number(property)
     if not value or value ~= value or math.abs(value) == math.huge or (not signed and value < 0) then return "-" end
@@ -22,12 +23,15 @@ local function sample()
     end
     local f = io.open(state .. ".metrics" .. (now % 2), "wb")
     if f then
-        f:write(string.format("v1 %d %d %s\n", now, pid, table.concat(values, " ")))
+        local phase = started and not mp.get_property_native("idle-active") and "playing" or "waiting"
+        f:write(string.format("v2 %d %d %s %s\n", now, pid, table.concat(values, " "), phase))
         f:close()
     end
 end
+mp.register_event("start-file", function() loaded = false; started = false; sample() end)
 mp.register_event("file-loaded", function() loaded = true; sample() end)
-mp.register_event("end-file", function() loaded = false; sample() end)
+mp.register_event("playback-restart", function() started = true; sample() end)
+mp.register_event("end-file", function() loaded = false; started = false; sample() end)
 mp.add_periodic_timer(1, sample)
 mp.register_event("shutdown", function()
     os.remove(state .. ".metrics0")

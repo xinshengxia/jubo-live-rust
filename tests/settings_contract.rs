@@ -1,6 +1,6 @@
 use live_hub_rust::core::{
-    EmoteSizeMode, OverlaySettings, PercentRect, Platform, ScCorner, ScMode, Settings, Store,
-    Target, TextBorderStyle,
+    EmoteSizeMode, OverlaySettings, PercentRect, Platform, PlayerTool, ScCorner, ScMode, Settings,
+    Store, Target, TextBorderStyle,
 };
 use std::{fs, path::PathBuf};
 use tempfile::tempdir;
@@ -60,11 +60,8 @@ fn saved_preferences_survive_reopening_and_merge_without_losing_player_paths() {
         serde_json::from_slice(&fs::read(directory.path().join("state.json")).unwrap()).unwrap();
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["settings"]["overlay"]["enabled"], false);
-    other
-        .save_player_paths(Settings {
-            potplayer: Some("players/new-potplayer.exe".into()),
-            ..Default::default()
-        })
+    editor
+        .save_tool_paths([(PlayerTool::PotPlayer, "players/new-potplayer.exe".into())])
         .unwrap();
     let reopened = Store::open(directory.path().to_owned()).unwrap();
     assert_eq!(
@@ -72,6 +69,27 @@ fn saved_preferences_survive_reopening_and_merge_without_losing_player_paths() {
         overlay,
         "the stale path editor must not revert overlay settings"
     );
+    assert_eq!(
+        reopened.settings().potplayer,
+        Some("players/new-potplayer.exe".into())
+    );
+    assert_eq!(reopened.settings().mpv, Some("players/new-mpv.exe".into()));
+}
+
+#[test]
+fn independent_settings_windows_update_disjoint_player_paths() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().to_owned();
+    let mut first = Store::open(root.clone()).unwrap();
+    let mut second = Store::open(root.clone()).unwrap();
+    first
+        .save_tool_paths([(PlayerTool::Mpv, "players/new-mpv.exe".into())])
+        .unwrap();
+    second
+        .save_tool_paths([(PlayerTool::PotPlayer, "players/new-potplayer.exe".into())])
+        .unwrap();
+    let reopened = Store::open(root).unwrap();
+    assert_eq!(reopened.settings().mpv, Some("players/new-mpv.exe".into()));
     assert_eq!(
         reopened.settings().potplayer,
         Some("players/new-potplayer.exe".into())
@@ -213,9 +231,15 @@ fn verified_account_cannot_replace_another_profile_or_an_invalid_room() {
 #[cfg(feature = "gui")]
 #[test]
 fn verified_bili_room_can_gain_its_owner_profile_and_short_id_can_expand() {
-    use live_hub_rust::{gui::apply_verified_candidate, search::{classify_lookup_input, LookupInput}};
-    let Some(LookupInput::Room(selected)) = classify_lookup_input("https://live.bilibili.com/123",
-        Platform::Bili, true).unwrap() else { panic!("expected an official room input") };
+    use live_hub_rust::{
+        gui::apply_verified_candidate,
+        search::{LookupInput, classify_lookup_input},
+    };
+    let Some(LookupInput::Room(selected)) =
+        classify_lookup_input("https://live.bilibili.com/123", Platform::Bili, true).unwrap()
+    else {
+        panic!("expected an official room input")
+    };
     let mut rows = vec![selected.clone()];
     let mut verified = selected.clone();
     verified.room = "123000".into();

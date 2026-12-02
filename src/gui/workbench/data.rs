@@ -80,7 +80,7 @@ impl Launcher {
         let width = (ui.available_width() - 17.0).max(320.0);
         let card = Rect::from_min_size(origin, vec2(width, CARD_H));
         rounded(ui.painter(), card, 10.0, pal.card);
-        rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0, pal.border));
+        rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0_f32, pal.border));
         let pad = 14.0;
         text_in(
             ui.painter(),
@@ -149,7 +149,9 @@ impl Launcher {
         }
         if button(ui, refresh, "刷新列表", Btn::Secondary, pal, true).clicked() {
             self.refresh_data_snapshot();
-            self.set_status("已刷新本地数据只读列表。", false);
+            if !self.data_snapshot_pending {
+                self.set_status("文件任务较多，请稍后刷新列表。", true);
+            }
         }
         if button(ui, view, "查看本地数据", Btn::Secondary, pal, true).clicked() {
             match open_data_folder(&self.snapshot.root) {
@@ -318,7 +320,11 @@ impl Launcher {
                 maintenance.min + vec2(12.0, 37.0),
                 vec2(maintenance.width() - 160.0, 20.0),
             ),
-            "清理运行缓存和日志，保留收藏、历史、配置和登录资料。",
+            if self.cleanup_confirm {
+                "再次确认清理，按 Esc 取消。"
+            } else {
+                "清理运行缓存和日志，保留收藏、历史、配置和登录资料。"
+            },
             font(11.0),
             pal.text_secondary,
             Align2::LEFT_CENTER,
@@ -330,17 +336,29 @@ impl Launcher {
             ),
             vec2(108.0, 36.0),
         );
+        if self.cleanup_confirm && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.cleanup_confirm = false;
+        }
         if button(
             ui,
             cleanup,
-            "清理缓存和日志",
+            if self.cleanup_confirm {
+                "确认清理"
+            } else {
+                "清理缓存和日志"
+            },
             Btn::Secondary,
             pal,
-            self.storage_pending == 0,
+            self.storage_pending == 0 && !self.data_cleanup_pending,
         )
         .clicked()
         {
-            self.cleanup_cache();
+            if self.cleanup_confirm {
+                self.cleanup_confirm = false;
+                self.cleanup_cache();
+            } else {
+                self.cleanup_confirm = true;
+            }
         }
         // Build info.
         let build_top = card.top() + 550.0;
@@ -441,7 +459,7 @@ impl Launcher {
         }
         let card = Rect::from_min_size(origin, vec2(width, height));
         rounded(ui.painter(), card, 10.0, pal.card);
-        rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0, pal.border));
+        rounded_stroke(ui.painter(), card, 10.0, Stroke::new(1.0_f32, pal.border));
         let pad = 14.0;
         text_in(
             ui.painter(),
@@ -545,7 +563,7 @@ impl Launcher {
             ui.painter().hline(
                 row_rect.x_range(),
                 row_rect.bottom() - 0.5,
-                Stroke::new(1.0, with_alpha(pal.border, 0.6)),
+                Stroke::new(1.0_f32, with_alpha(pal.border, 0.6)),
             );
         }
         let refresh = Rect::from_min_size(
@@ -559,6 +577,9 @@ impl Launcher {
         }
         if button(ui, logs, "查看诊断日志", Btn::Secondary, pal, true).clicked() {
             self.data_detail = !self.data_detail;
+            if self.data_detail {
+                self.refresh_diagnostic_preview();
+            }
         }
         text_in(
             ui.painter(),
@@ -572,6 +593,9 @@ impl Launcher {
             Align2::LEFT_CENTER,
         );
         if self.data_detail {
+            if self.data_log_preview.is_none() {
+                self.refresh_diagnostic_preview();
+            }
             let panel = Rect::from_min_size(
                 pos2(table_x, refresh.bottom() + 36.0),
                 vec2(table_width, 170.0),
@@ -594,7 +618,9 @@ impl Launcher {
                     panel.min + vec2(12.0, 32.0),
                     vec2(panel.width() - 24.0, 130.0),
                 ),
-                &self.diagnostics.preview(),
+                self.data_log_preview
+                    .as_deref()
+                    .unwrap_or("正在读取诊断日志…"),
                 font(11.0),
                 pal.text_secondary,
             );

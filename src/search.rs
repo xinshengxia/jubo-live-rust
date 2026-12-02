@@ -1041,9 +1041,9 @@ pub fn resolve_douyin_share(share_url: &str) -> Result<LookupCandidate> {
                 .map_err(|_| anyhow!("分享链接跳转地址无效"))?;
             ensure!(
                 next.scheme() == "https"
-                    && next
-                        .host_str()
-                        .is_some_and(|host| is_douyin_share_host(host) || is_douyin_official_host(host))
+                    && next.host_str().is_some_and(
+                        |host| is_douyin_share_host(host) || is_douyin_official_host(host)
+                    )
                     && next.username().is_empty()
                     && next.password().is_none(),
                 "分享链接跳转到了非抖音地址，已停止解析"
@@ -1057,9 +1057,9 @@ pub fn resolve_douyin_share(share_url: &str) -> Result<LookupCandidate> {
         });
         break;
     }
-    Err(anyhow!(
-        last_error.unwrap_or_else(|| "分享链接未取得可识别的直播间或账号".to_owned())
-    ))
+    Err(anyhow!(last_error.unwrap_or_else(|| {
+        "分享链接未取得可识别的直播间或账号".to_owned()
+    })))
 }
 
 /// Actionable hint for a Douyin search failure that the page-based assist can fix.
@@ -1086,11 +1086,19 @@ pub fn douyin_web_assist_hint(platform: Platform, error: &str) -> Option<&'stati
 /// Browser URLs are parsed once and never passed through a command shell.
 pub fn public_external_url(address: &str) -> Result<String> {
     let url = url::Url::parse(address)?;
-    ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-        && url.username().is_empty() && url.password().is_none()
-        && !address.chars().any(char::is_control), "只允许无内嵌凭据的公开http(s)链接");
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !address.chars().any(char::is_control),
+        "只允许无内嵌凭据的公开http(s)链接"
+    );
     let host = url.host_str().unwrap_or("");
-    ensure!(host != "localhost" && !host.ends_with(".localhost") && !host.ends_with(".local"), "不能打开本地主机链接");
+    ensure!(
+        host != "localhost" && !host.ends_with(".localhost") && !host.ends_with(".local"),
+        "不能打开本地主机链接"
+    );
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         // Address-family helpers are expanded manually so this check does not
         // depend on the exact std stabilization level of the IPv6 predicates.
@@ -1103,7 +1111,7 @@ pub fn public_external_url(address: &str) -> Result<String> {
                 !ip.is_loopback()
                     && !ip.is_unspecified()
                     && (head & 0xfe00) != 0xfc00   // unique local fc00::/7
-                    && (head & 0xffc0) != 0xfe80   // unicast link local fe80::/10
+                    && (head & 0xffc0) != 0xfe80 // unicast link local fe80::/10
             }
         };
         ensure!(public, "不能打开私网链接");
@@ -1113,7 +1121,10 @@ pub fn public_external_url(address: &str) -> Result<String> {
 
 pub fn platform_search_url(platform: Platform, keyword: &str) -> Result<String> {
     let keyword = keyword.trim();
-    ensure!(!keyword.is_empty() && keyword.chars().count() <= 200, "请输入1–200字搜索词");
+    ensure!(
+        !keyword.is_empty() && keyword.chars().count() <= 200,
+        "请输入1–200字搜索词"
+    );
     let (base, key) = match platform {
         Platform::Bili => ("https://search.bilibili.com/all", "keyword"),
         Platform::Huya => ("https://www.huya.com/search/", "w"),
@@ -1121,8 +1132,14 @@ pub fn platform_search_url(platform: Platform, keyword: &str) -> Result<String> 
         Platform::Douyin => ("https://www.douyin.com/search/", ""),
     };
     let mut url = url::Url::parse(base)?;
-    if key.is_empty() { url.path_segments_mut().map_err(|_| anyhow::anyhow!("搜索路径无效"))?.pop_if_empty().push(keyword); }
-    else { url.query_pairs_mut().append_pair(key, keyword); }
+    if key.is_empty() {
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("搜索路径无效"))?
+            .pop_if_empty()
+            .push(keyword);
+    } else {
+        url.query_pairs_mut().append_pair(key, keyword);
+    }
     Ok(url.to_string())
 }
 
@@ -1165,17 +1182,32 @@ pub fn query_platforms(
 /// A requested page remains isolated from the first-page cache. Each platform
 /// performs one bounded request and failures do not erase successful peers.
 pub fn query_platforms_page(
-    selected: &[Platform], keyword: &str, vault: &CookieVault, page: u32,
+    selected: &[Platform],
+    keyword: &str,
+    vault: &CookieVault,
+    page: u32,
 ) -> Vec<(Platform, PlatformSearchResult)> {
     thread::scope(|scope| {
-        let jobs: Vec<_> = selected.iter().map(|platform| {
-            let platform = *platform;
-            scope.spawn(move || (platform,
-                platforms::search_authenticated_page(platform, keyword, vault, page)
-                    .map_err(|error| format!("{error:#}"))))
-        }).collect();
-        jobs.into_iter().enumerate().map(|(index, job)| job.join()
-            .unwrap_or_else(|_| (selected[index], Err("平台查询工作线程异常".into())))).collect()
+        let jobs: Vec<_> = selected
+            .iter()
+            .map(|platform| {
+                let platform = *platform;
+                scope.spawn(move || {
+                    (
+                        platform,
+                        platforms::search_authenticated_page(platform, keyword, vault, page)
+                            .map_err(|error| format!("{error:#}")),
+                    )
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .enumerate()
+            .map(|(index, job)| {
+                job.join()
+                    .unwrap_or_else(|_| (selected[index], Err("平台查询工作线程异常".into())))
+            })
+            .collect()
     })
 }
 
@@ -1184,10 +1216,19 @@ pub fn query_platforms_page(
 pub fn append_candidates(existing: &mut Vec<LookupCandidate>, rows: Vec<LookupCandidate>) -> usize {
     let before = existing.len();
     for row in rows {
-        let duplicate = existing.iter().any(|old| old.platform == row.platform &&
-            if !row.room.is_empty() { old.room == row.room }
-            else { old.room.is_empty() && old.profile_url == row.profile_url && old.name == row.name });
-        if !duplicate && existing.len() < 400 { existing.push(row); }
+        let duplicate = existing.iter().any(|old| {
+            old.platform == row.platform
+                && if !row.room.is_empty() {
+                    old.room == row.room
+                } else {
+                    old.room.is_empty()
+                        && old.profile_url == row.profile_url
+                        && old.name == row.name
+                }
+        });
+        if !duplicate && existing.len() < 400 {
+            existing.push(row);
+        }
     }
     existing.len() - before
 }
@@ -1536,7 +1577,6 @@ mod tests {
         assert!(douyin_account_candidate("抖音号:bad handle").is_none());
     }
 
-
     #[test]
     fn appending_a_page_dedupes_rooms_and_accounts_without_reordering() {
         let mut existing = vec![candidate(Platform::Huya, "甲", "196645")];
@@ -1549,12 +1589,16 @@ mod tests {
                 candidate(Platform::Huya, "甲", "196645"),
             ],
         );
-        assert_eq!(added, 2, "duplicates by platform+room are not appended again");
+        assert_eq!(
+            added, 2,
+            "duplicates by platform+room are not appended again"
+        );
         assert_eq!(existing[0].name, "甲", "the first page keeps its order");
         assert_eq!(existing.len(), 3);
         // Account-stage rows have no room: dedupe by profile URL and name.
         let mut accounts = vec![candidate(Platform::Douyin, "账号", "")];
-        accounts[0].profile_url = Some("https://www.douyin.com/user/MS4wLjSyntheticAccount_A".into());
+        accounts[0].profile_url =
+            Some("https://www.douyin.com/user/MS4wLjSyntheticAccount_A".into());
         let duplicate_account = accounts[0].clone();
         let added = append_candidates(
             &mut accounts,
@@ -1583,9 +1627,13 @@ mod tests {
 
     #[test]
     fn pasted_room_links_and_platform_prefixes_become_unverified_room_candidates() {
-        let room = classify_lookup_input("https://live.bilibili.com/12345?spm=share", Platform::Bili, false)
-            .unwrap()
-            .expect("room link");
+        let room = classify_lookup_input(
+            "https://live.bilibili.com/12345?spm=share",
+            Platform::Bili,
+            false,
+        )
+        .unwrap()
+        .expect("room link");
         match room {
             LookupInput::Room(candidate) => {
                 assert_eq!(candidate.platform, Platform::Bili);
@@ -1596,20 +1644,29 @@ mod tests {
                     candidate.profile_url.as_deref(),
                     Some("https://live.bilibili.com/12345")
                 );
-                assert!(candidate.sources.iter().any(|source| source.url.contains("spm=share")));
+                assert!(
+                    candidate
+                        .sources
+                        .iter()
+                        .any(|source| source.url.contains("spm=share"))
+                );
             }
             other => panic!("unexpected classification: {other:?}"),
         }
         let prefixed = classify_lookup_input("huya:196645", Platform::Bili, false)
             .unwrap()
             .expect("explicit prefix");
-        assert!(matches!(prefixed, LookupInput::Room(candidate) if candidate.platform == Platform::Huya));
+        assert!(
+            matches!(prefixed, LookupInput::Room(candidate) if candidate.platform == Platform::Huya)
+        );
         // A bare number follows the visible platform picker in single-platform
         // scope, and is refused as ambiguous in the all-platform scope.
         let bare = classify_lookup_input("952595", Platform::Douyu, false)
             .unwrap()
             .expect("single-platform bare room");
-        assert!(matches!(bare, LookupInput::Room(candidate) if candidate.platform == Platform::Douyu));
+        assert!(
+            matches!(bare, LookupInput::Room(candidate) if candidate.platform == Platform::Douyu)
+        );
         assert!(classify_lookup_input("952595", Platform::Douyu, true).is_err());
         // Huya room aliases are valid rooms, not accounts.
         let alias = classify_lookup_input("https://www.huya.com/clkimmy", Platform::Bili, true)
@@ -1621,8 +1678,16 @@ mod tests {
             Some("https://www.huya.com/clkimmy")
         );
         // Ordinary nicknames stay platform searches.
-        assert!(classify_lookup_input("花小龙", Platform::Bili, true).unwrap().is_none());
-        assert!(classify_lookup_input("   ", Platform::Bili, true).unwrap().is_none());
+        assert!(
+            classify_lookup_input("花小龙", Platform::Bili, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            classify_lookup_input("   ", Platform::Bili, true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1643,18 +1708,34 @@ mod tests {
             }
             other => panic!("unexpected classification: {other:?}"),
         }
-        let profile = classify_lookup_input("https://space.bilibili.com/456?from=search", Platform::Bili, false)
-            .unwrap()
-            .expect("bili profile page");
-        assert!(matches!(profile, LookupInput::Account(candidate) if candidate.account_id.as_deref() == Some("456")));
+        let profile = classify_lookup_input(
+            "https://space.bilibili.com/456?from=search",
+            Platform::Bili,
+            false,
+        )
+        .unwrap()
+        .expect("bili profile page");
+        assert!(
+            matches!(profile, LookupInput::Account(candidate) if candidate.account_id.as_deref() == Some("456"))
+        );
         // A bili uid pasted while another platform is selected must not be
         // silently routed; it stays a nickname query for that platform.
-        assert!(classify_lookup_input("uid:456", Platform::Douyu, false).unwrap().is_none());
+        assert!(
+            classify_lookup_input("uid:456", Platform::Douyu, false)
+                .unwrap()
+                .is_none()
+        );
         let sec = "MS4wLjSyntheticAccount_A";
-        let douyin = classify_lookup_input(&format!("https://www.douyin.com/user/{sec}"), Platform::Bili, true)
-            .unwrap()
-            .expect("douyin profile page in all-platform scope");
-        assert!(matches!(douyin, LookupInput::Account(candidate) if candidate.platform == Platform::Douyin));
+        let douyin = classify_lookup_input(
+            &format!("https://www.douyin.com/user/{sec}"),
+            Platform::Bili,
+            true,
+        )
+        .unwrap()
+        .expect("douyin profile page in all-platform scope");
+        assert!(
+            matches!(douyin, LookupInput::Account(candidate) if candidate.platform == Platform::Douyin)
+        );
     }
 
     #[test]
@@ -1685,7 +1766,11 @@ mod tests {
             .expect("at handle");
         assert_eq!(at, LookupInput::DouyinHandle("synthetic_handle".into()));
         // The same text while another single platform is selected stays a query.
-        assert!(classify_lookup_input("抖音号:synthetic_handle", Platform::Huya, false).unwrap().is_none());
+        assert!(
+            classify_lookup_input("抖音号:synthetic_handle", Platform::Huya, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1695,6 +1780,10 @@ mod tests {
             .to_string();
         assert!(error.contains("只支持官方直播间链接"), "{error}");
         // A plain nickname containing a colon is still a nickname query.
-        assert!(classify_lookup_input("浪D:live", Platform::Huya, false).unwrap().is_none());
+        assert!(
+            classify_lookup_input("浪D:live", Platform::Huya, false)
+                .unwrap()
+                .is_none()
+        );
     }
 }

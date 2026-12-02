@@ -8,12 +8,14 @@ local options = mp.get_property_native("options/script-opts") or {}
 -- first playlist entry and its own replacements belong to this subscription.
 local function install_recovery(resolve_source)
     local enabled = type(options.live_title_state_file) == "string" and options.live_title_state_file ~= ""
+    local wait_for_live = options.live_resync_wait_for_live == "yes"
     local origin, next_path, generation = nil, nil, 0
     local busy, stopped, failed = false, false, false
     local delays = {2, 4, 8, 15, 30, 60}
     local attempts, due, previous_pos, stable = 0, nil, nil, 0
-    local original_idle = mp.get_property("idle")
-    local owns_idle = false
+    local initialized_idle = options.live_resync_startup_idle == "yes"
+    local original_idle = initialized_idle and "no" or mp.get_property("idle")
+    local owns_idle = initialized_idle
 
     local function restore_idle()
         if owns_idle then
@@ -41,7 +43,7 @@ local function install_recovery(resolve_source)
     local function blocked()
         local room = hint(options.live_title_state_file)
         local relay = hint(options.live_title_relay_file)
-        return room == "OFFLINE" or relay == "OFFLINE" or relay == "REPLAY-UNAVAILABLE"
+        return (room == "OFFLINE" and not wait_for_live) or relay == "OFFLINE" or relay == "REPLAY-UNAVAILABLE"
             or relay == "VERIFICATION"
     end
 
@@ -70,8 +72,12 @@ local function install_recovery(resolve_source)
                 return
             end
             next_path = new_path
-            failed = false
-            mp.commandv("loadfile", new_path, "replace")
+            if mp.commandv("loadfile", new_path, "replace") then
+                failed = false
+            else
+                next_path, busy, failed = nil, false, true
+                if manual then mp.osd_message("刷新直播地址失败，可稍后再试", 4) end
+            end
         end, function()
             if not valid() then return end
             busy = false
@@ -96,12 +102,6 @@ local function install_recovery(resolve_source)
         if not stopped then origin = origin or mp.get_property("path") end
         busy, failed = false, false
         previous_pos, stable = nil, 0
-        if enabled and not stopped and origin and not owns_idle then
-            -- Keep a failed reopen available for the next bounded attempt. An
-            -- explicit stop restores the user's original mpv idle behaviour.
-            mp.set_property("idle", "yes")
-            owns_idle = true
-        end
     end)
 
     mp.register_event("end-file", function(event)

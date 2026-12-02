@@ -2,7 +2,6 @@
 //! session list (LayoutWorkbenchSessions / ModernListView in the original).
 
 use super::*;
-use crate::core::Player;
 
 const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 40.0;
@@ -80,6 +79,9 @@ impl Launcher {
                         relay.state, relay.active_streams, relay.total_streams, relay.reconnects, relay.failures, relay.consecutive_failures,
                         relay.stable_segments, relay.forwarded_tags, relay.forwarded_bytes, relay.budget_exhaustions));
                     ui.label(sync_diagnostics(relay));
+                    if let Some(description) = &relay.stream_description {
+                        ui.label(format!("流信息：{description}"));
+                    }
                     if session.player == crate::core::Player::PotPlayer {
                         ui.small("若画面持续定格，可选中此房间并点“一次重新同步”。");
                     }
@@ -113,7 +115,7 @@ impl Launcher {
         // The original list is a rounded card: header strip, rows, and an empty
         // state drawn on top of the list when no session exists.
         rounded(ui.painter(), table, 10.0, pal.card);
-        rounded_stroke(ui.painter(), table, 10.0, Stroke::new(1.0, pal.border));
+        rounded_stroke(ui.painter(), table, 10.0, Stroke::new(1.0_f32, pal.border));
         let headers = ["房间", "播放器", "直播状态", "画质", "缓冲"];
         let fractions = [0.40_f32, 0.20, 0.18, 0.11, 0.11];
         let inner_width = table.width() - 2.0;
@@ -130,7 +132,7 @@ impl Launcher {
                 ui.painter().vline(
                     columns[index].left(),
                     (table.top() + 4.0)..=(table.bottom() - 4.0),
-                    Stroke::new(1.0, with_alpha(pal.border, 0.7)),
+                    Stroke::new(1.0_f32, with_alpha(pal.border, 0.7)),
                 );
             }
             text_in(
@@ -306,9 +308,20 @@ impl Launcher {
 
 /// Only typed counters reach the page/log, never media addresses or player arguments.
 fn sync_diagnostics(relay: &crate::playback::RelayTelemetry) -> String {
-    let delta = |value: Option<i64>| value.map(|v| format!("{v}ms")).unwrap_or_else(|| "未知".into());
-    format!("时钟：跳变{} · 代际{} · 丢弃旧包{} · 修正{}ms · 视频减音频（输入{} / 输出{}） · 时钟用尽{} · 线路拒绝{}",
-        relay.timeline_jumps, relay.timeline_epochs, relay.timeline_discarded_tags,
-        relay.clock_shift_ms, delta(relay.av_delta_in_ms), delta(relay.av_delta_out_ms),
-        relay.timeline_exhausted, relay.policy_rejections)
+    let delta = |value: Option<i64>| {
+        value
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "未知".into())
+    };
+    format!(
+        "时钟：跳变{} · 代际{} · 丢弃旧包{} · 修正{}ms · 视频减音频（输入{} / 输出{}） · 时钟用尽{} · 线路拒绝{}",
+        relay.timeline_jumps,
+        relay.timeline_epochs,
+        relay.timeline_discarded_tags,
+        relay.clock_shift_ms,
+        delta(relay.av_delta_in_ms),
+        delta(relay.av_delta_out_ms),
+        relay.timeline_exhausted,
+        relay.policy_rejections
+    )
 }

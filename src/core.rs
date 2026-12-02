@@ -281,6 +281,13 @@ impl FromStr for Target {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerTool {
+    Mpv,
+    PotPlayer,
+    YtDlp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -1192,6 +1199,28 @@ impl Store {
         })
     }
 
+    /// Apply only the explicitly configured paths to the latest locked state.
+    pub fn save_tool_paths(
+        &mut self,
+        updates: impl IntoIterator<Item = (PlayerTool, PathBuf)>,
+    ) -> Result<()> {
+        let mut updates = updates.into_iter().peekable();
+        if updates.peek().is_none() {
+            return Ok(());
+        }
+        self.transaction(|state| {
+            for (tool, path) in updates {
+                let destination = match tool {
+                    PlayerTool::Mpv => &mut state.settings.mpv,
+                    PlayerTool::PotPlayer => &mut state.settings.potplayer,
+                    PlayerTool::YtDlp => &mut state.settings.yt_dlp,
+                };
+                *destination = Some(path);
+            }
+            Ok(())
+        })
+    }
+
     pub fn add_favorite(&mut self, name: String, target: Target) -> Result<()> {
         let name = normalized_name(name)?;
         target.validate()?;
@@ -1240,11 +1269,15 @@ impl Store {
     /// or a legacy `{ "Example": "bili:123" }` favorite map.
     pub fn import_json(&mut self, json: &str) -> Result<ImportSummary> {
         ensure!(json.len() as u64 <= MAX_IMPORT_BYTES, "Import is too large");
-        let mut value: serde_json::Value = serde_json::from_str(json).context("Invalid import JSON")?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(json).context("Invalid import JSON")?;
         let mut skipped = 0;
         let import = if value.get("favorites").is_some() || value.get("history").is_some() {
-            let favorites = value.as_object_mut().and_then(|map| map.remove("favorites"));
-            let mut data = serde_json::from_value::<ImportData>(value).context("Invalid structured import")?;
+            let favorites = value
+                .as_object_mut()
+                .and_then(|map| map.remove("favorites"));
+            let mut data =
+                serde_json::from_value::<ImportData>(value).context("Invalid structured import")?;
             if let Some(favorites) = favorites {
                 ensure!(favorites.is_array(), "Expected a favorites array");
                 data.favorites = parse_legacy_favorites(favorites, &mut skipped)?;
@@ -1386,12 +1419,16 @@ struct LegacyHistory {
 fn parse_legacy_favorites(value: serde_json::Value, skipped: &mut usize) -> Result<Vec<Favorite>> {
     let entries = match value {
         serde_json::Value::Array(values) => values,
-        serde_json::Value::Object(values) => values.into_iter()
+        serde_json::Value::Object(values) => values
+            .into_iter()
             .map(|(name, room)| serde_json::json!({"name": name, "room": room}))
             .collect(),
         _ => bail!("Import must contain a favorite list, favorite map, or structured export"),
     };
-    ensure!(entries.len() <= FAVORITES_LIMIT, "Too many imported favorites");
+    ensure!(
+        entries.len() <= FAVORITES_LIMIT,
+        "Too many imported favorites"
+    );
     let mut favorites = Vec::new();
     for item in entries {
         let parsed = (|| -> Result<Favorite> {
@@ -1399,7 +1436,10 @@ fn parse_legacy_favorites(value: serde_json::Value, skipped: &mut usize) -> Resu
                 serde_json::from_value::<Favorite>(item)?
             } else {
                 let legacy: LegacyFavorite = serde_json::from_value(item)?;
-                Favorite { name: legacy.name, target: Target::parse(&legacy.room)? }
+                Favorite {
+                    name: legacy.name,
+                    target: Target::parse(&legacy.room)?,
+                }
             };
             entry.target.validate()?;
             entry.name = normalized_name(entry.name)?;
@@ -1410,7 +1450,10 @@ fn parse_legacy_favorites(value: serde_json::Value, skipped: &mut usize) -> Resu
             Err(_) => *skipped += 1,
         }
     }
-    ensure!(*skipped == 0 || !favorites.is_empty(), "收藏文件里没有有效的收藏条目");
+    ensure!(
+        *skipped == 0 || !favorites.is_empty(),
+        "收藏文件里没有有效的收藏条目"
+    );
     Ok(favorites)
 }
 
@@ -1520,25 +1563,34 @@ fn atomic_write_state(root: &Path, state: &StoredState) -> Result<()> {
         bytes.len() as u64 <= MAX_STATE_BYTES,
         "Store would exceed its size limit"
     );
-    let destination = root.join(STATE_FILE);
-    reject_link(&destination)?;
+    write_atomic_file(&root.join(STATE_FILE), &bytes).context("Cannot commit store")
+}
+
+/// Replace a regular file only after its new content has been written and flushed.
+/// A failed write or replacement preserves the previously committed content.
+pub(crate) fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<()> {
+    reject_link(destination)?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::Builder::new()
-        .prefix(".state-")
+        .prefix(".write-")
         .suffix(".tmp")
-        .tempfile_in(root)
-        .context("Cannot prepare atomic store write")?;
+        .tempfile_in(parent)
+        .context("Cannot prepare atomic write")?;
     temporary
-        .write_all(&bytes)
-        .context("Cannot write temporary store file")?;
+        .write_all(bytes)
+        .context("Cannot write temporary file")?;
     temporary
         .as_file()
         .sync_all()
-        .context("Cannot flush temporary store file")?;
+        .context("Cannot flush temporary file")?;
     // persist replaces a destination atomically. Never delete or truncate the
     // previous state first; a failed replacement retains that original file.
     let mut attempt = 0u32;
     loop {
-        match temporary.persist(&destination) {
+        match temporary.persist(destination) {
             Ok(_) => break,
             Err(error) => {
                 // Windows scanners can briefly hold a just-written destination
@@ -1548,7 +1600,7 @@ fn atomic_write_state(root: &Path, state: &StoredState) -> Result<()> {
                     cfg!(windows) && matches!(error.error.raw_os_error(), Some(5 | 32 | 33));
                 if !transient || attempt >= 6 {
                     return Err(error.error)
-                        .context("Cannot replace store; the previous state was left intact");
+                        .context("Cannot replace destination; the previous file was left intact");
                 }
                 temporary = error.file;
                 thread::sleep(Duration::from_millis(10u64 << attempt));
@@ -1605,6 +1657,18 @@ impl Drop for StoreLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_export_preserves_existing_file_when_destination_is_ineligible() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("favorites.json");
+        std::fs::write(&target, b"previous export").unwrap();
+        let unusable = target.join("child.json");
+        assert!(write_atomic_file(&unusable, b"incomplete").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous export");
+        write_atomic_file(&target, b"next export").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"next export");
+    }
 
     #[test]
     fn overlay_settings_keep_older_documents_loadable_with_new_defaults() {

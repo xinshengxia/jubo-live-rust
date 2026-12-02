@@ -27,7 +27,9 @@ impl Launcher {
     /// danmaku on/off) are applied on top of the saved preferences.
     pub(crate) fn launch_settings(&self) -> Settings {
         let mut settings = self.snapshot.settings.clone();
-        settings.playback.buffer_mode = self.launch_buffer.unwrap_or(self.playback_draft.buffer_mode);
+        settings.playback.buffer_mode = self
+            .launch_buffer
+            .unwrap_or(self.playback_draft.buffer_mode);
         settings.playback.enhancement = self.playback_draft.enhancement;
         settings.overlay.sc_mode = self.overlay_draft.sc_mode;
         match self.launch_danmaku {
@@ -125,10 +127,15 @@ impl Launcher {
                         && !entry.name.trim().chars().any(char::is_control);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(valid, egui::Button::new("保存")).clicked() {
-                            self.send_store(StoreAction::AddFavorite(entry.name.trim().to_owned(), entry.target.clone()));
+                            self.send_store(StoreAction::AddFavorite(
+                                entry.name.trim().to_owned(),
+                                entry.target.clone(),
+                            ));
                             finished = true;
                         }
-                        if ui.button("取消").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        if ui.button("取消").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
                             finished = true;
                         }
                     });
@@ -161,8 +168,7 @@ impl Launcher {
                                 entry.target.platform,
                                 entry.target.room.clone(),
                             ));
-                            self.favorite_undo =
-                                Some((entry.clone(), std::time::Instant::now()));
+                            self.favorite_undo = Some((entry.clone(), std::time::Instant::now()));
                             self.favorite_selected = None;
                             cancel = true;
                         }
@@ -207,7 +213,8 @@ impl Launcher {
         if host.height() < 570.0 || host.width() < 810.0 {
             let mut area = child(ui, host);
             scroll_area(&mut area, "favorites-page", |ui| {
-                let page = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), host.height()));
+                let page =
+                    Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), host.height()));
                 let bottom = self.favorites_body(ui, page, context, pal, true);
                 ui.allocate_space(vec2(page.width(), bottom - page.top()));
             });
@@ -216,7 +223,14 @@ impl Launcher {
         }
     }
 
-    fn favorites_body(&mut self, ui: &mut Ui, host: Rect, context: &egui::Context, pal: &Pal, short: bool) -> f32 {
+    fn favorites_body(
+        &mut self,
+        ui: &mut Ui,
+        host: Rect,
+        context: &egui::Context,
+        pal: &Pal,
+        short: bool,
+    ) -> f32 {
         let width = host.width();
         let height = host.height();
         let pad = 16.0;
@@ -237,7 +251,7 @@ impl Launcher {
             ui.painter(),
             launch_card,
             10.0,
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0_f32, pal.border),
         );
         let strip_rect = Rect::from_min_size(
             launch_origin + vec2(pad - 3.0, y - 3.0),
@@ -324,7 +338,8 @@ impl Launcher {
             input_rect,
             &mut self.room_input,
             "输入房间号，或粘贴官方直播间链接",
-            pal, true,
+            pal,
+            true,
         );
         if input_response.changed() {
             self.favorite_selected = None;
@@ -400,7 +415,10 @@ impl Launcher {
         {
             self.quality = [Quality::Best, Quality::High, Quality::Low][quality];
         }
-        let mut buffer = match self.launch_buffer.unwrap_or(self.playback_draft.buffer_mode) {
+        let mut buffer = match self
+            .launch_buffer
+            .unwrap_or(self.playback_draft.buffer_mode)
+        {
             BufferMode::LowLatency => 0,
             BufferMode::Stable => 1,
         };
@@ -716,14 +734,20 @@ impl Launcher {
                 input.key_pressed(egui::Key::Escape),
             )
         });
-        let popup_open = ui.memory(|memory| memory.any_popup_open());
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
         // The delete confirmation must swallow Enter/arrow shortcuts: launching a
         // player while answering a destructive dialog is never intended.
-        let confirm_open = self.favorite_delete_confirm.is_some() || self.favorite_editor.is_some() || self.format_help_open;
+        let confirm_open = self.favorite_delete_confirm.is_some()
+            || self.favorite_editor.is_some()
+            || self.format_help_open;
         if escape && !confirm_open {
             self.favorite_selected = None;
         }
-        if enter && !popup_open && !confirm_open && (input_response.has_focus() || !context.wants_keyboard_input()) {
+        if enter
+            && !popup_open
+            && !confirm_open
+            && (input_response.has_focus() || !context.wants_keyboard_input())
+        {
             if shift {
                 self.launch_with(Player::PotPlayer, context);
             } else {
@@ -735,7 +759,9 @@ impl Launcher {
             && !confirm_open
             && !platform_favorites.is_empty()
         {
-            let columns = if short { 1 } else if inner >= 660.0 {
+            let columns = if short {
+                1
+            } else if inner >= 660.0 {
                 3
             } else if inner >= 420.0 {
                 2
@@ -790,16 +816,35 @@ impl Launcher {
             let available = (client_width - inset * 2.0).max(1.0);
             if compact_rows && !favorites.is_empty() {
                 for (index, name, target) in favorites {
-                    ui.push_id(*index, |ui| ui.horizontal(|ui| {
-                        let selected = self.favorite_selected == Some(*index);
-                        let response = ui.add_sized([available - 154.0, 32.0],
-                            egui::Button::selectable(selected, format!("{}  {}", name, self.badge_label(target).unwrap_or(""))).truncate());
-                        if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) { note.show(&response); }
-                        if response.clicked() { self.favorite_selected = Some(*index); self.fill_room(name, target); }
-                        let mpv = ui.button("mpv");
-                        if mpv.clicked() || response.double_clicked() { action = Some((*index, false)); }
-                        if ui.button("PotPlayer").clicked() { action = Some((*index, true)); }
-                    }));
+                    ui.push_id(*index, |ui| {
+                        ui.horizontal(|ui| {
+                            let selected = self.favorite_selected == Some(*index);
+                            let response = ui.add_sized(
+                                [available - 154.0, 32.0],
+                                egui::Button::selectable(
+                                    selected,
+                                    format!("{}  {}", name, self.badge_label(target).unwrap_or("")),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(note) =
+                                self.badge_notes.get(&crate::gui::badges::room_key(target))
+                            {
+                                note.show(&response);
+                            }
+                            if response.clicked() {
+                                self.favorite_selected = Some(*index);
+                                self.fill_room(name, target);
+                            }
+                            let mpv = ui.button("mpv");
+                            if mpv.clicked() || response.double_clicked() {
+                                action = Some((*index, false));
+                            }
+                            if ui.button("PotPlayer").clicked() {
+                                action = Some((*index, true));
+                            }
+                        })
+                    });
                 }
                 return;
             }
@@ -896,7 +941,7 @@ impl Launcher {
                     choose,
                     6.0,
                     Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if selected {
                             pal.selection_border
                         } else {
@@ -991,7 +1036,7 @@ impl Launcher {
             box_rect,
             CARD_RADIUS,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if hovered {
                     pal.border_hover
                 } else {
@@ -1102,7 +1147,7 @@ impl Launcher {
                 painter,
                 Rect::from_min_size(card.min - Vec2::splat(1.0), card.size() + Vec2::splat(2.0)),
                 CARD_RADIUS + 1.0,
-                Stroke::new(2.0, pal.selection_border),
+                Stroke::new(2.0_f32, pal.selection_border),
             );
         }
     }
@@ -1125,7 +1170,7 @@ impl Launcher {
             rect,
             6.0,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if hovered {
                     pal.border_hover
                 } else {
@@ -1261,7 +1306,12 @@ impl Launcher {
                 let empty_card =
                     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 94.0));
                 rounded(ui.painter(), empty_card, 10.0, pal.card);
-                rounded_stroke(ui.painter(), empty_card, 10.0, Stroke::new(1.0, pal.border));
+                rounded_stroke(
+                    ui.painter(),
+                    empty_card,
+                    10.0,
+                    Stroke::new(1.0_f32, pal.border),
+                );
                 avatar(
                     ui.painter(),
                     Rect::from_min_size(empty_card.min + vec2(12.0, 8.0), Vec2::splat(32.0)),
@@ -1331,7 +1381,7 @@ impl Launcher {
                     card,
                     10.0,
                     Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if response.hovered() {
                             pal.border_hover
                         } else {
@@ -1567,18 +1617,15 @@ impl Launcher {
     /// Serialize favourites through the shared transfer module, then ask for a
     /// destination with the native save dialog. Cancelling is not an error.
     pub(super) fn export_favorites_dialog(&mut self) {
+        if self.favorites_export_pending {
+            self.set_status("收藏导出正在进行。", false);
+            return;
+        }
         if self.snapshot.favorites.is_empty() {
             self.set_status("没有可导出的收藏。", true);
             return;
         }
         let favorites = self.snapshot.favorites.clone();
-        let text = match crate::favorites_transfer::export_favorites_json(&favorites) {
-            Ok(text) => text,
-            Err(error) => {
-                self.set_status(format!("无法导出收藏：{error:#}"), true);
-                return;
-            }
-        };
         let filter = crate::gui::file_dialog::build_filter(&[("收藏 JSON (*.json)", "*.json")]);
         let default_name = crate::favorites_transfer::export_file_name(chrono::Local::now());
         let Some(path) =
@@ -1587,16 +1634,23 @@ impl Launcher {
             self.set_status("已取消导出。", false);
             return;
         };
-        match std::fs::write(&path, text.as_bytes()) {
-            Ok(()) => self.set_status(
-                format!("已导出 {} 条收藏到 {}。", favorites.len(), path.display()),
-                false,
-            ),
-            Err(error) => self.set_status(format!("写入导出文件失败：{error}"), true),
+        let sender = self.event_sender.clone();
+        let context = self.gui_context.clone();
+        if self.file_jobs.submit(move || {
+            let result = crate::favorites_transfer::export_favorites_json(&favorites)
+                .and_then(|text| crate::core::write_atomic_file(&path, text.as_bytes()))
+                .map(|()| (path, favorites.len()))
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(crate::gui::Event::FavoritesExport(result));
+            context.request_repaint();
+        }) {
+            self.favorites_export_pending = true;
+            self.set_status("正在导出收藏…", false);
+        } else {
+            self.set_status("文件任务较多，请稍后重试导出。", true);
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1678,4 +1732,3 @@ mod tests {
         assert!(!app.format_help_open, "Escape must close the help dialog");
     }
 }
-

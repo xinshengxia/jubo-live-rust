@@ -80,8 +80,10 @@ impl Launcher {
                 )
             })
             .collect();
-        let selected = self.recent_selected.as_ref().and_then(|selected| rows.iter()
-            .position(|(_, target, _)| crate::core::same_room(selected, target)));
+        let selected = self.recent_selected.as_ref().and_then(|selected| {
+            rows.iter()
+                .position(|(_, target, _)| crate::core::same_room(selected, target))
+        });
         let action_enabled = selected.is_some();
         if button(
             ui,
@@ -228,7 +230,10 @@ impl Launcher {
                 );
                 let id = ui.id().with(("recent-row", index));
                 let response = ui.interact(card, id, Sense::click());
-                let is_selected = self.recent_selected.as_ref().is_some_and(|selected| crate::core::same_room(selected, target));
+                let is_selected = self
+                    .recent_selected
+                    .as_ref()
+                    .is_some_and(|selected| crate::core::same_room(selected, target));
                 rounded(
                     ui.painter(),
                     card,
@@ -244,7 +249,7 @@ impl Launcher {
                     card,
                     ROW_RADIUS,
                     Stroke::new(
-                        if is_selected { 2.0 } else { 1.0 },
+                        if is_selected { 2.0 } else { 1.0_f32 },
                         if is_selected {
                             pal.selection_border
                         } else if response.hovered() {
@@ -310,7 +315,8 @@ impl Launcher {
                     Align2::LEFT_CENTER,
                 );
                 if let Some(label) = self.badge_label(target) {
-                    if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) {
+                    if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target))
+                    {
                         note.show(&response);
                     }
                     let live = label == crate::gui::badges::Badge::Live.description();
@@ -384,7 +390,7 @@ impl Launcher {
             rect,
             6.0,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if hovered {
                     pal.border_hover
                 } else {

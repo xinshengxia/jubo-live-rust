@@ -37,7 +37,7 @@ use crate::danmaku::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     io::{ErrorKind, Read},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::TcpStream,
     thread,
     time::{Duration, Instant},
 };
@@ -1176,28 +1176,9 @@ fn resolve_room(room: &str, cancellation: &Cancellation) -> Result<RoomIds> {
 // ------------------------------------------------------------------ 连接
 
 fn tcp_connect(host: &str, port: u16, cancellation: &Cancellation) -> Result<TcpStream> {
-    let addresses: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .with_context(|| format!("虎牙弹幕域名解析失败：{host}"))?
-        .take(8)
-        .collect();
-    ensure!(!addresses.is_empty(), "虎牙弹幕域名没有可用地址：{host}");
-    for address in addresses {
-        if cancellation.is_cancelled() {
-            bail!("虎牙弹幕连接已取消");
-        }
-        // 只连已知平台端点；本机 TUN 代理的 fake-IP 段由 TLS 主机名校验兜底。
-        if !crate::danmaku::is_allowed_danmaku_address(address.ip()) {
-            continue;
-        }
-        if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            stream
-                .set_nodelay(true)
-                .context("无法设置虎牙弹幕 TCP_NODELAY")?;
-            return Ok(stream);
-        }
-    }
-    bail!("无法连接虎牙弹幕服务器 {host}:{port}；请检查网络或代理是否允许 WSS 出站")
+    crate::danmaku::tcp_connect(host, port, cancellation).with_context(|| {
+        format!("无法连接虎牙弹幕服务器 {host}:{port}；请检查网络或代理是否允许 WSS 出站")
+    })
 }
 
 /// 把读超时调到读轮询周期（<= 500ms），让安静房间也能及时响应取消/心跳。
@@ -1252,10 +1233,7 @@ fn huya_once(
         })?;
     set_read_poll(&mut socket)?;
 
-    let _ = emit(
-        sender,
-        DanmakuEvent::Status("虎牙弹幕正在订阅".into()),
-    );
+    let _ = emit(sender, DanmakuEvent::Status("虎牙弹幕正在订阅".into()));
     socket
         .send(Message::Binary(
             register_group_frame(room.channel_id)?.into(),
@@ -1356,7 +1334,11 @@ fn huya_once(
 /// therefore keeps backing off, while a long session can never be stopped for
 /// good by its lifetime total.
 fn next_failure_count(previous: u32, elapsed: Duration) -> u32 {
-    if elapsed >= STABLE_CONNECTION { 1 } else { previous.saturating_add(1) }
+    if elapsed >= STABLE_CONNECTION {
+        1
+    } else {
+        previous.saturating_add(1)
+    }
 }
 
 /// Bounded exponential backoff (500 ms doubling, 30 s cap). It only paces
@@ -1390,16 +1372,37 @@ pub fn connect(
     crate::danmaku::cache_emoticons(emoticon_dictionary());
     let mut failures = 0_u32;
     loop {
-        if cancellation.is_cancelled() { return Ok(()); }
-        if emit(&sender, DanmakuEvent::Status("虎牙：正在解析房间并连接弹幕服务器".into())) == Delivery::Closed { return Ok(()); }
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if emit(
+            &sender,
+            DanmakuEvent::Status("虎牙：正在解析房间并连接弹幕服务器".into()),
+        ) == Delivery::Closed
+        {
+            return Ok(());
+        }
         let started = Instant::now();
         let outcome = resolve_room(&target.room, &cancellation)
             .and_then(|room| huya_once(&room, &sender, &cancellation));
-        if cancellation.is_cancelled() { return Ok(()); }
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
         failures = next_failure_count(failures, started.elapsed());
-        let error = outcome.err().unwrap_or_else(|| anyhow!("虎牙弹幕连接已结束"));
+        let error = outcome
+            .err()
+            .unwrap_or_else(|| anyhow!("虎牙弹幕连接已结束"));
         let delay = retry_delay(failures);
-        if emit(&sender, DanmakuEvent::Status(format!("虎牙弹幕连接中断：{error}；{} 秒后重连", delay.as_secs_f32()))) == Delivery::Closed { return Ok(()); }
+        if emit(
+            &sender,
+            DanmakuEvent::Status(format!(
+                "虎牙弹幕连接中断：{error}；{} 秒后重连",
+                delay.as_secs_f32()
+            )),
+        ) == Delivery::Closed
+        {
+            return Ok(());
+        }
         cancellable_wait(&cancellation, delay);
     }
 }
@@ -1728,9 +1731,11 @@ mod tests {
     #[test]
     fn long_lived_connections_reset_consecutive_backoff() {
         let mut failures = 0;
-        for _ in 0..100 { failures = next_failure_count(failures, Duration::from_secs(60)); assert_eq!(failures, 1); }
+        for _ in 0..100 {
+            failures = next_failure_count(failures, Duration::from_secs(60));
+            assert_eq!(failures, 1);
+        }
         assert_eq!(next_failure_count(50, Duration::from_secs(1)), 51);
         assert_eq!(retry_delay(u32::MAX), Duration::from_secs(30));
     }
-
 }

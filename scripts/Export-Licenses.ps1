@@ -5,8 +5,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repoPath = Split-Path -Parent $PSScriptRoot
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repoPath 'licenses/rust' }
+if (-not $OutputDirectory) { throw 'Provide a new or empty -OutputDirectory for the generated Rust licenses.' }
 $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
+if ((Test-Path -LiteralPath $outputPath) -and @(Get-ChildItem -LiteralPath $outputPath -Force).Count) {
+    throw 'Rust license output must be a new or empty directory.'
+}
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 $metadataText = & (Join-Path $PSScriptRoot 'Invoke-Cargo.ps1') -ToolchainRoot $ToolchainRoot metadata --locked --offline --format-version 1 --filter-platform $Target
 $metadata = ($metadataText -join "`n") | ConvertFrom-Json
@@ -50,7 +53,11 @@ foreach ($package in ($metadata.packages | Sort-Object name,version)) {
     }
     # Some published crates omit the repository's root license files. Retain
     # verified snapshots as well as any font/data notices carried by the crate.
-    foreach ($snapshot in ($upstreamSnapshots | Where-Object { $package.name -in $_.packages })) {
+    $matchingSnapshots = $upstreamSnapshots | Where-Object {
+        $package.name -in $_.packages -and
+        (!$_.packageVersions -or $_.packageVersions.PSObject.Properties[$package.name].Value -eq $package.version)
+    }
+    foreach ($snapshot in $matchingSnapshots) {
         foreach ($original in $snapshot.files) {
             $snapshotFile = [IO.Path]::GetFullPath((Join-Path $upstreamRoot $original.path))
             $snapshotRelative = [IO.Path]::GetRelativePath($upstreamRoot, $snapshotFile)

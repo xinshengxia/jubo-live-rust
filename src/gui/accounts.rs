@@ -26,6 +26,15 @@ impl Launcher {
         if self.login_busy {
             return;
         }
+        let platform = if kind == 4 {
+            Platform::Douyin
+        } else {
+            self.platform
+        };
+        if self.account_exit_pending.contains(&platform) {
+            self.login_message = "该平台正在退出，请完成后重新登录。".into();
+            return;
+        }
         if kind == 2 {
             let now = health_now();
             if !login::check_allowed(
@@ -62,7 +71,6 @@ impl Launcher {
         }
         self.login_generation = self.login_generation.wrapping_add(1);
         let id = self.login_generation;
-        let platform = if kind == 4 { Platform::Douyin } else { self.platform };
         let search_id = self.search_generation;
         let search_text = self.search_input.trim().to_owned();
         let cancel = login::Cancellation::new();
@@ -70,6 +78,7 @@ impl Launcher {
         let capture = Arc::new(AtomicBool::new(false));
         self.login_capture = capture.clone();
         self.login_busy = true;
+        self.login_active = Some(platform);
         self.login_qr = None;
         self.login_image = None;
         self.login_message = "正在准备登录流程…".into();
@@ -88,11 +97,13 @@ impl Launcher {
             };
             let result = (|| -> Result<String> {
                 let vault = CookieVault::open(root.join("credentials"))?;
+                let vault = if kind == 2 {
+                    vault
+                } else {
+                    vault.for_login(platform)?
+                };
                 if kind == 3 {
-                    ensure!(
-                        platform == Platform::Douyin,
-                        "抖音网页验证入口仅支持抖音"
-                    );
+                    ensure!(platform == Platform::Douyin, "抖音网页验证入口仅支持抖音");
                     // The explicit window and the silent refresh share the same
                     // dedicated profile; reserve the one in-flight slot so two
                     // browsers never open it at the same time.
@@ -102,8 +113,12 @@ impl Launcher {
                         return Err(anyhow!("抖音自动验证正在进行，请稍候再试。"));
                     };
                     let profile = crate::douyin_guard::verification_profile(&vault)?;
-                    let mut window =
-                        crate::douyin_guard::DouyinBrowser::new(browser.clone(), profile, true);
+                    let mut window = crate::douyin_guard::DouyinBrowser::new(
+                        browser.clone(),
+                        profile,
+                        true,
+                        &vault,
+                    );
                     let cancel_check = || cancel.is_cancelled();
                     let mut saved = false;
                     let outcome = (|| -> Result<String> {
@@ -113,7 +128,8 @@ impl Launcher {
                         ));
                         let mut next_check = Instant::now() + Duration::from_secs(3);
                         while !cancel.is_cancelled() {
-                            if capture.swap(false, Ordering::AcqRel) || Instant::now() >= next_check {
+                            if capture.swap(false, Ordering::AcqRel) || Instant::now() >= next_check
+                            {
                                 next_check = Instant::now() + Duration::from_secs(8);
                                 send(LoginUpdate::Progress("正在连接专属窗口 → 读取抖音会话 → 向平台核验；有效后才加密保存…".into()));
                                 match window.capture_login(&vault, &cancel) {
@@ -126,7 +142,8 @@ impl Launcher {
                                         return Ok("抖音网页验证已通过，Cookie 已加密保存；请重新播放当前房间。".into());
                                     }
                                     Ok(status) => send(LoginUpdate::Progress(format!(
-                                        "已连接专属窗口，尚未保存：{}。网页验证与账号登录不同，请完成登录后重试核验；原凭据保持不变。", status.reason
+                                        "已连接专属窗口，尚未保存：{}。网页验证与账号登录不同，请完成登录后重试核验；原凭据保持不变。",
+                                        status.reason
                                     ))),
                                     Err(error) => send(LoginUpdate::Progress(format!(
                                         "暂未保存：{error}。完成正常验证后可重试。"
@@ -192,17 +209,29 @@ impl Launcher {
                     &cancel,
                 )?;
                 if kind == 4 {
-                    send(LoginUpdate::Progress("正在抖音专属窗口搜索，网页如有提示，请完成验证或登录。".into()));
-                    let keyword = match crate::search::classify_lookup_input(&search_text, Platform::Douyin, false) {
+                    send(LoginUpdate::Progress(
+                        "正在抖音专属窗口搜索，网页如有提示，请完成验证或登录。".into(),
+                    ));
+                    let keyword = match crate::search::classify_lookup_input(
+                        &search_text,
+                        Platform::Douyin,
+                        false,
+                    ) {
                         Ok(Some(crate::search::LookupInput::DouyinHandle(handle))) => handle,
                         _ => search_text.clone(),
                     };
                     let rows = session.search_douyin(&keyword, &cancel)?;
                     ensure!(!cancel.is_cancelled(), "抖音网页查询已取消");
                     let count = rows.len();
-                    send(LoginUpdate::BrowserRows { search_id, search_text, rows });
-                    if count > 0 && let Ok(status) = session.capture_and_verify(&vault, &cancel)
-                        && status.is_valid() {
+                    send(LoginUpdate::BrowserRows {
+                        search_id,
+                        search_text,
+                        rows,
+                    });
+                    if count > 0
+                        && let Ok(status) = session.capture_and_verify(&vault, &cancel)
+                        && status.is_valid()
+                    {
                         send(LoginUpdate::Saved(status));
                     }
                     return Ok(format!("抖音网页搜索返回 {count} 个账号候选。"));
@@ -213,7 +242,9 @@ impl Launcher {
                     while !cancel.is_cancelled() {
                         if capture.swap(false, Ordering::AcqRel) || Instant::now() >= next_check {
                             next_check = Instant::now() + Duration::from_secs(8);
-                            send(LoginUpdate::Progress("正在连接专属窗口 → 读取本平台会话 → 平台核验 → 加密保存…".into()));
+                            send(LoginUpdate::Progress(
+                                "正在连接专属窗口 → 读取本平台会话 → 平台核验 → 加密保存…".into(),
+                            ));
                             match session.capture_and_verify(&vault, &cancel) {
                                 Ok(status) => {
                                     let valid = status.is_valid();
@@ -263,6 +294,7 @@ impl Launcher {
         }
         self.login_generation = self.login_generation.wrapping_add(1);
         self.login_busy = false;
+        self.login_active = None;
         self.web_assist_pending = false;
         self.login_qr = None;
         self.login_image = None;
@@ -277,16 +309,27 @@ impl Launcher {
             self.login_message = "已有登录或网页辅助窗口进行中，请先完成或取消。".into();
             return;
         }
-        if self.search_input.trim().is_empty() || self.search_input.trim().chars().count() > 200
-            || (!self.search_all && self.platform != Platform::Douyin) {
+        if self.search_input.trim().is_empty()
+            || self.search_input.trim().chars().count() > 200
+            || (!self.search_all && self.platform != Platform::Douyin)
+        {
             self.set_status("请在全部平台或抖音输入 1–200 字搜索词。", true);
             return;
         }
         self.cancel_search();
-        let query = crate::search::SearchQuery::new(&self.search_input, &self.search_game, &self.search_identity, &self.search_alias);
-        if self.search_page_query.as_ref().is_none_or(|(previous, all, scope)| {
-            previous != &query || *all != self.search_all || (!all && *scope != self.platform)
-        }) {
+        let query = crate::search::SearchQuery::new(
+            &self.search_input,
+            &self.search_game,
+            &self.search_identity,
+            &self.search_alias,
+        );
+        if self
+            .search_page_query
+            .as_ref()
+            .is_none_or(|(previous, all, scope)| {
+                previous != &query || *all != self.search_all || (!all && *scope != self.platform)
+            })
+        {
             self.search_results.clear();
             self.search_outcomes.clear();
             self.search_next_pages.clear();
