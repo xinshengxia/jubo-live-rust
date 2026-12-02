@@ -40,16 +40,14 @@
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
-/// Longest accepted bracketed emoticon code, in characters (the platform's
-/// longest observed code is seven, so this is generous but bounded).
-pub const MAX_EMOTICON_CODE_CHARS: usize = 24;
+pub const MAX_EMOTICON_CODE_CHARS: usize = 64;
 pub const MAX_EMOTICONS: usize = 1024;
 pub const MAX_EMOTICON_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 2048;
-const MAX_UNKNOWN_CODES: usize = 200;
+const MAX_MIRRORS: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Platform-provided event text
@@ -301,9 +299,8 @@ pub fn image_within_limits(bytes: &[u8]) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmoticonDictionary {
     by_code: BTreeMap<String, String>,
-    /// Count-only diagnostics stay local; they are never sent between threads.
-    #[serde(skip)]
-    unknown: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mirrors: BTreeMap<String, Vec<String>>,
 }
 
 impl EmoticonDictionary {
@@ -318,45 +315,68 @@ impl EmoticonDictionary {
     }
     pub fn clear(&mut self) {
         self.by_code.clear();
-        self.unknown.clear();
-    }
-    /// Codes the platform did not provide. Bounded so a hostile room cannot
-    /// grow memory, and useful to answer "why is this bracketed code not an
-    /// image".
-    pub fn unknown_codes(&self) -> &BTreeSet<String> {
-        &self.unknown
+        self.mirrors.clear();
     }
 
     /// Adds one code. The brackets are optional and normalised; a code or URL
     /// that is empty, oversized or contains control characters is rejected.
     pub fn add(&mut self, code: &str, url: &str) -> bool {
-        if self.by_code.len() >= MAX_EMOTICONS {
+        self.add_urls(code, [url])
+    }
+
+    pub(crate) fn add_urls<'a>(
+        &mut self,
+        code: &str,
+        urls: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let Some(code) = normalize_code(code) else {
             return false;
-        }
-        let code = code.trim();
-        if code.is_empty() || url.is_empty() || url.len() > 2048 {
-            return false;
-        }
-        if url.chars().any(char::is_control) {
-            return false;
-        }
-        let mut normalized = if code.starts_with('[') {
-            code.to_owned()
-        } else {
-            format!("[{code}")
         };
-        if !normalized.ends_with(']') {
-            normalized.push(']');
-        }
-        if normalized.chars().count() > MAX_EMOTICON_CODE_CHARS + 2 {
+        if self.by_code.len() >= MAX_EMOTICONS && !self.by_code.contains_key(code.as_ref()) {
             return false;
         }
-        self.by_code.insert(normalized, url.to_owned());
+        let mut approved = Vec::new();
+        for url in urls {
+            if url.len() > 2048 || url.chars().any(char::is_control) {
+                continue;
+            }
+            let url = url.trim();
+            let address = if url.starts_with("//") {
+                Cow::Owned(format!("https:{url}"))
+            } else {
+                Cow::Borrowed(url)
+            };
+            if crate::images::approved_url(&address).is_ok() && !approved.contains(&address) {
+                approved.push(address);
+                if approved.len() == MAX_MIRRORS {
+                    break;
+                }
+            }
+        }
+        let mut urls = approved.into_iter();
+        let Some(url) = urls.next() else {
+            return false;
+        };
+        let mirrors: Vec<_> = urls.map(Cow::into_owned).collect();
+        if mirrors.is_empty() {
+            self.mirrors.remove(code.as_ref());
+        } else {
+            self.mirrors.insert(code.to_string(), mirrors);
+        }
+        self.by_code.insert(code.into_owned(), url.into_owned());
         true
     }
 
     pub fn get(&self, code: &str) -> Option<&str> {
-        self.by_code.get(code).map(String::as_str)
+        let code = normalize_code(code)?;
+        self.by_code.get(code.as_ref()).map(String::as_str)
+    }
+
+    /// Additional approved CDN addresses in the platform's preferred order.
+    pub(crate) fn mirrors(&self, code: &str) -> &[String] {
+        normalize_code(code)
+            .and_then(|code| self.mirrors.get(code.as_ref()))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -365,68 +385,58 @@ impl EmoticonDictionary {
             .map(|(code, url)| (code.as_str(), url.as_str()))
     }
 
-    fn note_unknown(&mut self, code: &str) {
-        if self.by_code.is_empty() || self.unknown.len() >= MAX_UNKNOWN_CODES {
-            return;
-        }
-        self.unknown.insert(code.to_owned());
-    }
-
     /// Matches a bracketed code starting at the byte index pointed at by start,
     /// which must be an opening bracket. Returns the URL and the byte index
     /// just after the closing bracket.
     pub fn try_match_at(&self, text: &str, start: usize) -> Option<(String, usize)> {
-        let code = self.code_at(text, start)?;
-        let url = self.by_code.get(&code)?;
-        Some((url.clone(), start + code.len()))
-    }
-
-    fn code_at(&self, text: &str, start: usize) -> Option<String> {
-        if text.as_bytes().get(start) != Some(&b'[') {
+        let mut chars = text.get(start..)?.char_indices();
+        if !is_opening(chars.next()?.1) {
             return None;
         }
-        let rest = text.get(start + 1..)?;
-        let mut length = 0;
-        for (index, ch) in rest.char_indices() {
-            if ch == ']' {
-                return text.get(start..start + 1 + index + 1).map(str::to_owned);
+        for (length, (offset, ch)) in chars.take(MAX_EMOTICON_CODE_CHARS + 1).enumerate() {
+            if is_closing(ch) {
+                let end = start + offset + ch.len_utf8();
+                return self.get(&text[start..end]).map(|url| (url.to_owned(), end));
             }
-            length += 1;
-            if length > MAX_EMOTICON_CODE_CHARS {
+            if is_opening(ch) || length == MAX_EMOTICON_CODE_CHARS {
                 return None;
             }
-        }
-        None
-    }
-
-    fn match_chars(&mut self, chars: &[char], start: usize) -> Option<(String, usize)> {
-        if chars.get(start) != Some(&'[') {
-            return None;
-        }
-        let mut code = String::from('[');
-        for index in start + 1..chars.len() {
-            let ch = chars[index];
-            if ch == ']' {
-                code.push(']');
-                return match self.by_code.get(&code) {
-                    Some(url) => Some((url.clone(), index + 1)),
-                    None => {
-                        self.note_unknown(&code);
-                        None
-                    }
-                };
-            }
-            if code.chars().count() > MAX_EMOTICON_CODE_CHARS + 1 {
-                return None;
-            }
-            code.push(ch);
         }
         None
     }
 }
 
-fn approved_emoticon_url(url: &str) -> bool {
-    crate::images::approved_url(url).is_ok()
+fn is_opening(ch: char) -> bool {
+    matches!(ch, '[' | '［')
+}
+
+fn is_closing(ch: char) -> bool {
+    matches!(ch, ']' | '］')
+}
+
+fn normalize_code(raw: &str) -> Option<Cow<'_, str>> {
+    let raw = raw.trim();
+    let first = raw.chars().next()?;
+    let last = raw.chars().next_back()?;
+    let code = if raw.len() > first.len_utf8() && is_opening(first) && is_closing(last) {
+        &raw[first.len_utf8()..raw.len() - last.len_utf8()]
+    } else {
+        raw
+    };
+    let name = code.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_EMOTICON_CODE_CHARS
+        || name
+            .chars()
+            .any(|ch| is_opening(ch) || is_closing(ch) || ch.is_control())
+    {
+        return None;
+    }
+    if first == '[' && last == ']' && code == name {
+        Some(Cow::Borrowed(raw))
+    } else {
+        Some(Cow::Owned(format!("[{name}]")))
+    }
 }
 
 /// Parses the B站 room emoticon response
@@ -455,9 +465,7 @@ pub fn parse_bili_emoticons(json: &str) -> Result<EmoticonDictionary> {
             for item in items.iter().take(MAX_EMOTICONS) {
                 let code = item["emoji"].as_str().unwrap_or("");
                 let url = item["url"].as_str().unwrap_or("");
-                if approved_emoticon_url(url) {
-                    dictionary.add(code, url);
-                }
+                dictionary.add(code, url);
             }
         }
     }
@@ -484,13 +492,7 @@ pub fn parse_douyin_emoticons(json: &str) -> Result<EmoticonDictionary> {
             let Some(urls) = item["emoji_url"]["url_list"].as_array() else {
                 continue;
             };
-            if let Some(url) = urls
-                .iter()
-                .filter_map(|url| url.as_str())
-                .find(|url| approved_emoticon_url(url))
-            {
-                dictionary.add(code, url);
-            }
+            dictionary.add_urls(code, urls.iter().filter_map(|url| url.as_str()));
         }
     }
     Ok(dictionary)
@@ -886,18 +888,19 @@ pub fn split_text_segments(
     let mut segments = Vec::new();
     let mut buffer = String::new();
     let mut index = 0;
-    let mut dictionary = dictionary.cloned();
+    let mut offset = 0;
     while index < chars.len() {
         let ch = chars[index];
-        if ch == '[' {
-            if let Some(dict) = dictionary.as_mut() {
-                if let Some((url, end)) = dict.match_chars(&chars, index) {
+        if is_opening(ch) {
+            if let Some(dict) = dictionary {
+                if let Some((url, end)) = dict.try_match_at(text, offset) {
                     if !buffer.is_empty() {
                         segments.push(TextSegment::Text(std::mem::take(&mut buffer)));
                     }
-                    let code: String = chars[index..end].iter().collect();
+                    let code = text[offset..end].to_owned();
                     segments.push(TextSegment::Emoticon { code, url });
-                    index = end;
+                    index += text[offset..end].chars().count();
+                    offset = end;
                     continue;
                 }
             }
@@ -909,6 +912,10 @@ pub fn split_text_segments(
                         segments.push(TextSegment::Text(std::mem::take(&mut buffer)));
                     }
                     segments.push(TextSegment::EmojiCell { x, y });
+                    offset += chars[index..end]
+                        .iter()
+                        .map(|ch| ch.len_utf8())
+                        .sum::<usize>();
                     index = end;
                     continue;
                 }
@@ -916,6 +923,7 @@ pub fn split_text_segments(
                     if EmojiManifest::is_skin_tone(ch as u32) {
                         // Skin-tone modifier: consumed without emitting a cell.
                         index += 1;
+                        offset += ch.len_utf8();
                         continue;
                     }
                     // Not an emoji after all: fall through and keep the text.
@@ -924,6 +932,7 @@ pub fn split_text_segments(
             }
         }
         buffer.push(ch);
+        offset += ch.len_utf8();
         index += 1;
     }
     if !buffer.is_empty() {
@@ -1024,7 +1033,10 @@ mod tests {
         assert!(!dictionary.add("", "https://i0.hdslb.com/x.png"));
         assert!(!dictionary.add("x", ""));
         assert!(!dictionary.add("x", "https://i0.hdslb.com/bad\n.png"));
-        assert!(!dictionary.add(&"x".repeat(64), "https://i0.hdslb.com/x.png"));
+        assert!(!dictionary.add(
+            &"x".repeat(MAX_EMOTICON_CODE_CHARS + 1),
+            "https://i0.hdslb.com/x.png"
+        ));
         assert_eq!(
             dictionary.try_match_at("hi[cat]there", 2).unwrap(),
             ("https://i0.hdslb.com/cat.png".to_string(), 7)
@@ -1165,19 +1177,47 @@ mod tests {
     }
 
     #[test]
-    fn unknown_emoticon_codes_are_recorded_once_and_bounded() {
-        let mut dictionary = EmoticonDictionary::new();
-        dictionary.add("known", "https://i0.hdslb.com/known.png");
-        let chars: Vec<char> = "[missing]".chars().collect();
-        assert!(dictionary.match_chars(&chars, 0).is_none());
-        assert_eq!(dictionary.unknown_codes().len(), 1);
-        assert!(dictionary.match_chars(&chars, 0).is_none());
-        assert_eq!(dictionary.unknown_codes().len(), 1);
-        for index in 0..MAX_UNKNOWN_CODES + 10 {
-            let code: Vec<char> = format!("[x{index}]").chars().collect();
-            dictionary.match_chars(&code, 0);
+    fn four_platforms_render_registered_full_width_codes_and_preserve_other_text() {
+        let bili = parse_bili_emoticons(
+            r#"{"code":0,"data":{"packages":[{"emoticons":[{"emoji":"[合成笑]","url":"//i0.hdslb.com/synthetic.png"}]}]}}"#,
+        )
+        .unwrap();
+        let douyin = parse_douyin_emoticons(
+            r#"{"emoji_list":[{"display_name":"[合成抖音]","emoji_url":{"url_list":["invalid","//p3.douyinpic.com/synthetic.webp","https://p9.douyinpic.com/synthetic.webp"]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bili.get("[合成笑]"),
+            Some("https://i0.hdslb.com/synthetic.png")
+        );
+        assert_eq!(
+            douyin.get("[合成抖音]"),
+            Some("https://p3.douyinpic.com/synthetic.webp")
+        );
+        assert_eq!(
+            douyin.mirrors("［ 合成抖音 ］"),
+            ["https://p9.douyinpic.com/synthetic.webp"]
+        );
+        for (dictionary, name) in [
+            (bili, "合成笑"),
+            (crate::danmaku_huya::emoticon_dictionary(), "笑哭"),
+            (crate::danmaku_douyu_emoticons::dictionary(), "顽皮"),
+            (douyin, "合成抖音"),
+        ] {
+            let code = format!("［ {name} ］");
+            let text = format!("前🎉{code}后［合成未知代码］");
+            assert_eq!(
+                split_text_segments(&text, Some(&dictionary), None),
+                [
+                    TextSegment::Text("前🎉".into()),
+                    TextSegment::Emoticon {
+                        url: dictionary.get(name).unwrap().to_owned(),
+                        code
+                    },
+                    TextSegment::Text("后［合成未知代码］".into()),
+                ]
+            );
         }
-        assert_eq!(dictionary.unknown_codes().len(), MAX_UNKNOWN_CODES);
     }
 }
 

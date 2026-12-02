@@ -46,6 +46,9 @@ $requiredEntries = @(
     'assets/player-styles/mpv/script-opts/thumbfast.conf',
     'docs/player-styles.md',
     'assets/player-styles/Prepare-PotPlayer.ps1',
+    'assets/player-styles/fluent-glass/tools/Merge-PotPlayerSkin.ps1',
+    'assets/player-styles/fluent-glass/overlay/FluentMain.xml',
+    'assets/player-styles/fluent-glass/overlay/NativeAtlasOverlay.png',
     'assets/emoji-sheet.png',
     'assets/emoji-sheet.txt'
 )
@@ -85,7 +88,7 @@ foreach ($row in Get-Content -LiteralPath (Join-Path $packagePath 'assets/player
     $hash, $name = $row -split '  ', 2
     $entry = 'assets/player-styles/fluent-glass/' + $name
     if (-not $expected.Contains($entry) -or (Get-FileHash -LiteralPath (Join-Path $packagePath $entry)).Hash -ne $hash) {
-        throw ('Missing or modified skin generator file: ' + $entry)
+        throw ('Missing or modified skin resource: ' + $entry)
     }
 }
 if (-not @($expected | Where-Object { $_ -match '^assets/fonts/[^/]+\.ttf$' }).Count) { throw 'Embedded font file is missing from preview' }

@@ -2181,13 +2181,6 @@ fn load_local_emoticons(path: &Path) -> Option<crate::danmaku::rich::EmoticonDic
         })
 }
 
-/// The painter replaces its dictionary snapshot only when the receiver publishes
-/// a new cache generation. Comparing generations (instead of "is the current
-/// dictionary empty?") also refreshes after switching rooms or platforms.
-fn emoticons_refresh_due(current_version: u64, cache_version: u64) -> bool {
-    cache_version != current_version
-}
-
 struct ActiveLiveEvent {
     event: LiveEvent,
     created: f64,
@@ -2692,17 +2685,10 @@ impl Overlay {
     }
 
     fn drain_events(&mut self, now: f64) {
-        // The receiver thread shares the room emoticon dictionary through the
-        // process cache. It bumps the cache generation each time it publishes a
-        // dictionary, so this painter picks up the first snapshot *and* later
-        // replacements (another room or another platform) instead of freezing
-        // the first one forever.
-        let cache_version = danmaku::cached_emoticons_version();
-        if emoticons_refresh_due(self.emoticons_version, cache_version) {
-            if let Some(dictionary) = danmaku::cached_emoticons() {
-                self.emoticons = dictionary;
-                self.emoticons_version = cache_version;
-            }
+        if let Some((version, dictionary)) = self.receiver.emoticons_after(self.emoticons_version) {
+            self.emoticons = dictionary;
+            self.emoticons_version = version;
+            self.reflow_pending = true;
         }
         // Both a count and a time budget prevent bursts from monopolizing a frame.
         let deadline = Instant::now() + Duration::from_millis(2);
@@ -4270,7 +4256,7 @@ fn request_image_texture(
     loader: &crate::images::ImageLoader,
     url: &str,
 ) -> Option<egui::TextureHandle> {
-    request_image_texture_masked(painter, textures, loader, url, false)
+    request_image_texture_masked(painter, textures, loader, url, &[], false)
 }
 
 /// Circular avatar variant used by paid-message cards: the alpha channel is
@@ -4282,7 +4268,7 @@ fn request_image_texture_round(
     loader: &crate::images::ImageLoader,
     url: &str,
 ) -> Option<egui::TextureHandle> {
-    request_image_texture_masked(painter, textures, loader, url, true)
+    request_image_texture_masked(painter, textures, loader, url, &[], true)
 }
 
 fn request_image_texture_masked(
@@ -4290,6 +4276,7 @@ fn request_image_texture_masked(
     textures: &mut std::collections::BTreeMap<String, egui::TextureHandle>,
     loader: &crate::images::ImageLoader,
     url: &str,
+    mirrors: &[String],
     round: bool,
 ) -> Option<egui::TextureHandle> {
     let key = if round {
@@ -4301,7 +4288,7 @@ fn request_image_texture_masked(
         return Some(texture.clone());
     }
     let ctx = painter.ctx().clone();
-    let image = loader.request(url, move || ctx.request_repaint())?;
+    let image = loader.request_with_mirrors(url, mirrors, move || ctx.request_repaint())?;
     if textures.len() >= 96 {
         if let Some(oldest) = textures.keys().next().cloned() {
             textures.remove(&oldest);
@@ -4446,7 +4433,10 @@ fn paint_label_segments(
                 cursor += cell;
             }
             TextSegment::Emoticon { code, url } => {
-                if let Some(texture) = request_image_texture(painter, textures, loader, &url) {
+                let mirrors = dictionary.map_or(&[][..], |dictionary| dictionary.mirrors(&code));
+                if let Some(texture) =
+                    request_image_texture_masked(painter, textures, loader, &url, mirrors, false)
+                {
                     let (_, height) = emoticon_size(font.size, options.emote_size, 0, 0);
                     let width = (height * texture.aspect_ratio()).min(font.size * 6.0);
                     let top = position.y + (font.size - height) / 2.0;
@@ -6552,16 +6542,6 @@ mod tests {
             ),
             "{segments:?}"
         );
-    }
-
-    #[test]
-    fn dictionary_cache_generation_changes_trigger_a_painter_refresh() {
-        // The first snapshot and every later room/platform replacement arrive
-        // as a new cache generation; only then does the painter swap.
-        assert!(!emoticons_refresh_due(0, 0));
-        assert!(emoticons_refresh_due(0, 1));
-        assert!(emoticons_refresh_due(2, 3));
-        assert!(!emoticons_refresh_due(3, 3));
     }
 
     #[test]

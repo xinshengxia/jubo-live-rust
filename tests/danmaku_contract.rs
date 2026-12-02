@@ -280,11 +280,14 @@ fn emoticon_dictionary_cache_keeps_the_last_working_snapshot() {
     let payload = r#"{"code":0,"data":{"packages":[{"emoticons":[
         {"emoji":"[合成笑]","url":"https://i0.hdslb.com/bfs/live/synthetic.png"}]}]}}"#;
     let dictionary = parse_bili_emoticons(payload).unwrap();
-    cache_emoticons(dictionary);
-    assert_eq!(cached_emoticons().map(|value| value.len()), Some(1));
+    let (sender, receiver) = bounded_channel(1);
+    sender.cache_emoticons(dictionary);
+    let (version, snapshot) = receiver.emoticons_after(0).unwrap();
+    assert_eq!(snapshot.len(), 1);
     // An empty update must not erase a working dictionary.
-    cache_emoticons(EmoticonDictionary::new());
-    assert!(cached_emoticons().is_some());
+    sender.cache_emoticons(EmoticonDictionary::new());
+    assert!(receiver.emoticons_after(version).is_none());
+    assert_eq!(receiver.emoticons_after(0), Some((version, snapshot)));
 }
 
 #[test]

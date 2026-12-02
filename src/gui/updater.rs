@@ -341,7 +341,7 @@ impl Updater {
                     ui.add_space(8.0);
                     ui.strong("离线安装包");
                     ui.label("从 Rust 版同一次发布的附件下载两个文件，也可从另一台电脑拷来。");
-                    ui.label("先选以 win-x64-lite.zip 结尾的安装包（无需解压），再选签名清单 channel.json。");
+                    ui.label("先选以 win-x64-lite.zip 结尾的安装包（无需解压），再选同次发布的签名清单。");
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -354,7 +354,7 @@ impl Updater {
                             )
                             && let Some(catalog) = open_file_name(
                                 &build_filter(&[("签名清单", "*.json")]),
-                                "第 2 步，共 2 步 · 选择同一版本的 channel.json",
+                                "第 2 步，共 2 步 · 选择同一版本的签名清单",
                                 zip.parent(),
                             )
                         {

@@ -4,12 +4,20 @@
     [string]$KeyFile,
     [switch]$Initialize,
     [switch]$CheckKey,
+    [switch]$Legacy,
     [ValidateRange(1,180)][int]$ValidityDays = 90
 )
 $ErrorActionPreference='Stop'
+$useLegacy=$Legacy -or $Product -eq 'cs'
+if($Initialize -and ($CheckKey -or $useLegacy)){
+    throw 'Only a new v2 channel key can be initialized. The legacy channel requires the original key.'
+}
 if(!$KeyFile){
-    $fileName=if($Product -eq 'rust'){'channel-key-v2.dpapi'}else{'channel-key.dpapi'}
+    $fileName=if($useLegacy){'channel-key.dpapi'}else{'channel-key-v2.dpapi'}
     $KeyFile=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('JuboLivePublisher/'+$fileName)
+}
+if(!$Initialize -and ![IO.File]::Exists($KeyFile)){
+    throw 'The protected signing key is unavailable. Restore the original key for this channel.'
 }
 Add-Type -AssemblyName System.Security
 $entropy=[Text.Encoding]::UTF8.GetBytes('JuboLive.UpdateChannel.SigningKey.v1')
@@ -17,7 +25,6 @@ $scope=[Security.Cryptography.DataProtectionScope]::CurrentUser
 $rsa=[Security.Cryptography.RSACryptoServiceProvider]::new(3072,[Security.Cryptography.CspParameters]::new(24))
 $rsa.PersistKeyInCsp=$false
 try {
-    if($Initialize -and $CheckKey){throw 'Choose either -Initialize or -CheckKey.'}
     if ($Initialize -and !(Test-Path -LiteralPath $KeyFile)) {
         $dir=Split-Path -Parent $KeyFile
         [IO.Directory]::CreateDirectory($dir)|Out-Null
@@ -33,19 +40,12 @@ try {
         [IO.File]::WriteAllText($Output,$rsa.ToXmlString($false),[Text.UTF8Encoding]::new($false))
         return
     }
-    if($CheckKey -or $Product -eq 'rust'){
-        $keyDirectory=Join-Path (Split-Path -Parent $PSScriptRoot) 'assets/updater'
-        $publicKey=$rsa.ToXmlString($false)
-        $matchingKey=$false
-        $trustedKeys=@('channel-key.xml','channel-next-key.xml')
-        if($Product -eq 'rust' -and !$CheckKey -and [version]$Version -ge [version]'1.1.9'){$trustedKeys=@('channel-next-key.xml')}
-        foreach($name in $trustedKeys){
-            $path=Join-Path $keyDirectory $name
-            if([IO.File]::Exists($path) -and $publicKey -ceq ([IO.File]::ReadAllText($path)).Trim()){$matchingKey=$true;break}
-        }
-        if(!$matchingKey){throw 'The signing key does not match a published public key.'}
+    $keyName=if($useLegacy){'channel-key.xml'}else{'channel-next-key.xml'}
+    $keyPath=Join-Path (Split-Path -Parent $PSScriptRoot) ('assets/updater/'+$keyName)
+    if($rsa.ToXmlString($false) -cne ([IO.File]::ReadAllText($keyPath)).Trim()){
+        throw 'The signing key does not match the client trust anchor for this channel.'
     }
-    if($CheckKey){Write-Output 'The existing signing key matches a published public key.';return}
+    if($CheckKey){Write-Output 'The signing key matches the client trust anchor for this channel.';return}
     if ($Version -notmatch '^\d+\.\d+\.\d+$') {throw 'Expected a stable release version'}
     $names=if($Product -eq 'cs'){@("jubo-live-$Version-win-x64-full.zip","jubo-live-$Version-win-x64-lite.zip")}else{@("jubo-live-rust-$Version-win-x64-lite.zip")}
     $assets=@(foreach($name in $names){
@@ -70,7 +70,7 @@ try {
         [ordered]@{name=$name;sha256=$digest;size=$file.Length}
     })
     $record=[ordered]@{schema=1;product=$Product;version=$Version;assets=$assets}
-    if($Product -eq 'rust'){
+    if(!$useLegacy){
         $clock=[DateTimeOffset]::UtcNow
         $record.sequence=$clock.ToUnixTimeMilliseconds()
         $record.issuedAt=$clock.ToString('o')

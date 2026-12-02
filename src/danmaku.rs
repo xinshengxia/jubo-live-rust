@@ -21,7 +21,7 @@ use std::{
     net::{IpAddr, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
     },
     thread,
@@ -213,6 +213,7 @@ struct EventQueueState {
 struct EventQueue {
     state: Mutex<EventQueueState>,
     wake: Condvar,
+    emoticons: Mutex<(u64, rich::EmoticonDictionary)>,
 }
 pub struct EventSender(Arc<EventQueue>);
 pub struct EventReceiver(Arc<EventQueue>);
@@ -252,6 +253,16 @@ fn event_priority(event: &DanmakuEvent) -> u8 {
     }
 }
 impl EventSender {
+    /// Publish the current room's dictionary to its own receiver.
+    pub fn cache_emoticons(&self, dictionary: rich::EmoticonDictionary) {
+        if dictionary.is_empty() {
+            return;
+        }
+        if let Ok(mut current) = self.0.emoticons.lock() {
+            *current = (current.0.wrapping_add(1), dictionary);
+        }
+    }
+
     pub fn try_send(
         &self,
         event: DanmakuEvent,
@@ -307,6 +318,12 @@ impl EventSender {
     }
 }
 impl EventReceiver {
+    /// Clone the snapshot only after a new nonempty dictionary is published.
+    pub fn emoticons_after(&self, version: u64) -> Option<(u64, rich::EmoticonDictionary)> {
+        let current = self.0.emoticons.lock().ok()?;
+        (current.0 != version).then(|| current.clone())
+    }
+
     pub fn try_recv(&self) -> std::result::Result<DanmakuEvent, mpsc::TryRecvError> {
         let mut state = self
             .0
@@ -362,6 +379,7 @@ impl EventReceiver {
 }
 pub fn bounded_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let shared = Arc::new(EventQueue {
+        emoticons: Mutex::default(),
         state: Mutex::new(EventQueueState {
             queue: VecDeque::new(),
             latest_status: None,
@@ -1383,12 +1401,13 @@ fn connect_inner(
             // handshake. A failed spawn is ignored for the same reason.
             let emoticon_source = source.clone();
             let emoticon_cancel = cancellation.clone();
+            let emoticon_sender = sender.clone();
             let _ = thread::Builder::new()
                 .name("douyin-emoticons".into())
                 .spawn(move || {
                     if let Some(dictionary) = fetch_douyin_emoticons(emoticon_source.as_deref()) {
                         if !emoticon_cancel.is_cancelled() {
-                            cache_emoticons(dictionary);
+                            emoticon_sender.cache_emoticons(dictionary);
                         }
                     }
                 });
@@ -1401,7 +1420,7 @@ fn connect_inner(
         }
         Platform::Douyu => {
             if !cancellation.is_cancelled() {
-                cache_emoticons(crate::danmaku_douyu_emoticons::dictionary());
+                sender.cache_emoticons(crate::danmaku_douyu_emoticons::dictionary());
             }
         }
         Platform::Bili => {}
@@ -1662,12 +1681,13 @@ fn bili_once(
     // room-emoticon request must never delay or break the danmaku handshake.
     let emoticon_source = active_source.clone();
     let emoticon_cancel = cancel.clone();
+    let emoticon_sender = sender.clone();
     let _ = thread::Builder::new()
         .name("bili-emoticons".into())
         .spawn(move || {
             if let Some(dictionary) = fetch_bili_emoticons(emoticon_source.as_deref(), room) {
                 if !emoticon_cancel.is_cancelled() {
-                    cache_emoticons(dictionary);
+                    emoticon_sender.cache_emoticons(dictionary);
                 }
             }
         });
@@ -1718,38 +1738,6 @@ fn bili_once(
     }
     let _ = socket.close(None);
     Ok(())
-}
-
-/// The overlay runs as its own process: its receiver thread and painter share
-/// this bounded snapshot instead of widening the public event channel (the CLI
-/// probe matches every event variant exhaustively). The dictionary is a
-/// best-effort supplement; a failed fetch keeps the previous snapshot.
-static EMOTICON_CACHE: Mutex<Option<rich::EmoticonDictionary>> = Mutex::new(None);
-/// Generation of the snapshot above. Bumped exactly once per stored
-/// dictionary so the overlay repaints when the first (or a replacement)
-/// dictionary arrives, without cloning the dictionary every frame.
-static EMOTICON_CACHE_VERSION: AtomicU64 = AtomicU64::new(0);
-
-/// Latest room emoticon dictionary received by this process, if any.
-pub fn cached_emoticons() -> Option<rich::EmoticonDictionary> {
-    EMOTICON_CACHE.lock().ok().and_then(|guard| guard.clone())
-}
-
-/// Generation of the cached dictionary; `0` while nothing was published.
-pub fn cached_emoticons_version() -> u64 {
-    EMOTICON_CACHE_VERSION.load(Ordering::Acquire)
-}
-
-/// Replaces the snapshot; an empty dictionary never erases a working one, and
-/// only an actual store bumps `cached_emoticons_version`.
-pub fn cache_emoticons(dictionary: rich::EmoticonDictionary) {
-    if dictionary.is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = EMOTICON_CACHE.lock() {
-        *guard = Some(dictionary);
-        EMOTICON_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
-    }
 }
 
 /// Detailed GetEmoticons request used by the real acceptance test. Every step
@@ -2651,27 +2639,41 @@ impl LaneScheduler {
 mod tests {
     use super::*;
 
-    /// The process cache is shared with the overlay painter, so the generation
-    /// must move exactly once per stored dictionary and never for an empty one.
-    /// This module is the only writer in the lib test binary.
     #[test]
-    fn emoticon_cache_version_tracks_stored_dictionaries() {
-        let start = cached_emoticons_version();
+    fn emoticon_snapshots_are_isolated_by_connection_and_replaced_by_generation() {
+        let (sender, receiver) = bounded_channel(4);
+        let (other_sender, other_receiver) = bounded_channel(4);
         let mut dictionary = rich::EmoticonDictionary::new();
         assert!(dictionary.add("[微笑]", "https://p3.douyinpic.com/a.webp"));
-        cache_emoticons(dictionary);
-        assert_eq!(cached_emoticons_version(), start + 1);
-        let cached = cached_emoticons().expect("cached dictionary");
+        sender.cache_emoticons(dictionary);
+        let (version, cached) = receiver.emoticons_after(0).expect("cached dictionary");
+        assert_eq!(version, 1);
         assert_eq!(
             cached.get("[微笑]"),
             Some("https://p3.douyinpic.com/a.webp")
         );
-
-        // An empty dictionary must neither erase the working snapshot nor bump
-        // the generation.
-        cache_emoticons(rich::EmoticonDictionary::new());
-        assert_eq!(cached_emoticons_version(), start + 1);
-        assert_eq!(cached_emoticons().expect("still cached").len(), 1);
+        assert!(other_receiver.emoticons_after(0).is_none());
+        sender.cache_emoticons(rich::EmoticonDictionary::new());
+        other_sender.cache_emoticons(crate::danmaku_huya::emoticon_dictionary());
+        assert!(receiver.emoticons_after(version).is_none());
+        assert_eq!(receiver.emoticons_after(0).unwrap().1, cached);
+        assert!(
+            other_receiver
+                .emoticons_after(0)
+                .unwrap()
+                .1
+                .get("[笑哭]")
+                .is_some()
+        );
+        let mut replacement = rich::EmoticonDictionary::new();
+        assert!(replacement.add("[微笑]", "https://p9.douyinpic.com/b.webp"));
+        sender.cache_emoticons(replacement);
+        let (new_version, updated) = receiver.emoticons_after(version).unwrap();
+        assert_eq!(new_version, version + 1);
+        assert_eq!(
+            updated.get("[微笑]"),
+            Some("https://p9.douyinpic.com/b.webp")
+        );
     }
 
     fn chat(text: &str) -> DanmakuEvent {

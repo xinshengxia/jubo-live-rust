@@ -171,7 +171,8 @@ pub fn emoticon_dictionary() -> crate::danmaku::rich::EmoticonDictionary {
         );
     }
     for (name, url) in EMOTICON_OVERRIDES {
-        dictionary.add(name, url);
+        let previous = dictionary.get(name).map(str::to_owned);
+        dictionary.add_urls(name, std::iter::once(*url).chain(previous.as_deref()));
     }
     dictionary
 }
@@ -1369,7 +1370,7 @@ pub fn connect(
     }
     // Publish before connecting: initial/early messages and reconnects share
     // the overlay's normal dictionary refresh path, with no HTTP dependency.
-    crate::danmaku::cache_emoticons(emoticon_dictionary());
+    sender.cache_emoticons(emoticon_dictionary());
     let mut failures = 0_u32;
     loop {
         if cancellation.is_cancelled() {

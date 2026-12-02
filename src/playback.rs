@@ -784,7 +784,7 @@ fn prepare_styled_potplayer(player: &Path) -> Result<PathBuf> {
     let script = package.join("Prepare-PotPlayer.ps1");
     ensure!(
         script.is_file(),
-        "缺少 Fluent Glass 生成器，请重新解压完整软件包"
+        "缺少 Fluent Glass 外观资源，请重新解压软件包"
     );
     let shell = PathBuf::from(std::env::var_os("SystemRoot").context("需要 Windows 版 PotPlayer")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -806,7 +806,10 @@ fn prepare_styled_potplayer(player: &Path) -> Result<PathBuf> {
         let error = String::from_utf8_lossy(&output.stderr);
         bail!(
             "Fluent Glass 准备失败：{}",
-            error.lines().next().unwrap_or("请检查播放器和 Python 环境")
+            error
+                .lines()
+                .next()
+                .unwrap_or("请检查 64 位 PotPlayer 及其默认皮肤")
         );
     }
     let runtime = PathBuf::from(String::from_utf8(output.stdout)?.trim());
