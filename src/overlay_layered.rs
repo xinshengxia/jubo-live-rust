@@ -755,13 +755,8 @@ pub(in crate::overlay) fn create(
         if renderer.is_null() {
             return Err(io::Error::other("overlay rendering window missing"));
         }
-        if !bitmap {
-            return Ok(Windows {
-                renderer: renderer as isize,
-                visible: renderer as isize,
-            });
-        }
         // eframe shows its window after its first paint, even if created hidden.
+        // Keep it offscreen until the follow thread can place it over the player.
         let style = GetWindowLongPtrW(renderer, -20);
         SetWindowLongPtrW(renderer, -20, (style | 0x0800_0080) & !0x40000);
         if SetWindowPos(
@@ -775,6 +770,12 @@ pub(in crate::overlay) fn create(
         ) == 0
         {
             return Err(io::Error::last_os_error());
+        }
+        if !bitmap {
+            return Ok(Windows {
+                renderer: renderer as isize,
+                visible: renderer as isize,
+            });
         }
         let name = wide("LiveHubDanmakuLayered");
         let instance = GetModuleHandleW(ptr::null());

@@ -5847,7 +5847,9 @@ mod native {
                     }
                 } // SHOWNOACTIVATE
                 shown = true;
-            } else if shown {
+            } else if shown || unsafe { IsWindowVisible(overlay) } != 0 {
+                // eframe may show its window after the first paint without the
+                // follow thread ever marking it as shown.
                 unsafe {
                     ShowWindowAsync(overlay, 0);
                 }
