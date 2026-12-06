@@ -8,8 +8,8 @@
 //!   * AlwaysOnTop=true: the overlay is HWND_TOPMOST and HideWhenNotForeground
 //!     decides whether it disappears while the player is not the foreground
 //!     window (the overlay itself / its tray menu counts as us);
-//!   * minimized or hidden player, missing/valid-less client area, or a dead
-//!     player process always hide it.
+//!   * minimized, hidden or DWM-cloaked player windows, invalid client areas,
+//!     and dead player processes always hide it.
 //!
 //! This module is deliberately free of Windows/egui types so the truth table is
 //! testable offline. The overlay follow thread feeds it plain values, then maps
@@ -104,6 +104,7 @@ pub struct PlayerWindowState {
     pub process_alive: bool,
     pub window_exists: bool,
     pub window_visible: bool,
+    pub window_uncloaked: bool,
     pub minimized: bool,
     /// Player window (or one of its owned popups) is the foreground window.
     pub foreground_player: bool,
@@ -117,6 +118,7 @@ impl Default for PlayerWindowState {
             process_alive: true,
             window_exists: true,
             window_visible: true,
+            window_uncloaked: true,
             minimized: false,
             foreground_player: false,
             foreground_overlay: false,
@@ -147,6 +149,7 @@ pub enum ZOrderAction {
 pub enum HideReason {
     ProcessExited,
     WindowMissing,
+    HiddenByCompositor,
     Minimized,
     InvalidClientArea,
     NotForeground,
@@ -191,7 +194,7 @@ impl OverlayWindowDecision {
 /// Decides visibility and stacking for one tick.
 ///
 /// Legacy semantics (danmaku-4-overlay.cs):
-/// 1. dead player process / missing or hidden window / minimized -> hidden;
+/// 1. dead player process / missing, cloaked, hidden or minimized window -> hidden;
 /// 2. invalid client area -> hidden;
 /// 3. AlwaysOnTop=false -> visible, glue above player, foreground irrelevant;
 /// 4. AlwaysOnTop=true -> topmost; hide only when HideWhenNotForeground is on
@@ -204,7 +207,13 @@ pub fn decide(
     if !player.process_alive {
         return OverlayWindowDecision::hidden(HideReason::ProcessExited);
     }
-    if !player.window_exists || !player.window_visible {
+    if !player.window_exists {
+        return OverlayWindowDecision::hidden(HideReason::WindowMissing);
+    }
+    if !player.window_uncloaked {
+        return OverlayWindowDecision::hidden(HideReason::HiddenByCompositor);
+    }
+    if !player.window_visible {
         return OverlayWindowDecision::hidden(HideReason::WindowMissing);
     }
     if player.minimized {

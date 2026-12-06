@@ -92,6 +92,36 @@ fn topmost_mode_obeys_hide_when_not_foreground() {
 }
 
 #[test]
+fn cloaked_player_hides_overlay_until_the_player_desktop_returns() {
+    let mut state = player();
+    // WS_VISIBLE and foreground heuristics can still report eligible during
+    // a desktop switch. A diagnostic force-show also counts as foreground.
+    state.foreground_player = true;
+    state.foreground_overlay = true;
+    for policy in [
+        policy_default(),
+        WindowPolicy {
+            always_on_top: true,
+            hide_when_not_foreground: false,
+        },
+        WindowPolicy {
+            always_on_top: true,
+            hide_when_not_foreground: true,
+        },
+    ] {
+        state.window_uncloaked = false;
+        let hidden = decide(policy, &state, area());
+        assert_eq!(hidden.hide_reason, Some(HideReason::HiddenByCompositor));
+        assert!(!hidden.visible);
+        assert_eq!(hidden.area, None);
+        assert_eq!(hidden.z_order, ZOrderAction::None);
+
+        state.window_uncloaked = true;
+        assert!(decide(policy, &state, area()).visible);
+    }
+}
+
+#[test]
 fn hidden_reasons_cover_player_lifecycle() {
     let policy = policy_default();
 

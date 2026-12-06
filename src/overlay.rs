@@ -278,8 +278,8 @@ pub const ENV_SUPER_CHAT: &str = "LIVE_HUB_OVERLAY_SC";
 /// launch never sets them. The fixture path replaces the platform receiver with
 /// a bounded, synthetic event list (no network), and the force-show switch
 /// relaxes only the foreground-player requirement so a window can be inspected
-/// without stealing the user's foreground focus. Minimize, hidden-window,
-/// process-exit and client-area gates keep their production behaviour.
+/// without stealing the user's foreground focus. Cloaking, minimize, hidden-
+/// window, process-exit and client-area gates keep their production behaviour.
 pub const ENV_FIXTURE: &str = "LIVE_HUB_OVERLAY_FIXTURE";
 pub const ENV_DIAG_FORCE_SHOW: &str = "LIVE_HUB_OVERLAY_DIAG_FORCE_SHOW";
 /// Diagnostic stderr trace for acceptance runs; off by default.
@@ -4761,6 +4761,10 @@ mod native {
     use super::*;
     use crate::hotkeys::FixedOverlayAction;
     use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     type Hwnd = *mut c_void;
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -4795,7 +4799,6 @@ mod native {
         fn ClientToScreen(window: Hwnd, point: *mut Point) -> i32;
         fn GetForegroundWindow() -> Hwnd;
         fn IsIconic(window: Hwnd) -> i32;
-        fn IsWindow(window: Hwnd) -> i32;
         fn IsWindowVisible(window: Hwnd) -> i32;
         fn GetWindow(window: Hwnd, command: u32) -> Hwnd;
         fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
@@ -5210,6 +5213,7 @@ mod native {
                         // cannot show an old region after a failed submission has hidden it.
                         if let Some((overlay, player, area)) = layered::sc_input_target()
                             && IsWindowVisible(overlay) != 0
+                            && window_cloaked(player) == Some(false)
                             && client_area(overlay) == Some(area)
                             && client_area(player) == Some(area)
                         {
@@ -5265,7 +5269,10 @@ mod native {
         last_signature: &mut Option<u64>,
         bitmap: bool,
     ) {
-        SC_PLAYER_HWND.store(player as isize, AtomicOrdering::Release);
+        SC_PLAYER_HWND.store(
+            if visible { player as isize } else { 0 },
+            AtomicOrdering::Release,
+        );
         let window = SC_INPUT_HWND.load(AtomicOrdering::Acquire) as Hwnd;
         if window.is_null() {
             return;
@@ -5475,6 +5482,46 @@ mod native {
         }
         search.window
     }
+
+    // The shell cloaks windows on an inactive virtual desktop without clearing
+    // WS_VISIBLE. Query DWM independently of Win32 visibility and foreground.
+    fn window_cloaked(window: Hwnd) -> Option<bool> {
+        type DwmGetWindowAttribute = unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32;
+        static GET_ATTRIBUTE: OnceLock<Option<DwmGetWindowAttribute>> = OnceLock::new();
+        const DWMWA_CLOAKED: u32 = 14;
+        if window.is_null() {
+            return None;
+        }
+        let get_attribute = (*GET_ATTRIBUTE.get_or_init(|| {
+            // Load the system DLL once and keep its handle alive for the cached export.
+            let library = unsafe {
+                LoadLibraryExW(
+                    wide("dwmapi.dll").as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if library.is_null() {
+                return None;
+            }
+            let export =
+                unsafe { GetProcAddress(library, c"DwmGetWindowAttribute".as_ptr().cast()) }?;
+            // SAFETY: the named export has the documented DwmGetWindowAttribute signature.
+            Some(unsafe { std::mem::transmute::<_, DwmGetWindowAttribute>(export) })
+        }))?;
+        let mut flags = 0_u32;
+        // SAFETY: DWMWA_CLOAKED writes a DWORD bitmask to the supplied buffer.
+        let result = unsafe {
+            get_attribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut flags as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        (result >= 0).then_some(flags != 0)
+    }
+
     /// Client rect origin in virtual-screen coordinates: monitors left of the
     /// primary produce negative coordinates and SetWindowPos accepts them as-is.
     fn client_area(window: Hwnd) -> Option<ClientArea> {
@@ -5587,14 +5634,22 @@ mod native {
                     style_set = true;
                 }
             }
-            // A hidden player window is not a followable target: re-resolve it so
-            // the overlay hides and re-attaches when the player becomes visible.
-            let target_gone = target.is_null()
-                || unsafe { IsWindow(target) } == 0
-                || unsafe { IsWindowVisible(target) } == 0;
-            if target_gone {
+            // A cloaked window still belongs to this playback. Keep it attached
+            // across desktop switches, even when the shell also hides the HWND.
+            let mut target_pid = 0;
+            unsafe { GetWindowThreadProcessId(target, &mut target_pid) };
+            let mut cloaked = if target_pid == process.pid {
+                window_cloaked(target)
+            } else {
+                None
+            };
+            if target_pid != process.pid
+                || (cloaked != Some(true) && unsafe { IsWindowVisible(target) } == 0)
+            {
                 target = player_window(process.pid);
+                cloaked = window_cloaked(target);
             }
+            let window_uncloaked = cloaked == Some(false);
             if target.is_null() {
                 let missing = window_missing_since.get_or_insert_with(Instant::now);
                 if missing.elapsed() >= Duration::from_secs(30) {
@@ -5616,8 +5671,9 @@ mod native {
                 }
             };
             live_options = options;
-            let owns_hotkeys =
-                live_options.behavior.hotkeys_enabled && foreground_pid == process.pid;
+            let owns_hotkeys = live_options.behavior.hotkeys_enabled
+                && window_uncloaked
+                && foreground_pid == process.pid;
             if version != applied_hotkey_version || configured_active != owns_hotkeys {
                 applied_hotkey_version = version;
                 configured_active = owns_hotkeys;
@@ -5652,8 +5708,7 @@ mod native {
             // while they do not disturb any other application. For a key the
             // registration could not take over (another program owns it), the
             // asynchronous poll below keeps the action working as a fallback.
-            let fixed_active =
-                live_options.behavior.hotkeys_enabled && foreground_pid == process.pid;
+            let fixed_active = owns_hotkeys;
             if fixed_active != last_fixed_active
                 || (fixed_active && last_fixed_retry.elapsed() >= Duration::from_secs(2))
             {
@@ -5685,9 +5740,8 @@ mod native {
             } else {
                 client_area(target)
             };
-            // A terminal receiver error force-shows the overlay so the reason is
-            // visible even when the player is hidden or not foreground; the
-            // overlay still never activates.
+            // A terminal receiver error can ignore the foreground policy, but
+            // its message still belongs to this player's desktop.
             let force_visible = fatal_notice.is_some();
             // Legacy window policy: default mode shows the overlay whenever the
             // player window is visible (foreground irrelevant); AlwaysOnTop may
@@ -5699,6 +5753,7 @@ mod native {
                 process_alive: true,
                 window_exists: !target.is_null(),
                 window_visible: !target.is_null() && unsafe { IsWindowVisible(target) } != 0,
+                window_uncloaked,
                 minimized: !target.is_null() && unsafe { IsIconic(target) } != 0,
                 foreground_player: foreground_pid == process.pid,
                 foreground_overlay: diag_force_show || foreground_pid == std::process::id(),
@@ -5724,7 +5779,7 @@ mod native {
                 }
             }
             let previously_shown = shown;
-            let visible = force_visible || decision.visible;
+            let visible = window_uncloaked && (force_visible || decision.visible);
             if bitmap {
                 layered::follow_sc_target(overlay, target, area.filter(|_| visible));
             }
