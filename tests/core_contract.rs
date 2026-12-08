@@ -339,6 +339,20 @@ fn structured_and_legacy_history_imports_do_not_invent_dates_or_displace_recent_
     );
 }
 
+#[test]
+fn history_keeps_rfc3339_timestamps_written_by_older_versions() {
+    let older = r#"{"name":"Synthetic","target":{"platform":"bili","room":"42"},"played_at":"2026-10-31T02:10:00.123456Z"}"#;
+    let entry: live_hub_rust::core::HistoryEntry = serde_json::from_str(older).unwrap();
+    assert_eq!(
+        entry.played_at.unwrap().to_string(),
+        "2026-10-31T02:10:00.123456Z"
+    );
+    assert_eq!(
+        serde_json::to_value(entry).unwrap()["played_at"],
+        "2026-10-31T02:10:00.123456Z"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn failed_atomic_replacement_keeps_the_original_and_removes_temporary_files() {

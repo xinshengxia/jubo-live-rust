@@ -44,8 +44,8 @@ impl Launcher {
                     session.room_state.label(),
                     session
                         .started_at
-                        .with_timezone(&chrono::Local)
-                        .format("%m-%d %H:%M")
+                        .to_zoned_datetime(jiff::tz::TimeZone::system())
+                        .strftime("%m-%d %H:%M")
                 ));
                 if !session.room_note.is_empty() {
                     ui.label(RichText::new(&session.room_note).small().weak());

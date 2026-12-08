@@ -1627,7 +1627,7 @@ impl Launcher {
         }
         let favorites = self.snapshot.favorites.clone();
         let filter = crate::gui::file_dialog::build_filter(&[("收藏 JSON (*.json)", "*.json")]);
-        let default_name = crate::favorites_transfer::export_file_name(chrono::Local::now());
+        let default_name = crate::favorites_transfer::export_file_name(jiff::ZonedDateTime::now());
         let Some(path) =
             crate::gui::file_dialog::save_file_name(&filter, "导出收藏", &default_name, None)
         else {

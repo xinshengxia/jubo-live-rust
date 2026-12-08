@@ -5,8 +5,8 @@
 //! part of the import format.
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1015,7 +1015,7 @@ pub struct HistoryEntry {
     pub target: Target,
     /// Missing for imported entries whose original format has no full timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub played_at: Option<DateTime<Utc>>,
+    pub played_at: Option<Timestamp>,
     /// Preserve an incomplete legacy display time without inventing its year.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_time: Option<String>,
@@ -1252,7 +1252,7 @@ impl Store {
                 HistoryEntry {
                     name,
                     target,
-                    played_at: Some(Utc::now()),
+                    played_at: Some(Timestamp::now()),
                     legacy_time: None,
                 },
             );

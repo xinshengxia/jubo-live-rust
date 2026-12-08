@@ -4537,7 +4537,8 @@ impl eframe::App for Overlay {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         #[cfg(windows)]
         if native::layered::has_presenter() {
             BITMAP_SC_HITS.with(|hits| *hits.borrow_mut() = Some(InteractionState::default()));

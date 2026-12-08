@@ -1067,7 +1067,7 @@ impl<'a, 'h> TextInput<'a, 'h> {
             Vec2::new((inner_right - inner_left).max(10.0), row.max(16.0)),
         );
         let edit = egui::TextEdit::singleline(self.text)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .font(font)
             .text_color(palette.text)
             .hint_text(

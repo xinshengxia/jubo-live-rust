@@ -108,12 +108,12 @@ impl BadgeNote {
         response.clone().on_hover_ui(|ui| {
             ui.label(self.reason);
             if let Some((badge, time)) = self.last_confirmed
-                && let Some(at) = chrono::DateTime::from_timestamp(time as i64, 0)
+                && let Ok(at) = jiff::Timestamp::from_second(time as i64)
             {
-                let local = at.with_timezone(&chrono::Local);
+                let local = at.to_zoned_datetime(jiff::tz::TimeZone::system());
                 ui.label(format!(
                     "上次确认：{} {}",
-                    local.format("%m-%d %H:%M:%S"),
+                    local.strftime("%m-%d %H:%M:%S"),
                     badge.description()
                 ));
             }

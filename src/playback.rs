@@ -1357,11 +1357,7 @@ pub fn room_state_hint_text(platform: Platform, state: RoomState) -> String {
 fn utc_ticks() -> i64 {
     // .NET DateTime.UtcNow.Ticks: 100 ns units since 0001-01-01.
     const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
-    chrono::Utc::now()
-        .timestamp_nanos_opt()
-        .map_or(UNIX_EPOCH_TICKS, |nanos| {
-            UNIX_EPOCH_TICKS.saturating_add(nanos / 100)
-        })
+    UNIX_EPOCH_TICKS + (jiff::Timestamp::now().as_nanosecond() / 100) as i64
 }
 
 /// Turns the relay's cumulative forwarded-byte counter into a smoothed kbps

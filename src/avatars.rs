@@ -25,7 +25,7 @@
 
 use crate::core::Platform;
 pub use crate::platforms::AvatarFailure;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -133,7 +133,7 @@ pub struct AvatarFailureEvent {
     pub platform: Platform,
     pub room: String,
     pub failure: AvatarFailure,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 impl AvatarFailureEvent {
@@ -299,7 +299,7 @@ struct IndexEntry {
     url: String,
     file: String,
     #[serde(default)]
-    checked_at: Option<DateTime<Utc>>,
+    checked_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -732,7 +732,7 @@ impl Shared {
                     platform: job.platform,
                     room: job.room,
                     failure,
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 });
                 return;
             }
@@ -752,7 +752,7 @@ impl Shared {
                     IndexEntry {
                         url: entry.url.clone(),
                         file,
-                        checked_at: Some(Utc::now()),
+                        checked_at: Some(Timestamp::now()),
                     },
                 );
                 trim_index(&mut state);

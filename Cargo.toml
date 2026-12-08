@@ -13,15 +13,15 @@ gui = ["dep:eframe"]
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+eframe = { version = "0.34.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 fs2 = "0.4"
 flate2 = "1"
 brotli = "8"
 regex = "1"
 md5 = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+jiff = { version = "1.1", features = ["serde"] }
 qrcode = { version = "0.14.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "gzip", "deflate"] }
 serde = { version = "1", features = ["derive"] }

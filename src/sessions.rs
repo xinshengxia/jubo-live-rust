@@ -9,7 +9,7 @@ use crate::playback::{
     RelayTelemetry,
 };
 use anyhow::{Result, anyhow, bail, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -133,12 +133,12 @@ pub struct SessionSnapshot {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub potplayer_style_fell_back: bool,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
     pub room_state: SessionRoomState,
     pub room_note: String,
-    pub room_observed_at: Option<DateTime<Utc>>,
+    pub room_observed_at: Option<Timestamp>,
     #[serde(default)]
     pub relay: Option<RelayTelemetry>,
 }
@@ -330,7 +330,7 @@ impl SessionManager {
                     bail!("会话列表已满");
                 }
             }
-            let now = Utc::now();
+            let now = Timestamp::now();
             let snapshot = SessionSnapshot {
                 id: id.clone(),
                 target: target.clone(),
@@ -416,7 +416,7 @@ impl SessionManager {
             "会话刚刚开始播放，请刷新后使用停止"
         );
         entry.snapshot.phase = SessionPhase::Cancelled;
-        entry.snapshot.updated_at = Utc::now();
+        entry.snapshot.updated_at = Timestamp::now();
         entry.snapshot.ended_at = Some(entry.snapshot.updated_at);
         let snapshot = entry.snapshot.clone();
         broadcast(&mut state, &snapshot);
@@ -439,7 +439,7 @@ impl SessionManager {
         );
         entry.control.stop();
         entry.snapshot.phase = SessionPhase::Stopping;
-        entry.snapshot.updated_at = Utc::now();
+        entry.snapshot.updated_at = Timestamp::now();
         let snapshot = entry.snapshot.clone();
         broadcast(&mut state, &snapshot);
         Ok(())
@@ -477,7 +477,7 @@ impl SessionManager {
             entry.snapshot.phase = SessionPhase::Stopping;
             entry.snapshot.room_note =
                 "正在停止本会话，随后保留原选项重新打开以恢复同步；会短暂停顿".into();
-            entry.snapshot.updated_at = Utc::now();
+            entry.snapshot.updated_at = Timestamp::now();
             let snapshot = entry.snapshot.clone();
             broadcast(&mut state, &snapshot);
             spec
@@ -520,14 +520,14 @@ impl SessionManager {
                         entry.snapshot.room_note = format!(
                             "已安排新的观看会话（第 {attempt} 次重新同步），原会话已停止；启动结果请查看新会话"
                         );
-                        entry.snapshot.updated_at = Utc::now();
+                        entry.snapshot.updated_at = Timestamp::now();
                         let snapshot = entry.snapshot.clone();
                         broadcast(&mut state, &snapshot);
                     }
                     Err(error) => {
                         entry.snapshot.error =
                             Some(bounded_text(&format!("重新同步未完成：{error}"), 512));
-                        entry.snapshot.updated_at = Utc::now();
+                        entry.snapshot.updated_at = Timestamp::now();
                         let snapshot = entry.snapshot.clone();
                         broadcast(&mut state, &snapshot);
                     }
@@ -540,7 +540,7 @@ impl SessionManager {
                 entry.snapshot.error =
                     Some("无法安排重新同步，请等待旧会话停止后手动重新打开".into());
                 entry.snapshot.room_note = "本次未能安排重新同步；旧会话仍按停止请求退出".into();
-                entry.snapshot.updated_at = Utc::now();
+                entry.snapshot.updated_at = Timestamp::now();
                 let snapshot = entry.snapshot.clone();
                 broadcast(&mut state, &snapshot);
             }
@@ -586,8 +586,8 @@ impl SessionManager {
         if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
             entry.snapshot.title = bounded_text(&title, 512);
         }
-        entry.snapshot.room_observed_at = Some(Utc::now());
-        entry.snapshot.updated_at = Utc::now();
+        entry.snapshot.room_observed_at = Some(Timestamp::now());
+        entry.snapshot.updated_at = Timestamp::now();
         let snapshot = entry.snapshot.clone();
         broadcast(&mut state, &snapshot);
     }
@@ -630,7 +630,7 @@ impl SessionManager {
                     crate::room_state::RoomState::Unknown => SessionRoomState::Unknown,
                 };
                 entry.snapshot.room_note = bounded_text(&note, 256);
-                entry.snapshot.room_observed_at = Some(Utc::now());
+                entry.snapshot.room_observed_at = Some(Timestamp::now());
                 if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
                     entry.snapshot.title = bounded_text(&title, 512);
                 }
@@ -697,7 +697,7 @@ impl SessionManager {
                         }
                         _ => (),
                     }
-                    entry.snapshot.room_observed_at = Some(Utc::now());
+                    entry.snapshot.room_observed_at = Some(Timestamp::now());
                 } else if telemetry.state == "streaming" {
                     let active_phase = if entry.has_played {
                         SessionPhase::Playing
@@ -790,7 +790,7 @@ impl SessionManager {
             }
             PlaybackEvent::Stopped => entry.snapshot.phase = SessionPhase::Stopped,
         }
-        entry.snapshot.updated_at = Utc::now();
+        entry.snapshot.updated_at = Timestamp::now();
         if entry.snapshot.phase.is_terminal() {
             entry.snapshot.ended_at = Some(entry.snapshot.updated_at);
         }
@@ -816,7 +816,7 @@ impl SessionManager {
             entry.snapshot.phase = SessionPhase::Failed;
             entry.snapshot.error = Some(bounded_text(&format!("{error:#}"), 512));
         }
-        entry.snapshot.updated_at = Utc::now();
+        entry.snapshot.updated_at = Timestamp::now();
         entry.snapshot.ended_at = Some(entry.snapshot.updated_at);
         let snapshot = entry.snapshot.clone();
         broadcast(&mut state, &snapshot);

@@ -118,8 +118,8 @@ pub fn append(log_dir: &Path, component: &str, level: Level, message: &str) -> b
 
 /// UTC timestamp with millisecond precision, e.g. 2026-10-31T12:00:00.123Z.
 pub fn utc_timestamp() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 

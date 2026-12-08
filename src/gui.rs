@@ -14,11 +14,11 @@ use crate::{
     sessions::{SessionManager, SessionPhase, SessionSnapshot},
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::TimeZone;
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, FontId, Layout, RichText,
     TextStyle,
 };
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -1672,7 +1672,10 @@ impl Launcher {
                             if let Some((text, false)) = &mut self.tool_feedback {
                                 *text = text.replace(
                                     "正在保存真实程序路径…",
-                                    &format!("已保存 {}", chrono::Local::now().format("%H:%M:%S")),
+                                    &format!(
+                                        "已保存 {}",
+                                        ZonedDateTime::now().strftime("%H:%M:%S")
+                                    ),
                                 );
                             }
                         }
@@ -2902,7 +2905,8 @@ impl Launcher {
 }
 
 impl eframe::App for Launcher {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let context = ui.ctx();
         // The screenshot driver is temporarily moved out of self so it can
         // receive a mutable launcher without aliasing the field it lives in.
         if self.updater.enabled {
@@ -3114,8 +3118,8 @@ fn history_time(entry: &HistoryEntry) -> String {
     entry
         .played_at
         .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M")
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%m-%d %H:%M")
                 .to_string()
         })
         .or_else(|| entry.legacy_time.clone())
@@ -3131,10 +3135,13 @@ fn search_time_text(at: u64) -> String {
     if at == 0 {
         return "时间未知".to_owned();
     }
-    chrono::Local
-        .timestamp_opt(at as i64, 0)
-        .single()
-        .map(|time| time.format("%m-%d %H:%M:%S").to_string())
+    Timestamp::from_second(at as i64)
+        .ok()
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| "时间未知".to_owned())
 }
 
@@ -4773,7 +4780,7 @@ mod tests {
     #[test]
     fn a_session_snapshot_records_room_and_playback_observations() {
         let (mut app, _directory) = synthetic_context_launcher();
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let snapshot = SessionSnapshot {
             id: "synthetic-session".into(),
             target: Target::new(Platform::Huya, "196645").unwrap(),

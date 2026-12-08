@@ -12,7 +12,7 @@
 
 use crate::core::Favorite;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 
 /// Mirrors the importer's bound (`core::FAVORITES_LIMIT`). Keeping the export
 /// bounded means a corrupted state cannot produce a document that the importer
@@ -65,6 +65,6 @@ pub fn export_favorites_json(favorites: &[Favorite]) -> Result<String> {
 /// `live-hub-favorites-YYYYMMDD-HHMM.json` contains only ASCII letters, digits,
 /// '-' and '.', so it is usable on every supported Windows path without
 /// depending on the system locale.
-pub fn export_file_name(now: DateTime<Local>) -> String {
-    format!("live-hub-favorites-{}.json", now.format("%Y%m%d-%H%M"))
+pub fn export_file_name(now: ZonedDateTime) -> String {
+    format!("live-hub-favorites-{}.json", now.strftime("%Y%m%d-%H%M"))
 }

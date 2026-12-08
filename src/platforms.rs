@@ -291,7 +291,7 @@ fn epoch_seconds() -> u64 {
 
 /// ISO-8601 UTC retrieval timestamp for a public source.
 pub fn retrieval_timestamp() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::diag::utc_timestamp()
 }
 
 /// Platform search rows expose live state under different names/values; map only

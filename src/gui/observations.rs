@@ -8,7 +8,7 @@
 use crate::core::Platform;
 use crate::sessions::{SessionPhase, SessionRoomState};
 use anyhow::{Context, Result, ensure};
-use chrono::TimeZone;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -334,10 +334,13 @@ pub fn observation_time_text(at: u64) -> String {
     if at == 0 {
         return "--".to_owned();
     }
-    chrono::Local
-        .timestamp_opt(at as i64, 0)
-        .single()
-        .map(|time| time.format("%m-%d %H:%M:%S").to_string())
+    Timestamp::from_second(at as i64)
+        .ok()
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| "时间未知".to_owned())
 }
 
@@ -380,11 +383,11 @@ pub fn record_snapshot(log: &mut ObservationLog, snapshot: &crate::sessions::Ses
             platform,
             ObservationStage::Room,
             room_state(snapshot.room_state),
-            observed.timestamp().max(0) as u64,
+            observed.as_second().max(0) as u64,
             &snapshot.target.room,
         );
     }
-    let at = snapshot.updated_at.timestamp().max(0) as u64;
+    let at = snapshot.updated_at.as_second().max(0) as u64;
     log.record(
         platform,
         ObservationStage::Playback,

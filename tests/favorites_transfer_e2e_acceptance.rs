@@ -3,7 +3,7 @@
 //! tests/favorites_transfer_contract.rs check the module in isolation; this file
 //! verifies the actual on-disk round trip an owner would use from the UI button.
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use live_hub_rust::core::{Favorite, Platform, Store, Target};
 use live_hub_rust::favorites_transfer::{export_favorites_json, export_file_name};
 use std::fs;
@@ -52,7 +52,7 @@ fn exported_file_round_trips_through_two_stores() {
         assert!(entry.get("name").is_some(), "each entry has a name");
         assert!(entry.get("target").is_some(), "each entry has a target");
     }
-    let file_name = export_file_name(Local::now());
+    let file_name = export_file_name(ZonedDateTime::now());
     assert!(file_name.ends_with(".json"), "file name: {file_name}");
     assert!(
         file_name

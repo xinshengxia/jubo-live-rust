@@ -276,7 +276,7 @@ fn install_panic_log(data_root: Option<PathBuf>) {
                 .unwrap_or_else(|| "unnamed".to_owned());
             let entry = format!(
                 "[{}] panic in thread {}: {}\n  at {}\n",
-                chrono::Local::now().to_rfc3339(),
+                jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.f%:z"),
                 thread,
                 message,
                 location
@@ -318,7 +318,7 @@ fn append_run_log(
         let outcome = if ok { "ok" } else { "error" };
         let line = format!(
             "{} run command={} result={} duration_ms={}\n",
-            chrono::Local::now().to_rfc3339(),
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.f%:z"),
             command,
             outcome,
             elapsed.as_millis()

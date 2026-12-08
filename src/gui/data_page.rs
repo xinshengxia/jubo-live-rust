@@ -7,7 +7,6 @@
 
 use super::observations::{OBSERVATION_STALE_SECS, ObservationLog};
 use super::*;
-use chrono::TimeZone;
 use std::fs::{self, File};
 
 /// The local-data page has two tabs, matching the original workbench's
@@ -129,10 +128,13 @@ pub fn modified_text(modified: Option<u64>) -> String {
     let Some(at) = modified else {
         return "尚无文件".to_owned();
     };
-    chrono::Local
-        .timestamp_opt(at as i64, 0)
-        .single()
-        .map(|time| time.format("%m-%d %H:%M").to_string())
+    Timestamp::from_second(at as i64)
+        .ok()
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| "时间未知".to_owned())
 }
 
@@ -779,7 +781,9 @@ impl DiagnosticLog {
         if line.is_empty() {
             return;
         }
-        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let timestamp = ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         let path = self.path();
         let directory = runtime_dir(&self.root);
         if plain_metadata(&self.root, true).is_err()
@@ -958,10 +962,8 @@ pub fn build_time_text(modified: Option<std::time::SystemTime>) -> String {
     modified
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
-        .and_then(|elapsed| {
-            chrono::DateTime::<chrono::Utc>::from_timestamp(elapsed.as_secs() as i64, 0)
-        })
-        .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .and_then(|elapsed| Timestamp::from_second(elapsed.as_secs() as i64).ok())
+        .map(|time| time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "未知时间".to_owned())
 }
 
@@ -1425,12 +1427,12 @@ impl Launcher {
                 platform,
                 super::observations::ObservationStage::Room,
                 state,
-                observed.timestamp().max(0) as u64,
+                observed.as_second().max(0) as u64,
                 &snapshot.target.room,
             );
         }
         let phase = super::observations::playback_state(snapshot.phase);
-        let at = snapshot.updated_at.timestamp().max(0) as u64;
+        let at = snapshot.updated_at.as_second().max(0) as u64;
         self.record_observation(
             platform,
             super::observations::ObservationStage::Playback,

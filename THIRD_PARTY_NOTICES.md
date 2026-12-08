@@ -14,9 +14,9 @@
 
 使用 Cargo.lock 锁定版本与 registry 校验值。构建前核对上游声明，构建交付时由 scripts/Export-Licenses.ps1 从实际 Cargo 依赖图收集原始许可文件；收集目录与机器路径分离，公开清单只写 crate 名、版本、来源、commit（如有）、原相对路径与 SHA-256。尚未完成许可收集验收的构建不得视为可对外发布包。
 
-主要直接依赖为 anyhow、base64、chrono、clap、eframe/egui、flate2、fs2、image、md5、qrcode、reqwest、serde、serde_json、tempfile、tungstenite、url、uuid，以及 Windows 目标下的 windows-sys。具体采用版本及完整传递依赖以 Cargo.lock 和收集清单为准，不以本文的概括替代其原文。
+主要直接依赖为 anyhow、base64、Jiff、clap、eframe/egui、flate2、fs2、image、md5、qrcode、reqwest、serde、serde_json、tempfile、tungstenite、url、uuid，以及 Windows 目标下的 windows-sys。具体采用版本及完整传递依赖以 Cargo.lock 和收集清单为准，不以本文的概括替代其原文。
 
-Windows 输入法适配基于 egui-winit 0.33.3，修改位于 vendor/egui-winit/src/lib.rs。该目录附上游 MIT 与 Apache-2.0 许可原文。处理候选键及其释放的依据见 [egui-winit 0.34.2](https://github.com/emilk/egui/blob/0.34.2/crates/egui-winit/src/lib.rs)。
+Windows 输入法适配基于 [egui-winit 0.34.3](https://github.com/emilk/egui/blob/0.34.3/crates/egui-winit/src/lib.rs)。本地适配在窗口失焦时清除输入法按键状态。该目录附上游 MIT 与 Apache-2.0 许可原文。
 
 Windows 无障碍树由 egui-winit 和 [AccessKit](https://github.com/AccessKit/accesskit) 提供。AccessKit 的 crate 版本、许可证声明、上游许可原文及固定来源记录在 `Cargo.lock`、`licenses/upstream/SOURCES.json` 及构建生成的 `licenses/rust/SOURCES.json`。
 

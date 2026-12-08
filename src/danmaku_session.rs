@@ -212,9 +212,10 @@ impl DouyinSessionCookies {
                 "secure" => item.secure = true,
                 "max-age" => max_age = value.trim().parse::<i64>().ok(),
                 "expires" => {
-                    item.expires = chrono::DateTime::parse_from_rfc2822(value.trim())
+                    item.expires = jiff::fmt::rfc2822::DateTimeParser::new()
+                        .parse_timestamp(value.trim())
                         .ok()
-                        .map(|date| date.timestamp().max(0) as u64)
+                        .map(|date| date.as_second().max(0) as u64)
                 }
                 _ => {}
             }

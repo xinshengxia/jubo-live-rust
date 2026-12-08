@@ -5,7 +5,7 @@
 //! without losing names, rooms or quality. Everything here is offline and uses a
 //! temporary store directory.
 
-use chrono::{Local, TimeZone};
+use jiff::{civil::datetime, tz::TimeZone};
 use live_hub_rust::core::{Favorite, Platform, Quality, Store, Target};
 use live_hub_rust::favorites_transfer::{
     MAX_EXPORT_FAVORITES, export_favorites_json, export_file_name,
@@ -141,7 +141,9 @@ fn oversized_favorite_sets_are_rejected_before_serialization() {
 
 #[test]
 fn export_file_name_is_stable_and_path_safe() {
-    let now = Local.with_ymd_and_hms(2026, 10, 31, 10, 10, 0).unwrap();
+    let now = datetime(2026, 10, 31, 10, 10, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap();
     let name = export_file_name(now);
     assert_eq!(name, "live-hub-favorites-20261031-1010.json");
     assert!(
@@ -151,7 +153,9 @@ fn export_file_name_is_stable_and_path_safe() {
     );
     assert!(name.ends_with(".json"));
     // A different minute produces a different file name.
-    let later = Local.with_ymd_and_hms(2026, 10, 31, 10, 11, 0).unwrap();
+    let later = datetime(2026, 10, 31, 10, 11, 0, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap();
     assert_ne!(name, export_file_name(later));
 }
 

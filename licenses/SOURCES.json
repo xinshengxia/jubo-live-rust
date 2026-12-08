@@ -53,10 +53,10 @@
     "name": "HarmonyOS Sans SC Regular"
   },
   "egui_winit": {
-    "version": "0.33.3",
-    "source": "https://crates.io/crates/egui-winit/0.33.3",
-    "crate_sha256": "ec6687e5bb551702f4ad10ac428bab12acf9d53047ebb1082d4a0ed8c6251a29",
-    "usage": "Vendored Windows IME key translation",
+    "version": "0.34.3",
+    "source": "https://crates.io/crates/egui-winit/0.34.3",
+    "crate_sha256": "967c5b323625d46d46a59b5daba3fef742248d27693cc18972458619858c4239",
+    "usage": "Vendored window integration with Windows IME and native accessibility",
     "licenses": [
       "vendor/egui-winit/LICENSE-MIT",
       "vendor/egui-winit/LICENSE-APACHE"

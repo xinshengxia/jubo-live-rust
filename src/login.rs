@@ -8,7 +8,7 @@ use crate::auth::{
 };
 use crate::core::Platform;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::TimeZone;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -166,10 +166,13 @@ pub fn time_text(timestamp: u64) -> String {
     if timestamp == 0 {
         return "尚未在线验证".to_owned();
     }
-    chrono::Local
-        .timestamp_opt(timestamp as i64, 0)
-        .single()
-        .map(|time| time.format("%m-%d %H:%M").to_string())
+    Timestamp::from_second(timestamp as i64)
+        .ok()
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| "时间未知".to_owned())
 }
 
@@ -955,9 +958,10 @@ pub fn merge_set_cookie(
                 )
             }
             "expires" => {
-                let expiry = chrono::DateTime::parse_from_rfc2822(value)
+                let expiry = jiff::fmt::rfc2822::DateTimeParser::new()
+                    .parse_timestamp(value)
                     .map_err(|_| anyhow!("登录Cookie到期日期无效"))?
-                    .timestamp();
+                    .as_second();
                 cookie.expires_at = Some(expiry.max(0) as u64);
             }
             _ => (),

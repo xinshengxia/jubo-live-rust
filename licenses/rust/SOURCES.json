@@ -3,30 +3,94 @@
   "target": "x86_64-pc-windows-gnu",
   "packages": [
     {
-      "name": "ab_glyph",
-      "version": "0.2.32",
-      "license": "Apache-2.0",
-      "repository": "https://github.com/alexheretic/ab-glyph",
-      "revision": "ffde4c677fa1095ac355174c1aa2919d7d53eff3",
+      "name": "accesskit",
+      "version": "0.24.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
       "files": [
         {
-          "path": "ab_glyph-0.2.32/LICENSE",
-          "sourcePath": "LICENSE",
-          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+          "path": "accesskit-0.24.1/upstream/AccessKit-accesskit-a55d3e1a18bb/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "accesskit-0.24.1/upstream/AccessKit-accesskit-a55d3e1a18bb/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
     },
     {
-      "name": "ab_glyph_rasterizer",
-      "version": "0.1.10",
-      "license": "Apache-2.0",
-      "repository": "https://github.com/alexheretic/ab-glyph",
-      "revision": "971e5a9b337fbae3edb1ac3ac44d84351d24e8b8",
+      "name": "accesskit_consumer",
+      "version": "0.35.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
       "files": [
         {
-          "path": "ab_glyph_rasterizer-0.1.10/LICENSE",
-          "sourcePath": "LICENSE",
-          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+          "path": "accesskit_consumer-0.35.0/upstream/AccessKit-accesskit-1bbcf100942b/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "accesskit_consumer-0.35.0/upstream/AccessKit-accesskit-1bbcf100942b/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "name": "accesskit_windows",
+      "version": "0.32.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+      "files": [
+        {
+          "path": "accesskit_windows-0.32.1/upstream/AccessKit-accesskit-1bbcf100942b/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "accesskit_windows-0.32.1/upstream/AccessKit-accesskit-1bbcf100942b/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "name": "accesskit_winit",
+      "version": "0.32.2",
+      "license": "Apache-2.0",
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+      "files": [
+        {
+          "path": "accesskit_winit-0.32.2/upstream/AccessKit-accesskit-1bbcf100942b/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "upstreamRepository": "AccessKit/accesskit",
+          "snapshotRevision": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+          "snapshotNote": "Upstream license files at the crates recorded VCS revision.",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         }
       ]
     },
@@ -258,6 +322,25 @@
           "path": "arboard-3.7.0/LICENSE-MIT.txt",
           "sourcePath": "LICENSE-MIT.txt",
           "sha256": "f35468024534e0f4f16bb94cd0e88c87fbd1314f919c2645a07d350fb77b40c0"
+        }
+      ]
+    },
+    {
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/bluss/arrayvec",
+      "revision": "f1a57539648565150cace9873f86240a7186aa0e",
+      "files": [
+        {
+          "path": "arrayvec-0.7.9/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "arrayvec-0.7.9/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "4da95ec4ecb65b738d470b7d762894ad9c97da93e6cbfb18b570fc2c96f4b871"
         }
       ]
     },
@@ -552,20 +635,6 @@
       ]
     },
     {
-      "name": "chrono",
-      "version": "0.4.45",
-      "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/chronotope/chrono",
-      "revision": "170338250e836976a211e64728ec956e45e78a39",
-      "files": [
-        {
-          "path": "chrono-0.4.45/LICENSE.txt",
-          "sourcePath": "LICENSE.txt",
-          "sha256": "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
-        }
-      ]
-    },
-    {
       "name": "clap",
       "version": "4.6.7",
       "license": "MIT OR Apache-2.0",
@@ -655,6 +724,25 @@
           "snapshotRevision": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
           "snapshotNote": null,
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+        }
+      ]
+    },
+    {
+      "name": "color",
+      "version": "0.3.3",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/color",
+      "revision": "598fae3faca4d17bbde51ec12c0d051102ef4541",
+      "files": [
+        {
+          "path": "color-0.3.3/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "color-0.3.3/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
         }
       ]
     },
@@ -902,13 +990,13 @@
     },
     {
       "name": "ecolor",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "ecolor-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "ecolor-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -916,7 +1004,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "ecolor-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "ecolor-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -927,13 +1015,13 @@
     },
     {
       "name": "eframe",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/eframe",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "eframe-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "eframe-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -941,7 +1029,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "eframe-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "eframe-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -952,13 +1040,13 @@
     },
     {
       "name": "egui",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "egui-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "egui-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -966,7 +1054,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "egui-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "egui-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -977,13 +1065,13 @@
     },
     {
       "name": "egui_glow",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/egui_glow",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "egui_glow-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "egui_glow-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -991,7 +1079,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "egui_glow-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "egui_glow-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1002,23 +1090,23 @@
     },
     {
       "name": "egui-winit",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/egui-winit",
       "revision": null,
       "files": [
         {
-          "path": "egui-winit-0.33.3/LICENSE-APACHE",
+          "path": "egui-winit-0.34.3/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
         },
         {
-          "path": "egui-winit-0.33.3/LICENSE-MIT",
+          "path": "egui-winit-0.34.3/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "egui-winit-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "egui-winit-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1026,7 +1114,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "egui-winit-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "egui-winit-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1037,13 +1125,13 @@
     },
     {
       "name": "emath",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/emath",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "emath-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "emath-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1051,7 +1139,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "emath-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "emath-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1062,13 +1150,13 @@
     },
     {
       "name": "epaint",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/epaint",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "epaint-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "epaint-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1076,7 +1164,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "epaint-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "epaint-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1087,33 +1175,33 @@
     },
     {
       "name": "epaint_default_fonts",
-      "version": "0.33.3",
+      "version": "0.34.3",
       "license": "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0",
       "repository": "https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts",
-      "revision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
+      "revision": "65cb282a198d2dd72b6ca2346cc73eba45b7a830",
       "files": [
         {
-          "path": "epaint_default_fonts-0.33.3/fonts/emoji-icon-font-mit-license.txt",
+          "path": "epaint_default_fonts-0.34.3/fonts/emoji-icon-font-mit-license.txt",
           "sourcePath": "fonts/emoji-icon-font-mit-license.txt",
           "sha256": "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
         },
         {
-          "path": "epaint_default_fonts-0.33.3/fonts/Hack-Regular.txt",
+          "path": "epaint_default_fonts-0.34.3/fonts/Hack-Regular.txt",
           "sourcePath": "fonts/Hack-Regular.txt",
           "sha256": "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87"
         },
         {
-          "path": "epaint_default_fonts-0.33.3/fonts/OFL.txt",
+          "path": "epaint_default_fonts-0.34.3/fonts/OFL.txt",
           "sourcePath": "fonts/OFL.txt",
           "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
         },
         {
-          "path": "epaint_default_fonts-0.33.3/fonts/UFL.txt",
+          "path": "epaint_default_fonts-0.34.3/fonts/UFL.txt",
           "sourcePath": "fonts/UFL.txt",
           "sha256": "2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002"
         },
         {
-          "path": "epaint_default_fonts-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
+          "path": "epaint_default_fonts-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1121,7 +1209,7 @@
           "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
         },
         {
-          "path": "epaint_default_fonts-0.33.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
+          "path": "epaint_default_fonts-0.34.3/upstream/emilk-egui-44cdd653e231/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "upstreamRepository": "emilk/egui",
           "snapshotRevision": "44cdd653e2317d300fb8a6c9c36b03f23991e803",
@@ -1141,6 +1229,25 @@
           "path": "error-code-3.4.0/LICENSE",
           "sourcePath": "LICENSE",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+        }
+      ]
+    },
+    {
+      "name": "euclid",
+      "version": "0.22.14",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/euclid",
+      "revision": "60f2bd96deec0c0683eeddd737e0dc070a25e9af",
+      "files": [
+        {
+          "path": "euclid-0.22.14/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "euclid-0.22.14/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3"
         }
       ]
     },
@@ -1197,6 +1304,25 @@
       ]
     },
     {
+      "name": "fearless_simd",
+      "version": "0.3.0",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/fearless_simd",
+      "revision": "0a3ac74ae62b48a0bcbf6cdbd8c496521a20907c",
+      "files": [
+        {
+          "path": "fearless_simd-0.3.0/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "fearless_simd-0.3.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e"
+        }
+      ]
+    },
+    {
       "name": "flate2",
       "version": "1.1.10",
       "license": "MIT OR Apache-2.0",
@@ -1216,19 +1342,52 @@
       ]
     },
     {
-      "name": "form_urlencoded",
-      "version": "1.2.2",
-      "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/servo/rust-url",
-      "revision": "91377f48bf35011d042aa5abef9e7f2a0a625aaa",
+      "name": "foldhash",
+      "version": "0.2.0",
+      "license": "Zlib",
+      "repository": "https://github.com/orlp/foldhash",
+      "revision": "8f878c636fda9c9e93384824ea45e06d03f009f5",
       "files": [
         {
-          "path": "form_urlencoded-1.2.2/LICENSE-APACHE",
+          "path": "foldhash-0.2.0/LICENSE",
+          "sourcePath": "LICENSE",
+          "sha256": "b1181a40b2a7b25cf66fd01481713bc1005df082c53ef73e851e55071b102744"
+        }
+      ]
+    },
+    {
+      "name": "font-types",
+      "version": "0.11.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/googlefonts/fontations",
+      "revision": "9af3f3188ab5522e23446a1fb98135cb3f7d96b6",
+      "files": [
+        {
+          "path": "font-types-0.11.3/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a14f7d685a79c0f4fb64aee305527a6d5fa55f2401f4e6d688d7b1301868e6c0"
+        },
+        {
+          "path": "font-types-0.11.3/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "8a62fa27ffdccc3df19dce90f8bb3d572e27aecffc1a383d0c2601834dcec434"
+        }
+      ]
+    },
+    {
+      "name": "form_urlencoded",
+      "version": "1.2.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url",
+      "revision": "ad1c66cbff6e318393d872641e30589ff9687b9c",
+      "files": [
+        {
+          "path": "form_urlencoded-1.2.3/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         },
         {
-          "path": "form_urlencoded-1.2.2/LICENSE-MIT",
+          "path": "form_urlencoded-1.2.3/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "20c7855c364d57ea4c97889a5e8d98470a9952dade37bd9248b9a54431670e5e"
         }
@@ -1457,23 +1616,23 @@
     },
     {
       "name": "glow",
-      "version": "0.16.0",
+      "version": "0.17.0",
       "license": "MIT OR Apache-2.0 OR Zlib",
       "repository": "https://github.com/grovesNL/glow",
-      "revision": "83c7b9b59ec4b26942801b3d0164db6d396a8c74",
+      "revision": "0983efbc97fa4815f18990ef2a59540ede94f6f6",
       "files": [
         {
-          "path": "glow-0.16.0/LICENSE-APACHE",
+          "path": "glow-0.17.0/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "b8601fc79bdf8d8088f0938bea861ffc63ed0eebbedf25f44ab2cf2e85bd7edc"
         },
         {
-          "path": "glow-0.16.0/LICENSE-MIT",
+          "path": "glow-0.17.0/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "cdbd06e25b8c9c5d6019949d2de8123f56d29cee4166396423d2ba8c81700845"
         },
         {
-          "path": "glow-0.16.0/LICENSE-ZLIB",
+          "path": "glow-0.17.0/LICENSE-ZLIB",
           "sourcePath": "LICENSE-ZLIB",
           "sha256": "636f644f1e149eb62961657c0e34953681eff64435653912e7bd19992666faa5"
         }
@@ -1551,6 +1710,25 @@
           "path": "half-2.7.1/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+        }
+      ]
+    },
+    {
+      "name": "hashbrown",
+      "version": "0.16.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-lang/hashbrown",
+      "revision": "1876e4f02708b93903d55ef598f68e82a826518f",
+      "files": [
+        {
+          "path": "hashbrown-0.16.1/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "hashbrown-0.16.1/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2"
         }
       ]
     },
@@ -1918,6 +2096,126 @@
       ]
     },
     {
+      "name": "jiff",
+      "version": "1.1.0",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/jiff",
+      "revision": "cc6b064d0e412a4553030d4ac324d392e1f3b283",
+      "files": [
+        {
+          "path": "jiff-1.1.0/COPYING",
+          "sourcePath": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "jiff-1.1.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "jiff-1.1.0/UNLICENSE",
+          "sourcePath": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "name": "jiff-core",
+      "version": "1.1.0",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/jiff",
+      "revision": "cc6b064d0e412a4553030d4ac324d392e1f3b283",
+      "files": [
+        {
+          "path": "jiff-core-1.1.0/COPYING",
+          "sourcePath": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "jiff-core-1.1.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "jiff-core-1.1.0/UNLICENSE",
+          "sourcePath": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "name": "jiff-static",
+      "version": "1.1.0",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/jiff",
+      "revision": "cc6b064d0e412a4553030d4ac324d392e1f3b283",
+      "files": [
+        {
+          "path": "jiff-static-1.1.0/COPYING",
+          "sourcePath": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "jiff-static-1.1.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "jiff-static-1.1.0/UNLICENSE",
+          "sourcePath": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "name": "jiff-tzdb",
+      "version": "1.0.0",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/jiff",
+      "revision": "3b1bdf9d787e23ae840cf32e765caac32b7ad8ee",
+      "files": [
+        {
+          "path": "jiff-tzdb-1.0.0/COPYING",
+          "sourcePath": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "jiff-tzdb-1.0.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "jiff-tzdb-1.0.0/UNLICENSE",
+          "sourcePath": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "name": "jiff-tzdb-platform",
+      "version": "1.0.0",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/jiff",
+      "revision": "3b1bdf9d787e23ae840cf32e765caac32b7ad8ee",
+      "files": [
+        {
+          "path": "jiff-tzdb-platform-1.0.0/COPYING",
+          "sourcePath": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "jiff-tzdb-platform-1.0.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "jiff-tzdb-platform-1.0.0/UNLICENSE",
+          "sourcePath": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
       "name": "khronos_api",
       "version": "3.1.0",
       "license": "Apache-2.0",
@@ -1931,6 +2229,25 @@
           "snapshotRevision": "f150967b1c44ae888e6676f93f639ebc82771bdc",
           "snapshotNote": null,
           "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    {
+      "name": "kurbo",
+      "version": "0.13.1",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/kurbo",
+      "revision": "838b69ef35f3381cefc007d86aa8364f5a6dc673",
+      "files": [
+        {
+          "path": "kurbo-0.13.1/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "kurbo-0.13.1/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e"
         }
       ]
     },
@@ -1964,6 +2281,30 @@
           "path": "libloading-0.8.9/LICENSE",
           "sourcePath": "LICENSE",
           "sha256": "b29f8b01452350c20dd1af16ef83b598fea3053578ccc1c7a0ef40e57be2620f"
+        }
+      ]
+    },
+    {
+      "name": "linebender_resource_handle",
+      "version": "0.1.1",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/raw_resource_handle",
+      "revision": "bd8694ffca7550e8d569346c50de5fdcb5c51a7f",
+      "files": [
+        {
+          "path": "linebender_resource_handle-0.1.1/AUTHORS",
+          "sourcePath": "AUTHORS",
+          "sha256": "91029dd59a52bfbb49595d445d3a6cd855c080bbcbb2cd55ddfa5da8ae87530a"
+        },
+        {
+          "path": "linebender_resource_handle-0.1.1/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "linebender_resource_handle-0.1.1/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
         }
       ]
     },
@@ -2277,20 +2618,6 @@
       ]
     },
     {
-      "name": "owned_ttf_parser",
-      "version": "0.25.1",
-      "license": "Apache-2.0",
-      "repository": "https://github.com/alexheretic/owned-ttf-parser",
-      "revision": "3abee95150b4c32f16ffbaf1bb922a68b465d48b",
-      "files": [
-        {
-          "path": "owned_ttf_parser-0.25.1/LICENSE",
-          "sourcePath": "LICENSE",
-          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
-        }
-      ]
-    },
-    {
       "name": "parking_lot",
       "version": "0.12.5",
       "license": "MIT OR Apache-2.0",
@@ -2329,6 +2656,25 @@
       ]
     },
     {
+      "name": "peniko",
+      "version": "0.6.1",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/peniko",
+      "revision": "e1bb9ef26282a2dd48058a3a7154691548fe4980",
+      "files": [
+        {
+          "path": "peniko-0.6.1/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "f9946796a8a5bd5981565142fa42e3b0cc36aef6f80e86beaf5905b3c0fef1b5"
+        },
+        {
+          "path": "peniko-0.6.1/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e"
+        }
+      ]
+    },
+    {
       "name": "percent-encoding",
       "version": "2.3.2",
       "license": "MIT OR Apache-2.0",
@@ -2349,18 +2695,18 @@
     },
     {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/taiki-e/pin-project-lite",
-      "revision": "3bdf763446aa78f90e3bdac1ef583e014832ab4c",
+      "revision": "84b4841c36fc562b54b8c4be8f31d741cf20dc83",
       "files": [
         {
-          "path": "pin-project-lite-0.2.17/LICENSE-APACHE",
+          "path": "pin-project-lite-0.2.19/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
         },
         {
-          "path": "pin-project-lite-0.2.17/LICENSE-MIT",
+          "path": "pin-project-lite-0.2.19/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
@@ -2382,6 +2728,25 @@
           "path": "png-0.18.1/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652"
+        }
+      ]
+    },
+    {
+      "name": "polycool",
+      "version": "0.4.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/linebender/kurbo",
+      "revision": "0ffc830eca99e68ba6bab54224cfac2c66bde2f9",
+      "files": [
+        {
+          "path": "polycool-0.4.0/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "polycool-0.4.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e"
         }
       ]
     },
@@ -2620,6 +2985,25 @@
       ]
     },
     {
+      "name": "read-fonts",
+      "version": "0.37.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/googlefonts/fontations",
+      "revision": "338e2c0dcf3646554ae57b852705092a7611e230",
+      "files": [
+        {
+          "path": "read-fonts-0.37.0/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a14f7d685a79c0f4fb64aee305527a6d5fa55f2401f4e6d688d7b1301868e6c0"
+        },
+        {
+          "path": "read-fonts-0.37.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "8a62fa27ffdccc3df19dce90f8bb3d572e27aecffc1a383d0c2601834dcec434"
+        }
+      ]
+    },
+    {
       "name": "regex",
       "version": "1.13.1",
       "license": "MIT OR Apache-2.0",
@@ -2772,6 +3156,25 @@
       ]
     },
     {
+      "name": "self_cell",
+      "version": "1.3.0",
+      "license": "Apache-2.0 OR GPL-2.0-only",
+      "repository": "https://github.com/Voultapher/self_cell",
+      "revision": "93cb06e430e7516ac9b436029a15127782b6c2b6",
+      "files": [
+        {
+          "path": "self_cell-1.3.0/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "path": "self_cell-1.3.0/LICENSE-GPLv2",
+          "sourcePath": "LICENSE-GPLv2",
+          "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"
+        }
+      ]
+    },
+    {
       "name": "serde",
       "version": "1.0.229",
       "license": "MIT OR Apache-2.0",
@@ -2830,18 +3233,18 @@
     },
     {
       "name": "serde_json",
-      "version": "1.0.154",
+      "version": "1.0.157",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/json",
-      "revision": "20572a6d066958542d79cdd6cf1a7cd9f0c8e1f8",
+      "revision": "fb0e0849a5f39efdf2847519d762fd130ec9f290",
       "files": [
         {
-          "path": "serde_json-1.0.154/LICENSE-APACHE",
+          "path": "serde_json-1.0.157/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
         {
-          "path": "serde_json-1.0.154/LICENSE-MIT",
+          "path": "serde_json-1.0.157/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
@@ -2896,6 +3299,25 @@
           "path": "simd-adler32-0.3.10/LICENSE.md",
           "sourcePath": "LICENSE.md",
           "sha256": "42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d"
+        }
+      ]
+    },
+    {
+      "name": "skrifa",
+      "version": "0.40.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/googlefonts/fontations",
+      "revision": "338e2c0dcf3646554ae57b852705092a7611e230",
+      "files": [
+        {
+          "path": "skrifa-0.40.0/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a14f7d685a79c0f4fb64aee305527a6d5fa55f2401f4e6d688d7b1301868e6c0"
+        },
+        {
+          "path": "skrifa-0.40.0/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "8a62fa27ffdccc3df19dce90f8bb3d572e27aecffc1a383d0c2601834dcec434"
         }
       ]
     },
@@ -3319,30 +3741,6 @@
       ]
     },
     {
-      "name": "ttf-parser",
-      "version": "0.25.1",
-      "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/harfbuzz/ttf-parser",
-      "revision": "56c33b910b03ca152f78363ec471c5dfd97c3069",
-      "files": [
-        {
-          "path": "ttf-parser-0.25.1/LICENSE-APACHE",
-          "sourcePath": "LICENSE-APACHE",
-          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
-        },
-        {
-          "path": "ttf-parser-0.25.1/LICENSE-MIT",
-          "sourcePath": "LICENSE-MIT",
-          "sha256": "f3c9fe731c701ed77fd5fbaac573872af04dc5869385eb9bd5e3c73c42713814"
-        },
-        {
-          "path": "ttf-parser-0.25.1/tests/fonts/colr_1_LICENSE",
-          "sourcePath": "tests/fonts/colr_1_LICENSE",
-          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
-        }
-      ]
-    },
-    {
       "name": "tungstenite",
       "version": "0.28.0",
       "license": "MIT OR Apache-2.0",
@@ -3430,18 +3828,18 @@
     },
     {
       "name": "url",
-      "version": "2.5.8",
+      "version": "2.5.9",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/servo/rust-url",
-      "revision": "d6ea13c5f8e7e6e627f6390161b3e185bda5e5ce",
+      "revision": "ad1c66cbff6e318393d872641e30589ff9687b9c",
       "files": [
         {
-          "path": "url-2.5.8/LICENSE-APACHE",
+          "path": "url-2.5.9/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         },
         {
-          "path": "url-2.5.8/LICENSE-MIT",
+          "path": "url-2.5.9/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5"
         }
@@ -3520,6 +3918,44 @@
           "path": "uuid-1.29.0/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "436bc5a105d8e57dcd8778730f3754f7bf39c14d2f530e4cde4bd2d17a83ec3d"
+        }
+      ]
+    },
+    {
+      "name": "vello_common",
+      "version": "0.0.6",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/vello",
+      "revision": "ead95f06f4a73cd877e952f5284ab1cff7a2f71d",
+      "files": [
+        {
+          "path": "vello_common-0.0.6/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "vello_common-0.0.6/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec"
+        }
+      ]
+    },
+    {
+      "name": "vello_cpu",
+      "version": "0.0.6",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/linebender/vello",
+      "revision": "ead95f06f4a73cd877e952f5284ab1cff7a2f71d",
+      "files": [
+        {
+          "path": "vello_cpu-0.0.6/LICENSE-APACHE",
+          "sourcePath": "LICENSE-APACHE",
+          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+        },
+        {
+          "path": "vello_cpu-0.0.6/LICENSE-MIT",
+          "sourcePath": "LICENSE-MIT",
+          "sha256": "adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec"
         }
       ]
     },
@@ -3663,6 +4099,25 @@
       ]
     },
     {
+      "name": "windows",
+      "version": "0.62.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-0.62.2/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-0.62.2/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
       "name": "windows_x86_64_gnu",
       "version": "0.52.6",
       "license": "MIT OR Apache-2.0",
@@ -3682,6 +4137,101 @@
       ]
     },
     {
+      "name": "windows-collections",
+      "version": "0.3.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-collections-0.3.2/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-collections-0.3.2/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-core",
+      "version": "0.62.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-core-0.62.2/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-core-0.62.2/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-future",
+      "version": "0.3.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-future-0.3.2/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-future-0.3.2/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-implement",
+      "version": "0.60.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-implement-0.60.2/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-implement-0.60.2/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-interface",
+      "version": "0.59.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-interface-0.59.3/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-interface-0.59.3/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
       "name": "windows-link",
       "version": "0.2.1",
       "license": "MIT OR Apache-2.0",
@@ -3695,6 +4245,63 @@
         },
         {
           "path": "windows-link-0.2.1/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-numerics",
+      "version": "0.3.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-numerics-0.3.1/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-numerics-0.3.1/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-result",
+      "version": "0.4.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-result-0.4.1/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-result-0.4.1/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-strings",
+      "version": "0.5.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "32c3144490c016fe496a0aed769bce60987a2e9d",
+      "files": [
+        {
+          "path": "windows-strings-0.5.1/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-strings-0.5.1/license-mit",
           "sourcePath": "license-mit",
           "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
         }
@@ -3752,6 +4359,25 @@
         },
         {
           "path": "windows-targets-0.52.6/license-mit",
+          "sourcePath": "license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+        }
+      ]
+    },
+    {
+      "name": "windows-threading",
+      "version": "0.2.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/microsoft/windows-rs",
+      "revision": "d468916ac27a36fb8a12bafc1bf5c0ec2fe92238",
+      "files": [
+        {
+          "path": "windows-threading-0.2.1/license-apache-2.0",
+          "sourcePath": "license-apache-2.0",
+          "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+        },
+        {
+          "path": "windows-threading-0.2.1/license-mit",
           "sourcePath": "license-mit",
           "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
         }

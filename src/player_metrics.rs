@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use std::{
     fs::File,
     io::Read,
@@ -61,7 +61,7 @@ pub(crate) fn pot_playback_started(pid: u32) -> bool {
 }
 
 fn mpv_sample(path: &Path, pid: u32) -> Option<(i64, String, bool)> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     (0..2)
         .filter_map(|slot| read_slot(path, slot, pid, now))
         .max_by_key(|item| item.0)
@@ -109,12 +109,14 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
     if parts.next().is_some() {
         return None;
     }
-    let time = DateTime::from_timestamp(stamp, 0)?.with_timezone(&Local);
+    let time = Timestamp::from_second(stamp)
+        .ok()?
+        .to_zoned_datetime(TimeZone::system());
     Some((
         stamp,
         format!(
             "A-V {av} ms  ·  丢帧 解码 {decoder} / 输出 {output}  ·  缓存 {cache} s  ·  采样 {}",
-            time.format("%H:%M:%S")
+            time.strftime("%H:%M:%S")
         ),
         started,
     ))

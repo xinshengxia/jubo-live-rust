@@ -723,7 +723,7 @@ fn workbench_input(
     };
     let response = child.add(
         edit.id(id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .hint_text(hint_text)
             .font(font(12.0))
             .desired_width(inner.width())
@@ -752,7 +752,7 @@ pub(super) fn multiline(ui: &mut Ui, rect: Rect, text: &mut String, pal: &Pal) -
     let response = child.add(
         egui::TextEdit::multiline(text)
             .id(id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .font(font(12.0))
             .desired_width(inner.width())
             .desired_rows(3)
