@@ -3176,18 +3176,18 @@
     },
     {
       "name": "serde",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde",
-      "revision": "7fc3b4c30c94f73a96ebd1553f2b090d928fc3a8",
+      "revision": "0233d417233589e5429d6235cacdb93d738d543a",
       "files": [
         {
-          "path": "serde-1.0.229/LICENSE-APACHE",
+          "path": "serde-1.0.230/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
         {
-          "path": "serde-1.0.229/LICENSE-MIT",
+          "path": "serde-1.0.230/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
@@ -3195,18 +3195,18 @@
     },
     {
       "name": "serde_core",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde",
-      "revision": "7fc3b4c30c94f73a96ebd1553f2b090d928fc3a8",
+      "revision": "0233d417233589e5429d6235cacdb93d738d543a",
       "files": [
         {
-          "path": "serde_core-1.0.229/LICENSE-APACHE",
+          "path": "serde_core-1.0.230/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
         {
-          "path": "serde_core-1.0.229/LICENSE-MIT",
+          "path": "serde_core-1.0.230/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
@@ -3214,18 +3214,18 @@
     },
     {
       "name": "serde_derive",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde",
-      "revision": "7fc3b4c30c94f73a96ebd1553f2b090d928fc3a8",
+      "revision": "0233d417233589e5429d6235cacdb93d738d543a",
       "files": [
         {
-          "path": "serde_derive-1.0.229/LICENSE-APACHE",
+          "path": "serde_derive-1.0.230/LICENSE-APACHE",
           "sourcePath": "LICENSE-APACHE",
           "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
         {
-          "path": "serde_derive-1.0.229/LICENSE-MIT",
+          "path": "serde_derive-1.0.230/LICENSE-MIT",
           "sourcePath": "LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
