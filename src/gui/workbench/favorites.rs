@@ -44,6 +44,9 @@ impl Launcher {
     }
 
     fn launch_with(&mut self, player: Player, context: &egui::Context) {
+        if self.start_favorite_share(context) {
+            return;
+        }
         match self.current_target() {
             Ok(target) => {
                 let settings = self.launch_settings();
@@ -337,11 +340,12 @@ impl Launcher {
             ui,
             input_rect,
             &mut self.room_input,
-            "输入房间号，或粘贴官方直播间链接",
+            "房间号、直播链接或分享文案",
             pal,
             true,
         );
         if input_response.changed() {
+            self.cancel_favorite_share();
             self.favorite_selected = None;
             self.favorite_name.clear();
             if let Some(platform) = detected_platform(self.room_input.as_str()) {
@@ -526,7 +530,11 @@ impl Launcher {
         if button(
             ui,
             mpv_rect,
-            "用 mpv 打开（回车）",
+            if self.is_favorite_share() {
+                "解析分享（回车）"
+            } else {
+                "用 mpv 打开（回车）"
+            },
             Btn::Primary,
             pal,
             self.storage_pending == 0,
@@ -648,7 +656,9 @@ impl Launcher {
         )
         .clicked()
         {
-            self.add_current_favorite();
+            if !self.start_favorite_share(context) {
+                self.add_current_favorite();
+            }
         }
         let del_rect = Rect::from_min_size(
             host.min + vec2(first_action + (action_width + action_gap) * 3.0, y),
@@ -739,7 +749,9 @@ impl Launcher {
         // player while answering a destructive dialog is never intended.
         let confirm_open = self.favorite_delete_confirm.is_some()
             || self.favorite_editor.is_some()
-            || self.format_help_open;
+            || self.format_help_open
+            || self.favorite_share.is_some()
+            || self.player_setup_for_room.is_some();
         if escape && !confirm_open {
             self.favorite_selected = None;
         }

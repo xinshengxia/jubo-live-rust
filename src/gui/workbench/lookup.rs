@@ -1458,6 +1458,7 @@ mod tests {
                 snapshot,
                 message: Err("合成保存失败".into()),
                 quiet: false,
+                resume_room: None,
             })
             .unwrap();
         app.poll_events();

@@ -9,13 +9,13 @@ use std::{
 #[derive(Default)]
 pub(super) struct Updater {
     pub(super) enabled: bool,
-    pub(super) available: Option<String>,
+    available: Option<String>,
+    confirming_sidebar_update: Option<String>,
     ticket: Option<String>,
     worker: Option<Child>,
     installing: bool,
     downloading_online: bool,
     download: Option<DownloadProgress>,
-    newer_version: bool,
     automatic: Option<bool>,
     message: String,
     last_poll: Option<Instant>,
@@ -292,7 +292,32 @@ fn version(s: &str) -> Option<[u32; 3]> {
 }
 
 impl Updater {
-    pub(super) fn check(&mut self, data: &Path) {
+    pub(super) fn sidebar_label(&self) -> String {
+        match &self.available {
+            Some(version) => format!("更新到 {version}"),
+            None => "检查更新".into(),
+        }
+    }
+
+    pub(super) fn open_from_sidebar(&mut self, data: &Path) {
+        if self.can_install_online() {
+            self.confirming_sidebar_update.clone_from(&self.available);
+        } else {
+            self.check(data);
+        }
+    }
+
+    fn can_install_online(&self) -> bool {
+        self.enabled && self.available.is_some() && self.worker.is_none()
+    }
+
+    fn install_available_update(&mut self, data: &Path) {
+        if self.can_install_online() {
+            self.run(data, true, None);
+        }
+    }
+
+    fn check(&mut self, data: &Path) {
         if self.enabled && self.worker.is_none() {
             self.run(data, false, None);
         }
@@ -307,7 +332,6 @@ impl Updater {
                 let _ = previous.wait();
             });
         }
-        self.newer_version = false;
         self.download = None;
         self.downloading_online = install && package.is_none();
         self.last_poll = None;
@@ -349,12 +373,14 @@ impl Updater {
         match finished {
             Ok(None) => return,
             Ok(Some(exit)) => {
-                self.newer_version = !self.installing
+                if !self.installing
                     && exit.success()
-                    && fs::read_to_string(dir.join("version.txt"))
-                        .ok()
-                        .and_then(|s| version(&s))
-                        .is_some_and(|v| Some(v) > version(env!("CARGO_PKG_VERSION")));
+                    && let Ok(text) = fs::read_to_string(dir.join("version.txt"))
+                    && let Some(checked_version) = version(&text)
+                {
+                    self.available = (Some(checked_version) > version(env!("CARGO_PKG_VERSION")))
+                        .then(|| text.trim().to_owned());
+                }
                 if text.is_none() {
                     self.message = "更新任务已停止。请重新检查。".into();
                 }
@@ -418,10 +444,10 @@ impl Updater {
                                 }
                             }
                         } else if ui
-                            .add_enabled(self.newer_version, egui::Button::new("更新"))
+                            .add_enabled(self.can_install_online(), egui::Button::new("更新"))
                             .clicked()
                         {
-                            self.run(data, true, None);
+                            self.install_available_update(data);
                         }
                     });
                     ui.add_space(16.0);
@@ -475,6 +501,28 @@ impl Updater {
                     });
                 });
         });
+        if let Some(version) = &self.confirming_sidebar_update {
+            let confirmation = egui::Modal::new(egui::Id::new("sidebar-update-confirmation")).show(
+                ui.ctx(),
+                |ui| {
+                    ui.heading("确认更新");
+                    ui.label(format!("已发现正式版 {version}。现在下载并安装更新？"));
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            ui.close();
+                        }
+                        ui.button("下载并安装").clicked()
+                    })
+                    .inner
+                },
+            );
+            if confirmation.inner {
+                self.confirming_sidebar_update = None;
+                self.install_available_update(data);
+            } else if confirmation.should_close() {
+                self.confirming_sidebar_update = None;
+            }
+        }
     }
 
     fn request_dir(&self) -> Option<PathBuf> {
@@ -527,7 +575,7 @@ impl Updater {
         {
             let s = body.trim();
             if version(s).is_some_and(|v| Some(v) > version(env!("CARGO_PKG_VERSION")))
-                && self.available.as_deref() != Some(s)
+                && version(s) > self.available.as_deref().and_then(version)
             {
                 self.available = Some(s.to_owned());
                 notice = Some(format!("发现新版 {s}，可点主界面左下角的按钮更新。"));
@@ -580,6 +628,48 @@ mod download_tests {
 #[cfg(test)]
 mod sidebar_hit_test {
     use super::super::*;
+
+    fn render_frame(
+        app: &mut Launcher,
+        ctx: &egui::Context,
+        tick: &mut u32,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) {
+        *tick += 1;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(f64::from(*tick) * 0.2),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+    }
+
+    fn click_sidebar(
+        app: &mut Launcher,
+        ctx: &egui::Context,
+        tick: &mut u32,
+        size: egui::Vec2,
+        x: f32,
+    ) {
+        let pos = egui::pos2(x, size.y - 30.);
+        for phase in [0, 0, 1, 2] {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if phase != 0 {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: phase == 1,
+                    modifiers: Default::default(),
+                });
+            }
+            render_frame(app, ctx, tick, size, events);
+        }
+    }
+
     #[test]
     fn icon_and_label_activate_from_each_page_at_both_sizes() {
         for (width, height) in [(1240., 720.), (760., 520.)] {
@@ -591,36 +681,49 @@ mod sidebar_hit_test {
             for page in Page::ALL {
                 for x in [28., 82.] {
                     app.page = page;
-                    app.updater.available = None;
-                    let pos = egui::pos2(x, height - 30.);
-                    for phase in [0, 0, 1, 2] {
-                        tick += 1;
-                        let mut events = vec![egui::Event::PointerMoved(pos)];
-                        if phase != 0 {
-                            events.push(egui::Event::PointerButton {
-                                pos,
-                                button: egui::PointerButton::Primary,
-                                pressed: phase == 1,
-                                modifiers: Default::default(),
-                            });
-                        }
-                        let _ = ctx.run(
-                            egui::RawInput {
-                                screen_rect: Some(egui::Rect::from_min_size(
-                                    egui::Pos2::ZERO,
-                                    egui::vec2(width, height),
-                                )),
-                                time: Some(tick as f64 * 0.2),
-                                events,
-                                ..Default::default()
-                            },
-                            |ctx| app.render(ctx),
-                        );
-                    }
+                    click_sidebar(&mut app, &ctx, &mut tick, egui::vec2(width, height), x);
                     assert_eq!(app.page, Page::Updates, "{} {} x {}", page.key(), width, x);
+                    assert!(app.updater.confirming_sidebar_update.is_none());
                 }
             }
         }
+    }
+
+    #[test]
+    fn clicking_the_version_on_the_updates_page_opens_a_cancellable_confirmation() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        let mut tick = 0;
+        let size = egui::vec2(760., 520.);
+        app.page = Page::Updates;
+        app.updater.enabled = true;
+        app.updater.available = Some("99.1.2".into());
+        assert_eq!(app.updater.sidebar_label(), "更新到 99.1.2");
+        click_sidebar(&mut app, &ctx, &mut tick, size, 82.);
+        assert_eq!(
+            app.updater.confirming_sidebar_update.as_deref(),
+            Some("99.1.2")
+        );
+        assert!(app.updater.worker.is_none());
+
+        render_frame(&mut app, &ctx, &mut tick, size, Vec::new());
+        render_frame(
+            &mut app,
+            &ctx,
+            &mut tick,
+            size,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.updater.confirming_sidebar_update.is_none());
+        assert!(app.updater.worker.is_none());
+        assert_eq!(app.updater.sidebar_label(), "更新到 99.1.2");
     }
 }
 

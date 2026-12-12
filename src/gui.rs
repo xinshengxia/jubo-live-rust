@@ -10,7 +10,7 @@ use crate::core::{
     TextBorderStyle,
 };
 use crate::{
-    login, platforms,
+    login, platforms, playback,
     sessions::{SessionManager, SessionPhase, SessionSnapshot},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -41,6 +41,7 @@ mod accounts;
 mod ai_panel;
 pub mod badges;
 pub mod data_page;
+mod favorite_entry;
 pub mod file_dialog;
 pub mod observations;
 mod sessions_page;
@@ -555,6 +556,7 @@ pub fn room_format_help_text() -> String {
         "3. 平台:房间：bili:123 / huya:123 / douyu:123 / douyin:123",
         "",
         "B站、抖音房间号必须是纯数字；虎牙、斗鱼可用字母、数字、下划线和连字符。",
+        "也可粘贴 B 站 b23.tv、抖音 v.douyin.com 或带直播间链接的分享文案，按回车解析后选择播放或收藏。",
     ]
     .join("\n")
 }
@@ -810,7 +812,7 @@ enum StoreAction {
     AddFavorite(String, Target),
     RemoveFavorite(Platform, String),
     RecordPlay(String, Target),
-    SavePlayerPath(file_dialog::ToolKind, PathBuf),
+    SavePlayerPath(file_dialog::ToolKind, PathBuf, Option<u64>),
     SaveFont(Option<String>, Option<u8>),
     SaveAutoStart(bool),
     SaveDarkMode(bool),
@@ -881,6 +883,16 @@ enum Event {
         snapshot: Snapshot,
         message: std::result::Result<String, String>,
         quiet: bool,
+        resume_room: Option<u64>,
+    },
+    FavoriteShare {
+        id: u64,
+        result: Result<Favorite, String>,
+    },
+    RoomPlayerChecked {
+        id: u64,
+        tool: file_dialog::ToolKind,
+        result: Result<PathBuf, String>,
     },
     Search {
         id: u64,
@@ -995,6 +1007,9 @@ struct Launcher {
     ai_action_pending: bool,
     /// "我的收藏" page: show the room-input format help dialog.
     format_help_open: bool,
+    favorite_share: Option<favorite_entry::FavoriteShare>,
+    player_setup_for_room: Option<favorite_entry::PlayerSetupForRoom>,
+    room_action_id: u64,
     lookup_more_open: bool,
     lookup_web_search_open: bool,
     /// Selected AI research source on the "查找主播" page.
@@ -1214,6 +1229,9 @@ impl Launcher {
             ai_dialog_message: None,
             ai_action_pending: false,
             format_help_open: false,
+            favorite_share: None,
+            player_setup_for_room: None,
+            room_action_id: 0,
             lookup_more_open: false,
             lookup_web_search_open: false,
             lookup_source: None,
@@ -1394,6 +1412,10 @@ impl Launcher {
     /// a navigation triggered outside the sidebar ("弹幕设置…", "全部会话 →",
     /// "查看诊断日志" or a verification result filling the launch card).
     pub(crate) fn show_page(&mut self, page: Page) {
+        if page != self.page {
+            self.cancel_favorite_share();
+            self.player_setup_for_room = None;
+        }
         self.page = page;
         self.cleanup_confirm = false;
         self.favorite_editor = None;
@@ -1610,7 +1632,7 @@ impl Launcher {
                             }
                             self.tool_feedback =
                                 Some((format!("{report}。正在保存真实程序路径…"), false));
-                            self.send_store(StoreAction::SavePlayerPath(tool, path));
+                            self.send_store(StoreAction::SavePlayerPath(tool, path, None));
                         }
                         Err(error) => {
                             self.tool_feedback = Some((
@@ -1665,6 +1687,7 @@ impl Launcher {
                     snapshot,
                     message,
                     quiet,
+                    resume_room,
                 } => {
                     self.storage_pending = self.storage_pending.saturating_sub(1);
                     match &message {
@@ -1766,7 +1789,19 @@ impl Launcher {
                             self.cancel_search();
                         }
                     }
+                    self.favorite_selected = self
+                        .favorite_selected
+                        .and_then(|index| self.snapshot.favorites.get(index))
+                        .and_then(|selected| {
+                            snapshot.favorites.iter().position(|favorite| {
+                                crate::core::same_room(&selected.target, &favorite.target)
+                            })
+                        });
                     self.snapshot = snapshot;
+                    if let Some(id) = resume_room {
+                        self.resume_room_after_save(id, &message);
+                        continue;
+                    }
                     let ai_feedback = std::mem::take(&mut self.ai_action_pending);
                     match message {
                         Ok(message) if !quiet => {
@@ -1787,6 +1822,10 @@ impl Launcher {
                         }
                         _ => (),
                     }
+                }
+                Event::FavoriteShare { id, result } => self.receive_favorite_share(id, result),
+                Event::RoomPlayerChecked { id, tool, result } => {
+                    self.receive_room_player(id, tool, result)
                 }
                 Event::Search {
                     id,
@@ -2366,15 +2405,29 @@ impl Launcher {
         settings: Settings,
         context: &egui::Context,
     ) {
+        if self.player_setup_for_room.is_some() {
+            return;
+        }
+        let path_error = playback::find_player(player, &settings).err();
+        let launch = SessionLaunch { player, settings };
+        if let Some(error) = path_error {
+            self.offer_player_setup(target, launch, error.to_string());
+        } else {
+            self.start_ready_playback(target, launch);
+        }
+        context.request_repaint();
+    }
+
+    fn start_ready_playback(&mut self, target: Target, launch: SessionLaunch) {
         self.request_room_badge(&target);
-        let overlay_enabled = settings.overlay.enabled && settings.auto_start;
-        let launch = SessionLaunch {
-            player,
-            settings: settings.clone(),
-        };
+        let overlay_enabled = launch.settings.overlay.enabled && launch.settings.auto_start;
         let result = CookieVault::open(self.snapshot.root.join("credentials")).and_then(|vault| {
-            self.sessions
-                .start(target.clone(), player, settings, Some(vault))
+            self.sessions.start(
+                target.clone(),
+                launch.player,
+                launch.settings.clone(),
+                Some(vault),
+            )
         });
         match result {
             Ok(id) => {
@@ -2391,8 +2444,6 @@ impl Launcher {
             }
             Err(error) => self.set_status(format!("无法创建播放会话：{error:#}"), true),
         }
-        let _ = context;
-        context.request_repaint();
     }
 
     fn add_current_favorite(&mut self) {
@@ -3484,6 +3535,10 @@ fn spawn_store_worker(
     thread::spawn(move || {
         while let Ok(action) = receiver.recv() {
             let quiet = matches!(&action, StoreAction::RecordPlay(_, _));
+            let resume_room = match &action {
+                StoreAction::SavePlayerPath(_, _, id) => *id,
+                _ => None,
+            };
             let exiting = match &action {
                 StoreAction::AccountLogout(platform) => Some(*platform),
                 _ => None,
@@ -3501,7 +3556,7 @@ fn spawn_store_worker(
                     .record_play(name, target)
                     .map(|_| "播放历史已更新。".to_owned())
                     .map_err(|error| format!("更新播放历史失败：{error:#}")),
-                StoreAction::SavePlayerPath(tool, path) => store
+                StoreAction::SavePlayerPath(tool, path, _) => store
                     .save_tool_paths([(tool, path)])
                     .map(|_| "播放器路径已保存。下次播放使用新设置。".to_owned())
                     .map_err(|error| format!("保存设置失败：{error:#}")),
@@ -3597,6 +3652,7 @@ fn spawn_store_worker(
                     snapshot: Snapshot::from_store(&store),
                     message: result,
                     quiet,
+                    resume_room,
                 })
                 .is_err()
             {

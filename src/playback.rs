@@ -2446,6 +2446,17 @@ where
         }
     };
     let player_pid = player_child.id();
+    #[cfg(windows)]
+    if player == Player::Mpv
+        && let Some(hints) = &title_hints
+        && let Err(error) = crate::audio_route::start(&player_child, &hints.paths().state)
+    {
+        crate::diag::log(
+            "playback",
+            crate::diag::Level::Warn,
+            &format!("无法监测默认音频设备：{error}"),
+        );
+    }
     if let Err(error) = control.check_start() {
         terminate(&mut player_child);
         if let Some(mut child) = relay.take() {

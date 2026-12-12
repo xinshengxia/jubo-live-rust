@@ -1674,7 +1674,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "live-hub-rust"
-version = "1.1.12"
+version = "1.1.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1695,6 +1695,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

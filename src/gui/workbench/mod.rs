@@ -1158,7 +1158,9 @@ impl Launcher {
         // ui-shot never captures a dialog on every page.
         if self.page == Page::Favorites {
             self.format_help_dialog(context);
+            self.favorite_share_dialog(context);
         }
+        self.player_setup_dialog(context);
         if self.page == Page::Lookup {
             self.ai_settings_dialog(context);
         }
@@ -1377,12 +1379,7 @@ impl Launcher {
             pos2(rect.left() + NAV_INDENT, rect.bottom() - 48.0),
             vec2(rect.width() - 2.0 * NAV_INDENT, 36.0),
         );
-        let label = self
-            .updater
-            .available
-            .as_ref()
-            .map(|v| format!("更新至 {v}"))
-            .unwrap_or_else(|| "检查更新".into());
+        let label = self.updater.sidebar_label();
         let style = if self.page == Page::Updates {
             Btn::Primary
         } else {
@@ -1390,7 +1387,7 @@ impl Launcher {
         };
         if button_with_icon(ui, update, &label, style, pal, true, Some(Glyph::Refresh)).clicked() {
             self.show_page(Page::Updates);
-            self.updater.check(&self.snapshot.root);
+            self.updater.open_from_sidebar(&self.snapshot.root);
         }
     }
 

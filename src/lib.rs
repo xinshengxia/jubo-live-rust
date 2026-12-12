@@ -1,4 +1,6 @@
 pub mod ai;
+#[cfg(windows)]
+mod audio_route;
 pub mod auth;
 pub mod avatars;
 pub mod broadcast;
