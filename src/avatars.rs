@@ -371,7 +371,12 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        // Change the predicate under the same mutex used by worker_loop.
+        // Otherwise a worker can miss the notification just before wait().
+        {
+            let _queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.shutdown.store(true, Ordering::Release);
+        }
         self.shared.wake.notify_all();
         // Workers only hold Arc<Shared>, never this Inner, so joining here cannot
         // deadlock. A worker inside a transport call finishes at the transport's
@@ -920,6 +925,31 @@ mod tests {
         fn fetch(&self, _url: &str) -> Option<Vec<u8>> {
             Some(self.payload.clone())
         }
+    }
+
+    #[test]
+    fn dropping_idle_avatar_pools_during_startup_joins_all_workers() {
+        let (done, received) = std::sync::mpsc::channel();
+        let owner = thread::spawn(move || {
+            let directory = tempfile::tempdir().unwrap();
+            let transport = Arc::new(FakeTransport {
+                avatar: None,
+                payload: Vec::new(),
+                calls: AtomicUsize::new(0),
+            });
+            for _ in 0..16 {
+                drop(AvatarService::with_transport(
+                    directory.path(),
+                    transport.clone(),
+                    AvatarLimits::default(),
+                ));
+            }
+            let _ = done.send(());
+        });
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("idle worker shutdown stalled");
+        owner.join().unwrap();
     }
 
     #[test]

@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -1095,8 +1096,10 @@ impl Store {
         );
         reject_link(&root)?;
         fs::create_dir_all(&root).context("Cannot create store directory")?;
-        let _lock = StoreLock::acquire(&root)?;
-        let state = read_state(&root)?;
+        let state = {
+            let _lock = StoreLock::acquire(&root)?;
+            read_state(&root)?
+        };
         Ok(Self { root, state })
     }
 
@@ -1611,10 +1614,65 @@ pub(crate) fn write_atomic_file(destination: &Path, bytes: &[u8]) -> Result<()> 
     Ok(())
 }
 
-struct StoreLock(File);
+// File-lock polling alone lets a busy writer reacquire the lock between
+// every two polls. Queue local callers per directory and let only the head
+// contend for the cross-process lock. Never hold this mutex during I/O.
+type StoreQueue = VecDeque<Arc<Condvar>>;
+static STORE_QUEUES: Mutex<BTreeMap<PathBuf, StoreQueue>> = Mutex::new(BTreeMap::new());
 
-impl StoreLock {
-    fn acquire(root: &Path) -> Result<Self> {
+struct StoreTurn<'a> {
+    root: &'a Path,
+    ready: Arc<Condvar>,
+}
+
+impl<'a> StoreTurn<'a> {
+    fn enqueue(root: &'a Path) -> Self {
+        let ready = Arc::new(Condvar::new());
+        STORE_QUEUES
+            .lock()
+            .unwrap()
+            .entry(root.to_owned())
+            .or_default()
+            .push_back(ready.clone());
+        Self { root, ready }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> Result<()> {
+        let mut queues = STORE_QUEUES.lock().unwrap();
+        while !Arc::ptr_eq(&queues[self.root][0], &self.ready) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Store is busy; retry the operation");
+            };
+            (queues, _) = self.ready.wait_timeout(queues, left).unwrap();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StoreTurn<'_> {
+    fn drop(&mut self) {
+        let mut queues = STORE_QUEUES.lock().unwrap();
+        let queue = queues.get_mut(self.root).unwrap();
+        // A timed-out caller can leave from the middle of the queue.
+        queue.retain(|ticket| !Arc::ptr_eq(ticket, &self.ready));
+        if let Some(next) = queue.front() {
+            next.notify_one();
+        } else {
+            queues.remove(self.root);
+        }
+    }
+}
+
+struct StoreLock<'a> {
+    file: File,
+    _turn: StoreTurn<'a>,
+}
+
+impl<'a> StoreLock<'a> {
+    fn acquire(root: &'a Path) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let turn = StoreTurn::enqueue(root);
+        turn.wait_until(deadline)?;
         let path = root.join(LOCK_FILE);
         reject_link(&path)?;
         let file = OpenOptions::new()
@@ -1628,10 +1686,9 @@ impl StoreLock {
             file.metadata()?.is_file(),
             "Store lock must be a regular file"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self(file)),
+                Ok(()) => return Ok(Self { file, _turn: turn }),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
                         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
@@ -1648,15 +1705,38 @@ impl StoreLock {
     }
 }
 
-impl Drop for StoreLock {
+impl Drop for StoreLock<'_> {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_turns_are_fifo_per_directory_and_skip_cancelled_waiters() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let first = StoreTurn::enqueue(root);
+        let cancelled = StoreTurn::enqueue(root);
+        let next = StoreTurn::enqueue(root);
+        first.wait_until(Instant::now()).unwrap();
+        assert!(cancelled.wait_until(Instant::now()).is_err());
+        drop(cancelled);
+        StoreTurn::enqueue(&root.join("other"))
+            .wait_until(Instant::now())
+            .unwrap();
+        drop(first);
+        let returning = StoreTurn::enqueue(root);
+        assert!(returning.wait_until(Instant::now()).is_err());
+        next.wait_until(Instant::now()).unwrap();
+        drop(next);
+        returning.wait_until(Instant::now()).unwrap();
+        drop(returning);
+        assert!(!STORE_QUEUES.lock().unwrap().contains_key(root));
+    }
 
     #[test]
     fn atomic_export_preserves_existing_file_when_destination_is_ineligible() {

@@ -1,7 +1,7 @@
 use live_hub_rust::core::{HISTORY_LIMIT, Platform, Quality, Settings, Store, Target};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier};
+use std::sync::Barrier;
 use tempfile::tempdir;
 
 fn target(value: &str) -> Target {
@@ -198,13 +198,13 @@ fn stale_instances_merge_individual_mutations_instead_of_losing_updates() {
 fn concurrent_store_writers_preserve_all_distinct_favorites() {
     let directory = tempdir().unwrap();
     let root = directory.path().join("store");
-    let barrier = Arc::new(Barrier::new(4));
-    let writers: Vec<_> = (0..4)
-        .map(|writer| {
-            let root = root.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let mut store = Store::open(root).unwrap();
+    let stores: Vec<_> = (0..4).map(|_| Store::open(root.clone()).unwrap()).collect();
+    let barrier = Barrier::new(stores.len());
+    // Join every writer before dropping the temporary directory, even on panic.
+    std::thread::scope(|scope| {
+        for (writer, mut store) in stores.into_iter().enumerate() {
+            let barrier = &barrier;
+            scope.spawn(move || {
                 barrier.wait();
                 for index in 0..10 {
                     let room = writer * 10 + index + 1;
@@ -212,13 +212,20 @@ fn concurrent_store_writers_preserve_all_distinct_favorites() {
                         .add_favorite(format!("Synthetic {room}"), target(&format!("bili:{room}")))
                         .unwrap();
                 }
-            })
-        })
-        .collect();
-    for writer in writers {
-        writer.join().unwrap();
+            });
+        }
+    });
+    let reopened = Store::open(root).unwrap();
+    assert_eq!(reopened.favorites().len(), 40);
+    for room in 1..=40 {
+        let expected = target(&format!("bili:{room}"));
+        assert!(
+            reopened.favorites().iter().any(|favorite| {
+                favorite.target == expected && favorite.name == format!("Synthetic {room}")
+            }),
+            "missing favorite {room}"
+        );
     }
-    assert_eq!(Store::open(root).unwrap().favorites().len(), 40);
 }
 
 #[test]
