@@ -1,0 +1,1716 @@
+use super::*;
+use crate::core::ScCorner;
+use crate::danmaku::DanmakuMessage;
+
+fn area() -> Option<ClientArea> {
+    Some(ClientArea {
+        left: -1920,
+        top: 10,
+        width: 1920,
+        height: 1080,
+    })
+}
+fn super_chat(id: &str, user: &str, text: &str, price_cents: u64, duration_secs: u32) -> SuperChat {
+    SuperChat {
+        id: id.into(),
+        user: user.into(),
+        text: text.into(),
+        price_cents,
+        duration_secs,
+        message_trans: String::new(),
+        face: String::new(),
+        face_frame: String::new(),
+        user_level: 0,
+        guard_level: 0,
+        medal: None,
+        background_color: 0xedf5ff,
+        background_bottom_color: 0x2a60b2,
+        background_color_start: 0x3171d2,
+        message_font_color: 0xa3f6ff,
+        name_color: 0x666666,
+    }
+}
+
+fn rich_message() -> DanmakuMessage {
+    DanmakuMessage {
+        image_url: None,
+        id: "id".into(),
+        user: "观众甲".into(),
+        text: "合成弹幕".into(),
+        color: 0xffffff,
+        mode: danmaku::DanmakuMode::Scroll,
+        font_size: 25,
+        user_id: 42,
+        user_level: 18,
+        guard_level: 3,
+        medal: Some(danmaku::Medal {
+            name: "合成".into(),
+            level: 12,
+            color: 0x123456,
+        }),
+        image_width: 0,
+        image_height: 0,
+        image_large: false,
+    }
+}
+
+#[test]
+fn visibility_requires_foreground_live_player_and_useful_client_area() {
+    assert!(should_show(true, true, false, true, area()));
+    assert!(!should_show(false, true, false, true, area()));
+    assert!(!should_show(true, false, false, true, area()));
+    assert!(!should_show(true, true, true, true, area()));
+    assert!(!should_show(true, true, false, false, area()));
+    assert!(!should_show(true, true, false, true, None));
+    assert!(!should_show(
+        true,
+        true,
+        false,
+        true,
+        Some(ClientArea {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 100
+        })
+    ));
+    assert!(!should_show(
+        true,
+        true,
+        false,
+        true,
+        Some(ClientArea {
+            left: 0,
+            top: 0,
+            width: 15,
+            height: 100
+        })
+    ));
+    // Multi-monitor: the origin may be negative (monitor left of the primary).
+    assert!(should_show(
+        true,
+        true,
+        false,
+        true,
+        Some(ClientArea {
+            left: -3840,
+            top: -200,
+            width: 3840,
+            height: 2160
+        })
+    ));
+    assert!(should_show(
+        true,
+        true,
+        false,
+        true,
+        Some(ClientArea {
+            left: 1920,
+            top: 0,
+            width: 16,
+            height: 16
+        })
+    ));
+}
+
+#[test]
+fn font_size_steps_are_clamped_to_the_supported_range() {
+    assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+    assert_eq!(clamp_font_size(f32::NEG_INFINITY), DEFAULT_FONT_SIZE);
+    assert_eq!(clamp_font_size(0.0), MIN_FONT_SIZE);
+    assert_eq!(clamp_font_size(999.0), MAX_FONT_SIZE);
+    assert_eq!(clamp_font_size(27.0), 27.0);
+    assert_eq!(step_font_size(MAX_FONT_SIZE, 1.0), MAX_FONT_SIZE);
+    assert_eq!(step_font_size(MIN_FONT_SIZE, -1.0), MIN_FONT_SIZE);
+    assert_eq!(step_font_size(27.0, 1.0), 29.0);
+    assert_eq!(step_font_size(27.0, -1.0), 25.0);
+    assert_eq!(step_font_size(27.0, f32::NAN), 27.0);
+    assert_eq!(
+        step_font_size(f32::INFINITY, -1.0),
+        DEFAULT_FONT_SIZE - FONT_STEP
+    );
+    assert_eq!(step_font_size(18.0, 0.5), 19.0);
+}
+
+#[test]
+fn dpi_scale_is_clamped_and_falls_back_for_invalid_values() {
+    assert!((dpi_scale(1.0) - 1.0).abs() < f32::EPSILON);
+    assert!((dpi_scale(1.5) - 1.5).abs() < f32::EPSILON);
+    assert_eq!(dpi_scale(0.0), 1.0);
+    assert_eq!(dpi_scale(-2.0), 1.0);
+    assert_eq!(dpi_scale(f32::NAN), 1.0);
+    assert_eq!(dpi_scale(0.1), MIN_DPI);
+    assert_eq!(dpi_scale(10.0), MAX_DPI);
+}
+
+#[test]
+fn physical_font_size_maps_to_egui_points_per_dpi() {
+    assert!((font_points(27.0, 1.0) - 27.0).abs() < 1e-4);
+    assert!((font_points(27.0, 1.5) - 18.0).abs() < 1e-4);
+    assert!((font_points(27.0, 2.0) - 13.5).abs() < 1e-4);
+    assert!((font_points(27.0, 0.0) - 27.0).abs() < 1e-4);
+    assert!((font_points(9999.0, 1.0) - MAX_FONT_SIZE).abs() < 1e-4);
+    // The physical on-screen size stays constant when Windows scaling changes.
+    for pixels_per_point in [1.0_f32, 1.25, 1.5, 2.0] {
+        let scale = dpi_scale(pixels_per_point);
+        let physical = font_points(30.0, pixels_per_point) * scale;
+        assert!(
+            (physical - 30.0).abs() < 1e-3,
+            "dpi {pixels_per_point}: {physical}"
+        );
+    }
+    assert!((line_height_points(27.0, 2.0) - 13.5 * LINE_HEIGHT_FACTOR).abs() < 1e-4);
+    // Speed is now a crossing duration: 100 % -> 8 s, 25 % -> 32 s,
+    // 400 % -> 2 s (legacy SpeedPercent steps 60/80/100/130/170 are inside).
+    assert!((danmaku_duration_secs(100) - 8.0).abs() < 1e-6);
+    assert!((danmaku_duration_secs(25) - 32.0).abs() < 1e-6);
+    assert!((danmaku_duration_secs(400) - 2.0).abs() < 1e-6);
+    assert!((danmaku_duration_secs(170) - 8.0 / 1.7).abs() < 1e-6);
+}
+
+#[test]
+fn hotkeys_map_only_f7_to_f10_and_mutate_settings() {
+    assert_eq!(hotkey_for(egui::Key::F7), Some(OverlayHotkey::FontSmaller));
+    assert_eq!(hotkey_for(egui::Key::F8), Some(OverlayHotkey::FontLarger));
+    assert_eq!(
+        hotkey_for(egui::Key::F9),
+        Some(OverlayHotkey::ToggleDanmaku)
+    );
+    assert_eq!(
+        hotkey_for(egui::Key::F10),
+        Some(OverlayHotkey::ToggleSuperChat)
+    );
+    assert_eq!(hotkey_for(egui::Key::F6), None);
+    assert_eq!(hotkey_for(egui::Key::A), None);
+    let mut settings = DisplaySettings::default();
+    let message = settings.apply(OverlayHotkey::FontLarger);
+    let expected = DEFAULT_FONT_SIZE + FONT_STEP;
+    assert!(
+        message.contains(&format!("{}", expected as i32)),
+        "{message}"
+    );
+    assert_eq!(settings.font_size, expected);
+    settings.font_size = MAX_FONT_SIZE;
+    settings.apply(OverlayHotkey::FontLarger);
+    assert_eq!(settings.font_size, MAX_FONT_SIZE);
+    settings.font_size = MIN_FONT_SIZE;
+    settings.apply(OverlayHotkey::FontSmaller);
+    assert_eq!(settings.font_size, MIN_FONT_SIZE);
+    settings.apply(OverlayHotkey::ToggleSuperChat);
+    assert!(!settings.super_chat_visible);
+    assert!(settings.danmaku_visible);
+    settings.apply(OverlayHotkey::ToggleDanmaku);
+    assert!(!settings.danmaku_visible);
+    settings.apply(OverlayHotkey::ToggleSuperChat);
+    assert!(settings.super_chat_visible);
+    assert!(!settings.danmaku_visible);
+}
+
+#[test]
+fn hint_line_mentions_all_shortcuts_and_current_state() {
+    let settings = DisplaySettings::default();
+    let hint = hint_text(&settings);
+    for token in ["F7", "F8", "F9", "F10", "25"] {
+        assert!(hint.contains(token), "{hint}");
+    }
+    assert!(hint.contains("弹幕开") && hint.contains("SC开"), "{hint}");
+    let mut hidden = DisplaySettings {
+        danmaku_visible: false,
+        super_chat_visible: false,
+        ..DisplaySettings::default()
+    };
+    hidden.adjust_font(1.0);
+    let hint = hint_text(&hidden);
+    assert!(hint.contains("弹幕关") && hint.contains("SC关"), "{hint}");
+    assert!(hint.contains("27px"), "{hint}");
+}
+
+#[test]
+fn super_chat_text_truncation_is_character_aware() {
+    assert_eq!(truncate_chars("short", 10), "short");
+    assert_eq!(truncate_chars("", 10), "");
+    assert_eq!(truncate_chars("abcdef", 0), "");
+    assert_eq!(truncate_chars("abcdef", 1), "…");
+    assert_eq!(truncate_chars("abcdef", 3), "ab…");
+    let cjk = "直".repeat(SC_TEXT_MAX_CHARS + 50);
+    let truncated = truncate_chars(&cjk, SC_TEXT_MAX_CHARS);
+    assert_eq!(truncated.chars().count(), SC_TEXT_MAX_CHARS);
+    assert!(truncated.ends_with('…'));
+    assert_eq!(
+        truncated
+            .chars()
+            .filter(|character| *character == '直')
+            .count(),
+        SC_TEXT_MAX_CHARS - 1
+    );
+    let emoji = "😀".repeat(10);
+    let truncated = truncate_chars(&emoji, 5);
+    assert_eq!(truncated.chars().count(), 5);
+    assert!(truncated.ends_with('…'));
+    assert!(truncated.is_char_boundary(truncated.len()));
+}
+
+#[test]
+fn super_chat_stack_keeps_every_card_up_to_the_hard_cap() {
+    // The legacy widget never dropped cards at the scroll threshold: it kept
+    // up to 200 and scrolled the overflow. The hard cap only guards memory.
+    let mut stack = ScCardStack::new();
+    for index in 0..12 {
+        let pushed = stack.push(
+            index as f64,
+            &super_chat(&format!("id-{index}"), "用户", "内容", 1000, 3600),
+        );
+        assert!(pushed.is_some());
+    }
+    assert_eq!(stack.len(), 12);
+    let ids: Vec<&str> = stack.cards().iter().map(|card| card.id.as_str()).collect();
+    assert_eq!(ids[0], "id-0");
+    assert_eq!(ids[11], "id-11");
+    for index in 12..(MAX_SC_CARDS + 5) {
+        let _ = stack.push(
+            index as f64,
+            &super_chat(&format!("id-{index}"), "用户", "内容", 1000, 3600),
+        );
+    }
+    assert_eq!(stack.len(), MAX_SC_CARDS);
+    assert_eq!(MAX_SC_CARDS, 200);
+}
+
+#[test]
+fn super_chat_cards_expire_after_the_platform_duration() {
+    // The legacy widget showed a card for exactly the server duration
+    // (2 yuan -> 5 s, 30 yuan -> 60 s, 2000 yuan -> 300 s); no 8 s cap.
+    assert_eq!(card_lifetime_secs(0), 1.0);
+    assert_eq!(card_lifetime_secs(3), 3.0);
+    assert_eq!(card_lifetime_secs(60), 60.0);
+    assert_eq!(card_lifetime_secs(300), 300.0);
+    assert_eq!(card_lifetime_secs(u32::MAX), 3600.0);
+    let mut stack = ScCardStack::new();
+    assert!(
+        stack
+            .push(0.0, &super_chat("a", "u", "t", 100, 60))
+            .is_some()
+    );
+    assert!(
+        stack
+            .push(1.0, &super_chat("b", "u", "t", 100, 60))
+            .is_some()
+    );
+    assert_eq!(stack.prune(59.999), 0);
+    assert_eq!(stack.prune(60.0), 1);
+    assert_eq!(stack.len(), 1);
+    assert_eq!(stack.cards()[0].id, "b");
+    assert_eq!(stack.prune(60.999), 0);
+    assert_eq!(stack.prune(61.0), 1);
+    assert!(stack.is_empty());
+    assert_eq!(stack.prune(f64::NAN), 0);
+}
+
+#[test]
+fn super_chat_replays_are_deduplicated_and_delete_removes_exact_card() {
+    let mut stack = ScCardStack::new();
+    assert!(
+        stack
+            .push(0.0, &super_chat("dup", "u", "t", 100, 60))
+            .is_some()
+    );
+    assert!(
+        stack
+            .push(0.5, &super_chat("dup", "u", "t", 100, 60))
+            .is_none()
+    );
+    assert_eq!(stack.len(), 1);
+    // Empty ids are not deduplicated and cannot be deleted by address.
+    assert!(
+        stack
+            .push(0.0, &super_chat("", "u2", "t2", 100, 60))
+            .is_some()
+    );
+    assert!(
+        stack
+            .push(0.0, &super_chat("", "u3", "t3", 100, 60))
+            .is_some()
+    );
+    assert_eq!(stack.len(), 3);
+    assert!(!stack.remove("missing"));
+    assert!(!stack.remove(""));
+    assert!(stack.remove("dup"));
+    assert_eq!(stack.len(), 2);
+    assert!(
+        stack
+            .push(f64::NAN, &super_chat("x", "u", "t", 100, 60))
+            .is_none()
+    );
+    assert_eq!(stack.len(), 2);
+    stack.clear();
+    assert!(stack.is_empty());
+}
+
+#[test]
+fn super_chat_cards_store_truncated_text_and_bounded_ids() {
+    let mut stack = ScCardStack::new();
+    let card = stack
+        .push(
+            0.0,
+            &super_chat(
+                &"i".repeat(300),
+                &"粉".repeat(100),
+                &"字".repeat(500),
+                500,
+                60,
+            ),
+        )
+        .expect("card");
+    assert_eq!(card.user.chars().count(), SC_USER_MAX_CHARS);
+    assert_eq!(card.text.chars().count(), SC_TEXT_MAX_CHARS);
+    assert_eq!(card.id.chars().count(), SC_ID_MAX_CHARS);
+    assert!(card.text.ends_with('…'));
+    assert_eq!(card.created, 0.0);
+    assert_eq!(card.expires, 60.0);
+    assert_eq!(card.background_color, 0xedf5ff);
+    // Empty text is allowed (some platforms send price-only messages).
+    let empty = stack
+        .push(1.0, &super_chat("empty", "u", "", 0, 60))
+        .expect("card");
+    assert!(empty.text.is_empty());
+    assert_eq!(format_price(empty.price_cents), "0元");
+}
+
+#[test]
+fn price_label_matches_the_legacy_yuan_wording() {
+    // The legacy widget printed the integer yuan value plus 元.
+    assert_eq!(format_price(0), "0元");
+    assert_eq!(format_price(1), "0.01元");
+    assert_eq!(format_price(100), "1元");
+    assert_eq!(format_price(3000), "30元");
+    assert_eq!(format_price(1234), "12.34元");
+    assert_eq!(
+        format_price(u64::MAX),
+        format!("{}.{:02}元", u64::MAX / 100, u64::MAX % 100)
+    );
+    // Tier colours are still bounded for diagnostics, but the card no
+    // longer paints them (server colours are authoritative).
+    assert_ne!(sc_tier_color(0), sc_tier_color(1));
+    assert_eq!(sc_tier_color(1), sc_tier_color(4_999));
+    assert_ne!(sc_tier_color(4_999), sc_tier_color(5_000));
+}
+
+#[test]
+fn paid_message_surface_alpha_uses_percentage_semantics() {
+    // OpacityPercent=90 means 90 % opaque (alpha 230), not alpha byte 90.
+    assert_eq!(surface_alpha(90, true), 230);
+    assert_eq!(surface_alpha(100, true), 255);
+    assert_eq!(surface_alpha(10, true), 26);
+    assert_eq!(surface_alpha(0, true), surface_alpha(10, true));
+    // Without SolidText the whole window opacity is applied elsewhere.
+    assert_eq!(surface_alpha(90, false), 255);
+}
+
+#[test]
+fn paid_message_geometry_matches_the_legacy_270px_widget() {
+    // 270 px at 100 % scale in the legacy widget: 720p -> 270, 1080p -> 405.
+    assert!((sc_card_width_points(1.0) - 270.0).abs() < 1e-3);
+    assert!((sc_card_width_points(1.5) - 405.0).abs() < 1e-3);
+    assert!((sc_card_width_points(2.0) - 540.0).abs() < 1e-3);
+    assert!((sc_card_width_points(f32::NAN) - 270.0).abs() < 1e-3);
+    // scale = ScScale% * pictureHeight/referenceHeight (ScaleWithWindow).
+    let scale = sc_points_scale(100, 720.0, 720, true);
+    assert!((scale - 1.0).abs() < 1e-3);
+    let scale_hd = sc_points_scale(100, 1080.0, 720, true);
+    assert!((scale_hd - 1.5).abs() < 1e-3);
+    assert!((sc_points_scale(200, 720.0, 720, true) - 2.0).abs() < 1e-3);
+    assert!((sc_points_scale(60, 720.0, 720, true) - 0.6).abs() < 1e-3);
+    assert!((sc_points_scale(100, 720.0, 720, false) - 1.0).abs() < 1e-3);
+    assert_eq!(sc_points_scale(0, f32::NAN, 720, true), 0.6);
+    // Legacy corner margins/gaps: 10 px and 4 px at 100 %.
+    assert!((SC_CARD_MARGIN - 10.0).abs() < 1e-6);
+    assert!((SC_CARD_GAP - 4.0).abs() < 1e-6);
+}
+
+#[test]
+fn danmaku_admission_is_bounded() {
+    assert!(admit_danmaku(0));
+    assert!(admit_danmaku(MAX_ACTIVE_DANMAKU - 1));
+    assert!(!admit_danmaku(MAX_ACTIVE_DANMAKU));
+    assert!(!admit_danmaku(usize::MAX));
+    assert!(MAX_ACTIVE_DANMAKU > 0 && MAX_ACTIVE_DANMAKU <= 600);
+}
+
+#[test]
+fn fatal_connection_error_is_shown_briefly_and_then_closes() {
+    assert!(!fatal_expired(Duration::from_secs_f32(
+        FATAL_DISPLAY_SECS - 0.1
+    )));
+    assert!(fatal_expired(Duration::from_secs_f32(FATAL_DISPLAY_SECS)));
+    assert!(fatal_expired(Duration::from_secs(60)));
+    assert!(!follow_exit_after_fatal(Duration::from_secs_f32(
+        FATAL_DISPLAY_SECS
+    )));
+    assert!(follow_exit_after_fatal(Duration::from_secs_f32(
+        FOLLOW_FATAL_EXIT_SECS
+    )));
+    assert!(FOLLOW_FATAL_EXIT_SECS > FATAL_DISPLAY_SECS);
+}
+
+#[test]
+fn platform_message_colour_is_normalized_to_rgb() {
+    let colour = message_color(0x12_34_56);
+    assert_eq!(
+        (colour.r(), colour.g(), colour.b(), colour.a()),
+        (0x12, 0x34, 0x56, 255)
+    );
+    assert_eq!(message_color(0xff_ff_ff), Color32::WHITE);
+}
+
+#[test]
+fn environment_overrides_are_clamped_and_ignore_invalid_values() {
+    let defaults = settings_from_env(|_| None);
+    assert_eq!(defaults, DisplaySettings::default());
+    let settings = settings_from_env(|key| match key {
+        ENV_FONT_PX => Some(" 33 ".into()),
+        ENV_DANMAKU => Some("OFF".into()),
+        ENV_SUPER_CHAT => Some("show".into()),
+        _ => None,
+    });
+    assert_eq!(settings.font_size, 33.0);
+    assert!(!settings.danmaku_visible);
+    assert!(settings.super_chat_visible);
+    let clamped = settings_from_env(|key| match key {
+        ENV_FONT_PX => Some("9999".into()),
+        _ => None,
+    });
+    assert_eq!(clamped.font_size, MAX_FONT_SIZE);
+    let invalid = settings_from_env(|key| match key {
+        ENV_FONT_PX => Some("not-a-number".into()),
+        ENV_DANMAKU => Some("maybe".into()),
+        ENV_SUPER_CHAT => Some("".into()),
+        _ => None,
+    });
+    assert_eq!(invalid, DisplaySettings::default());
+}
+
+#[test]
+fn diagnostic_fixture_parses_bounded_synthetic_events_offline() {
+    let text = r#"{"initial_delay_ms":1234567,"interval_ms":0,"events":[
+            {"Message":{"id":"m1","user":"合成","text":"弹幕","color":16711680,"mode":"Scroll","font_size":25}},
+            {"SuperChat":{"id":"sc1","user":"舰长","text":"sc","price_cents":3000,"duration_secs":60}},
+            {"Status":"合成状态"}
+        ]}"#;
+    let plan = parse_fixture(text).expect("valid fixture");
+    assert_eq!(plan.initial_delay_ms, FIXTURE_MAX_DELAY_MS);
+    assert_eq!(plan.interval_ms, 1);
+    assert_eq!(plan.events.len(), 3);
+    assert!(matches!(plan.events[0], DanmakuEvent::Message(_)));
+    assert!(matches!(plan.events[1], DanmakuEvent::SuperChat(_)));
+    assert!(matches!(plan.events[2], DanmakuEvent::Status(_)));
+    let defaults = parse_fixture(r#"{"events":[{"Status":"x"}]}"#).expect("defaults");
+    assert_eq!(defaults.initial_delay_ms, 0);
+    assert_eq!(defaults.interval_ms, FIXTURE_INTERVAL_MS);
+    for invalid in [r#"{"events":[]}"#, r#"{}"#, "not json", ""] {
+        assert!(parse_fixture(invalid).is_err(), "{invalid}");
+    }
+    let too_many = serde_json::json!({
+        "events": vec![serde_json::json!({"Status": "x"}); MAX_FIXTURE_EVENTS + 1],
+    });
+    assert!(parse_fixture(&too_many.to_string()).is_err());
+}
+
+#[test]
+fn diagnostic_force_show_is_opt_in_and_default_off() {
+    assert!(!diag_force_show_from(|_| None));
+    for value in ["0", "", "false", "yes", "1 2", "true"] {
+        assert!(
+            !diag_force_show_from(|_| Some(value.to_string())),
+            "{value}"
+        );
+    }
+    assert!(diag_force_show_from(
+        |key| (key == ENV_DIAG_FORCE_SHOW).then(|| "1".to_string())
+    ));
+    assert!(diag_force_show_from(|_| Some(" 1 ".to_string())));
+    assert_eq!(ENV_FIXTURE, "LIVE_HUB_OVERLAY_FIXTURE");
+    assert_eq!(ENV_DIAG_FORCE_SHOW, "LIVE_HUB_OVERLAY_DIAG_FORCE_SHOW");
+}
+
+#[test]
+fn danmaku_label_follows_the_legacy_prefix_order_and_settings() {
+    let message = rich_message();
+    let options = OverlaySettings::default();
+    assert_eq!(message_label(&message, &options), "合成弹幕");
+    let all = OverlaySettings {
+        show_guard: true,
+        show_medal: true,
+        show_user_level: true,
+        show_user_name: true,
+        ..OverlaySettings::default()
+    };
+    assert_eq!(
+        message_label(&message, &all),
+        "[舰长] [合成12] U18 观众甲: 合成弹幕"
+    );
+    let guard_only = OverlaySettings {
+        show_guard: true,
+        ..OverlaySettings::default()
+    };
+    for (level, tag) in [(1, "[总督] "), (2, "[提督] "), (3, "[舰长] ")] {
+        let mut message = rich_message();
+        message.guard_level = level;
+        assert_eq!(
+            message_label(&message, &guard_only),
+            format!("{tag}合成弹幕")
+        );
+    }
+    let mut no_medal_level = rich_message();
+    no_medal_level.medal = Some(danmaku::Medal {
+        name: "合成".into(),
+        level: 0,
+        color: 0,
+    });
+    assert_eq!(
+        message_label(&no_medal_level, &all),
+        "[舰长] U18 观众甲: 合成弹幕"
+    );
+    let long = DanmakuMessage {
+        text: "字".repeat(900),
+        ..rich_message()
+    };
+    assert_eq!(
+        message_label(&long, &options).chars().count(),
+        overlay_truncate_limit()
+    );
+}
+
+fn overlay_truncate_limit() -> usize {
+    512
+}
+
+#[test]
+fn window_relative_font_text_opacity_and_edges_are_bounded() {
+    // A 1080p picture at the 720 reference height scales the base 25px up.
+    assert!((effective_font_px(25.0, 1080.0, 720, true) - 37.5).abs() < 1e-3);
+    assert!((effective_font_px(25.0, 360.0, 720, true) - 12.5).abs() < 1e-3);
+    assert_eq!(effective_font_px(25.0, 1080.0, 720, false), 25.0);
+    assert_eq!(effective_font_px(25.0, f32::NAN, 720, true), 25.0);
+    assert_eq!(effective_font_px(999.0, 1080.0, 720, true), MAX_FONT_SIZE);
+
+    let color = Color32::from_rgb(10, 20, 30);
+    assert_eq!(apply_text_opacity(color, 100).a(), 255);
+    assert_eq!(apply_text_opacity(color, 50).a(), 127);
+    assert_eq!(apply_text_opacity(color, 0).a(), 25);
+    // Colour32 stores premultiplied alpha, so only the alpha channel is a
+    // stable contract here; the RGB channels are derived by egui.
+    assert_eq!(apply_text_opacity(color, 100), color);
+
+    // The outline is a pen around the glyphs: 8 directions, radius bounded
+    // by the font size (penWidth = strokeWidth * max(1, fontSize*0.05)).
+    assert_eq!(stroke_offsets(TextBorderStyle::Outline, 1.0, 25.0).len(), 8);
+    assert_eq!(stroke_offsets(TextBorderStyle::Heavy, 1.0, 25.0).len(), 8);
+    assert_eq!(
+        stroke_offsets(TextBorderStyle::Shadow, 1.0, 25.0),
+        vec![(1.25, 1.25)]
+    );
+    // A larger glyph gets a proportionally larger pen; heavy doubles it.
+    let outline = stroke_offsets(TextBorderStyle::Outline, 1.0, 100.0);
+    assert!((outline[0].0.abs() - 2.5).abs() < 1e-3);
+    let heavy = stroke_offsets(TextBorderStyle::Heavy, 2.0, 100.0);
+    assert!((heavy[0].0.abs() - 10.0).abs() < 1e-3);
+    // Degenerate values fall back to the minimum pen and never explode.
+    assert_eq!(
+        stroke_offsets(TextBorderStyle::Outline, f32::NAN, f32::NAN).len(),
+        8
+    );
+    for (dx, dy) in stroke_offsets(TextBorderStyle::Heavy, 999.0, 999.0) {
+        assert!(dx.abs() <= 32.0 && dy.abs() <= 32.0);
+    }
+
+    // Platform/small emoticons are 1.25x the glyph height; only the
+    // platform "large" flag uses the 1.8x bulge.
+    let (small, small_height) = emoticon_size(20.0, EmoteSizeMode::Small, 32, 32);
+    assert!((small_height - 25.0).abs() < 1e-3);
+    assert!((small - 25.0).abs() < 1e-3);
+    let (wide, _) = emoticon_size(20.0, EmoteSizeMode::Platform, 100, 20);
+    assert!(wide <= 20.0 * 4.0);
+    let (_, large_height) = emoticon_size(20.0, EmoteSizeMode::Large, 0, 0);
+    assert!((large_height - 36.0).abs() < 1e-3);
+}
+
+#[test]
+fn platform_large_marker_never_overrides_a_small_emote_choice() {
+    // Legacy: large = mode==large || (mode==platform && platform large).
+    assert_eq!(
+        effective_emote_size(EmoteSizeMode::Small, true),
+        EmoteSizeMode::Small
+    );
+    assert_eq!(
+        effective_emote_size(EmoteSizeMode::Small, false),
+        EmoteSizeMode::Small
+    );
+    assert_eq!(
+        effective_emote_size(EmoteSizeMode::Platform, true),
+        EmoteSizeMode::Large
+    );
+    assert_eq!(
+        effective_emote_size(EmoteSizeMode::Platform, false),
+        EmoteSizeMode::Platform
+    );
+    assert_eq!(
+        effective_emote_size(EmoteSizeMode::Large, false),
+        EmoteSizeMode::Large
+    );
+    // Reserved rows follow the same effective size as the painter.
+    assert_eq!(emote_rows(true, true, EmoteSizeMode::Small, true), 1);
+    assert_eq!(emote_rows(true, true, EmoteSizeMode::Platform, true), 2);
+    assert_eq!(emote_rows(true, true, EmoteSizeMode::Platform, false), 1);
+    assert_eq!(emote_rows(true, true, EmoteSizeMode::Large, false), 2);
+    assert_eq!(emote_rows(false, true, EmoteSizeMode::Large, true), 1);
+    assert_eq!(emote_rows(true, false, EmoteSizeMode::Large, true), 1);
+}
+
+#[test]
+fn wide_emote_uses_the_same_width_for_rendering_and_reflow() {
+    const URL: &str = "https://i0.hdslb.com/synthetic-layout.png";
+    let ctx = egui::Context::default();
+    let (_, events) = danmaku::bounded_channel(16);
+    let (_, keys) = std::sync::mpsc::channel();
+    let mut options = OverlaySettings::default();
+    options.behavior.show_images = true;
+    options.behavior.merge_duplicates = false;
+    options.show_user_name = true;
+    options.emote_size = EmoteSizeMode::Platform;
+    let mut overlay = Overlay::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        events,
+        Cancellation::new(),
+        Default::default(),
+        options.clone(),
+        true,
+        keys,
+        shared_options(options),
+        None,
+    );
+    overlay.emoticons.clear();
+    assert!(overlay.emoticons.add("[x]", URL));
+    overlay.metrics.width = 960.0;
+    overlay.metrics.font_points = 25.0;
+    overlay.scheduler = LaneScheduler::new(960.0, 128.0, 25.0, 8.0);
+    let inline: danmaku::DanmakuMessage = serde_json::from_str(
+        r#"{"id":"inline","user":"","text":"[x]","mode":"Scroll","color":16777215,"font_size":25}"#,
+    )
+    .unwrap();
+    let mut direct = inline.clone();
+    direct.id = "direct".into();
+    direct.text = "Image unavailable".into();
+    direct.user = "Synthetic viewer".into();
+    direct.font_size = 35;
+    direct.image_url = Some(URL.into());
+
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let font = FontId::proportional(25.0);
+        let fallback = painter
+            .layout_no_wrap("[x]".into(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let measure_inline =
+            |overlay: &Overlay| overlay.scheduled_message_width(&painter, &inline, &font);
+        let draw_inline = |overlay: &mut Overlay| {
+            paint_label_segments(
+                &painter,
+                Pos2::ZERO,
+                "[x]",
+                &font,
+                Color32::WHITE,
+                &overlay.options,
+                &[],
+                None,
+                Some(&overlay.emoticons),
+                None,
+                &mut overlay.image_textures,
+                &overlay.image_loader,
+            )
+        };
+        let direct_font = FontId::proportional(35.0);
+        let direct_fallback = painter
+            .layout_no_wrap(
+                message_label(&direct, &overlay.options),
+                direct_font.clone(),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        assert!(
+            (overlay.scheduled_message_width(&painter, &direct, &direct_font)
+                - (direct_fallback + 8.0))
+                .abs()
+                < 0.01
+        );
+
+        let wide = ctx.load_texture(
+            "synthetic-wide-emoticon",
+            egui::ColorImage::filled([195, 60], Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        overlay.image_textures.insert(URL.into(), wide, false);
+        // During the upload frame the scheduler and the painter still use
+        // the literal code; the fresh texture enters layout together next frame.
+        assert!((measure_inline(&overlay) - (fallback + 8.0)).abs() < 0.01);
+        assert!((draw_inline(&mut overlay) - fallback).abs() < 0.01);
+        let first = overlay
+            .scheduler
+            .push_measured(inline.clone(), fallback + 8.0, 0.0)
+            .unwrap();
+        let second = overlay
+            .scheduler
+            .push_measured(inline.clone(), fallback + 8.0, 0.5)
+            .unwrap();
+        assert_eq!(first.lane, second.lane);
+
+        assert!(overlay.image_textures.begin_frame());
+        assert!((draw_inline(&mut overlay) - 101.56).abs() < 0.1);
+        assert!((measure_inline(&overlay) - 109.56).abs() < 0.1);
+        overlay.reflow_active(&painter, 0.5);
+        let active = overlay.scheduler.active();
+        assert_eq!(active.len(), 2);
+        assert_ne!(active[0].lane, active[1].lane);
+        assert!((active[0].progress(0.5) - first.progress(0.5)).abs() < 0.01);
+
+        let _ = overlay.scheduler.take_active();
+        let prefix = painter
+            .layout_no_wrap(
+                message_prefix(&direct, &overlay.options),
+                direct_font.clone(),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        let direct_width = 35.0 * 1.25 * (195.0 / 60.0) + prefix + 8.0;
+        assert!(
+            (overlay.scheduled_message_width(&painter, &direct, &direct_font) - direct_width).abs()
+                < 0.01
+        );
+        overlay
+            .scheduler
+            .push_measured_scaled(direct.clone(), direct_fallback + 8.0, 1, 1.4, 0.0)
+            .unwrap();
+        overlay.reflow_active(&painter, 0.5);
+        assert!((overlay.scheduler.active()[0].width - direct_width).abs() < 0.01);
+    });
+}
+
+#[test]
+fn highlight_survives_the_duplicate_merge_id_rewrite() {
+    // R08 regression: the pipeline rewrites ids to local-merge-N; storing the
+    // wire id made the painter's lookup miss and dropped the highlight colour.
+    let mut pipeline =
+        crate::chat_pipeline::ChatPipeline::new(crate::core::DanmakuBehavior::default());
+    let wire = rich_message();
+    let first = pipeline.admit(wire.clone(), 0.0).expect("first admitted");
+    assert_ne!(first.message.id, wire.id);
+    assert!(first.message.id.starts_with("local-merge-"));
+    let mut highlighted = std::collections::BTreeSet::new();
+    remember_highlight(&mut highlighted, true, &first.message.id);
+    // The painter resolves the colour on the scheduled item, i.e. this id.
+    assert!(highlighted.contains(&first.message.id));
+    assert!(!highlighted.contains(&wire.id));
+    // A repeat merges into the same group: no new item, same highlighted id.
+    assert!(pipeline.admit(wire.clone(), 0.1).is_none());
+    assert_eq!(pipeline.count(&first.message.id), 2);
+    assert!(highlighted.contains(&first.message.id));
+}
+
+#[test]
+fn local_emoticon_dictionary_wires_the_render_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("emoticons.json");
+    std::fs::write(
+        &path,
+        r#"{"code":0,"data":{"packages":[{"emoticons":[
+                {"emoji":"[合成笑]","url":"https://i0.hdslb.com/bfs/live/synthetic.png"}]}]}}"#,
+    )
+    .unwrap();
+    let dictionary = load_local_emoticons(&path).expect("dictionary");
+    assert_eq!(dictionary.len(), 1);
+    // The text-code segment becomes an image segment in the render path.
+    let segments = label_segments("hi[合成笑]", Some(&dictionary), None);
+    assert!(
+        matches!(
+            segments[1],
+            crate::danmaku::rich::TextSegment::Emoticon { .. }
+        ),
+        "{segments:?}"
+    );
+    // Malformed / missing files degrade to plain text without failing.
+    std::fs::write(&path, "not json").unwrap();
+    assert!(load_local_emoticons(&path).is_none());
+    assert!(load_local_emoticons(&directory.path().join("missing.json")).is_none());
+}
+
+#[test]
+fn local_douyin_emoji_dictionary_wires_the_render_path_too() {
+    // Offline acceptance can point LIVE_HUB_EMOTICON_JSON at the raw
+    // Douyin emoji/list response shape, which is what the live receiver
+    // caches; both shapes must reach the same render path.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("emoji-list.json");
+    std::fs::write(
+        &path,
+        r#"{"status_code":0,"emoji_list":[
+                {"display_name":"[合成捂脸]","emoji_url":{"url_list":[
+                    "https://p3.douyinpic.com/obj/synthetic.webp"]}}]}"#,
+    )
+    .unwrap();
+    let dictionary = load_local_emoticons(&path).expect("douyin dictionary");
+    assert_eq!(dictionary.len(), 1);
+    assert_eq!(
+        dictionary.get("[合成捂脸]"),
+        Some("https://p3.douyinpic.com/obj/synthetic.webp")
+    );
+    let segments = label_segments("[合成捂脸]", Some(&dictionary), None);
+    assert!(
+        matches!(
+            segments.as_slice(),
+            [crate::danmaku::rich::TextSegment::Emoticon { .. }]
+        ),
+        "{segments:?}"
+    );
+}
+
+#[test]
+fn emoji_sheet_default_path_prefers_the_explicit_override_then_executable_assets() {
+    use image::ImageEncoder;
+    let directory = tempfile::tempdir().unwrap();
+    let exe_dir = directory.path().join("exe");
+    let cwd = directory.path().join("cwd");
+    std::fs::create_dir_all(exe_dir.join("assets")).unwrap();
+    std::fs::create_dir_all(cwd.join("assets")).unwrap();
+    let write_png = |path: &Path| {
+        let mut pixels = vec![0u8; 2 * 2 * 4];
+        for (index, byte) in pixels.iter_mut().enumerate() {
+            if index % 4 == 3 {
+                *byte = 255;
+            }
+        }
+        let file = std::fs::File::create(path).unwrap();
+        image::codecs::png::PngEncoder::new(file)
+            .write_image(&pixels, 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+    };
+    // Nothing present yet.
+    assert_eq!(resolve_emoji_sheet(None, Some(&exe_dir), Some(&cwd)), None);
+    // The executable's assets/ wins over the current directory.
+    write_png(&exe_dir.join("assets").join("emoji-sheet.png"));
+    write_png(&cwd.join("assets").join("emoji-sheet.png"));
+    assert_eq!(
+        resolve_emoji_sheet(None, Some(&exe_dir), Some(&cwd)),
+        Some(exe_dir.join("assets").join("emoji-sheet.png"))
+    );
+    // An explicit path still wins, but only when it exists.
+    let explicit = cwd.join("custom.png");
+    assert_eq!(
+        resolve_emoji_sheet(Some(&explicit), Some(&exe_dir), Some(&cwd)),
+        Some(exe_dir.join("assets").join("emoji-sheet.png"))
+    );
+    write_png(&explicit);
+    assert_eq!(
+        resolve_emoji_sheet(Some(&explicit), Some(&exe_dir), Some(&cwd)),
+        Some(explicit)
+    );
+    // A plain emoji-sheet.png next to the executable is also accepted.
+    let bare = directory.path().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    write_png(&bare.join("emoji-sheet.png"));
+    assert_eq!(
+        resolve_emoji_sheet(None, Some(&bare), None),
+        Some(bare.join("emoji-sheet.png"))
+    );
+}
+
+#[test]
+fn bundled_colour_emoji_sheet_loads_with_its_manifest() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("emoji-sheet.png");
+    if !path.is_file() {
+        // The asset is supplied by the packaging step; absence is not a failure
+        // of this unit test.
+        return;
+    }
+    let context = egui::Context::default();
+    let sheet = ColorEmojiSheet::load(&context, &path).expect("bundled sheet decodes");
+    assert!(
+        sheet.width >= 1024 && sheet.height >= 1024,
+        "{}x{}",
+        sheet.width,
+        sheet.height
+    );
+    assert_eq!(sheet.manifest.cell, 40);
+    assert_eq!(sheet.manifest.columns, 48);
+    assert!(sheet.manifest.plain_count > 3000);
+    let (x, y) = sheet.manifest.cell_for(0x1F600, false).expect("known cell");
+    assert!(sheet.cell(x, y).is_some());
+    assert!(sheet.manifest.sequence_count > 100);
+    // egui caps texture side at 2048: the 1920x3360 sheet must be tiled, and
+    // a cell in a later tile must still resolve to a valid texture.
+    assert_eq!(sheet.rows_per_tile, 51 * 40);
+    assert_eq!(sheet.tiles.len(), 2);
+    assert!(
+        sheet
+            .tiles
+            .iter()
+            .all(|tile| tile.height as usize <= MAX_TEXTURE_SIDE
+                && tile.top + tile.height <= sheet.height as u32)
+    );
+    let (last_x, last_y) = sheet
+        .manifest
+        .cell_at(sheet.manifest.plain_count.saturating_sub(1))
+        .expect("last plain cell");
+    assert!(last_y >= sheet.rows_per_tile, "y={last_y}");
+    assert!(sheet.cell(last_x, last_y).is_some());
+}
+
+#[test]
+fn colour_emoji_sheet_loads_from_an_explicit_local_file_with_manifest() {
+    use image::ImageEncoder;
+    let directory = tempfile::tempdir().unwrap();
+    let sheet_path = directory.path().join("emoji-sheet.png");
+    let manifest_path = directory.path().join("emoji-sheet.txt");
+    let mut pixels = vec![0u8; 4 * 4 * 4];
+    for (index, byte) in pixels.iter_mut().enumerate() {
+        if index % 4 == 3 {
+            *byte = 255;
+        }
+    }
+    let file = std::fs::File::create(&sheet_path).unwrap();
+    image::codecs::png::PngEncoder::new(file)
+        .write_image(&pixels, 4, 4, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    std::fs::write(
+        &manifest_path,
+        "CELL=2
+COLUMNS=2
+PLAINCOUNT=2
+PLAIN=2764-2765
+VS=2764-2764
+",
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let sheet = ColorEmojiSheet::load(&ctx, &sheet_path).expect("sheet");
+    assert_eq!((sheet.width, sheet.height), (4, 4));
+    // The sibling manifest is picked up automatically.
+    assert_eq!(sheet.manifest.cell, 2);
+    let (_, uv) = sheet.cell(0, 0).expect("cell");
+    assert!(uv.min.x == 0.0 && uv.max.x > uv.min.x);
+    assert!(sheet.cell(2, 0).is_some());
+    assert!(sheet.cell(4, 4).is_none());
+    // An undecodable sheet stays disabled instead of crashing.
+    std::fs::write(&sheet_path, b"not an image").unwrap();
+    assert!(ColorEmojiSheet::load(&ctx, &sheet_path).is_none());
+}
+
+#[test]
+fn crowded_scaling_and_fixed_overflow_policies_are_pure() {
+    assert_eq!(crowd_scale(0, 150, true, 85), 1.0);
+    assert_eq!(crowd_scale(10, 150, true, 85), 1.0);
+    // 80% occupancy or more shrinks to the configured percentage.
+    assert!((crowd_scale(120, 150, true, 85) - 0.85).abs() < 1e-4);
+    assert_eq!(crowd_scale(150, 150, false, 85), 1.0);
+    assert_eq!(crowd_scale(150, 0, true, 85), 1.0);
+    assert!((crowd_scale(150, 150, true, 255) - 1.0).abs() < 1e-4);
+    assert!((crowd_scale(150, 150, true, 0) - 0.7).abs() < 1e-4);
+
+    let scroll = danmaku::DanmakuMode::Scroll;
+    let top = danmaku::DanmakuMode::Top;
+    let bottom = danmaku::DanmakuMode::Bottom;
+    let reverse = danmaku::DanmakuMode::Reverse;
+    assert_eq!(effective_mode(top, 100.0, 500.0, true), top);
+    assert_eq!(effective_mode(top, 600.0, 500.0, true), scroll);
+    assert_eq!(effective_mode(bottom, 600.0, 500.0, true), scroll);
+    assert_eq!(effective_mode(bottom, 600.0, 500.0, false), bottom);
+    assert_eq!(effective_mode(scroll, 600.0, 500.0, true), scroll);
+    assert_eq!(effective_mode(reverse, 600.0, 500.0, true), reverse);
+}
+
+#[test]
+fn paid_message_layout_matches_the_legacy_corner_geometry() {
+    let area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0));
+    let heights = [60.0, 50.0];
+    let layout = sc_layout(area, ScCorner::TopRight, 1.0, &heights, 6, 0.0, 1.0);
+    assert_eq!(layout.cards.len(), 2);
+    // 270 wide, 10 margin, 12 top gap (legacy ScViewTop for top corners).
+    assert!((layout.cards[0].rect.right() - 390.0).abs() < 1e-3);
+    assert!((layout.cards[0].rect.left() - 120.0).abs() < 1e-3);
+    assert!((layout.cards[0].rect.top() - 12.0).abs() < 1e-3);
+    assert!((layout.cards[1].rect.top() - (12.0 + 60.0 + 4.0)).abs() < 1e-3);
+    // 16 px close button inset 6 px from the card top-right corner.
+    let close = layout.cards[0].close;
+    assert!((close.width() - 16.0).abs() < 1e-3);
+    assert!((close.right() - 384.0).abs() < 1e-3);
+    assert!((close.top() - 18.0).abs() < 1e-3);
+    // A click inside a card toggles the form; the close hotspot wins.
+    assert_eq!(
+        resolve_sc_click(&layout.cards, layout.cards[0].rect.center(), layout.view),
+        ScClick::Toggle(0)
+    );
+    assert_eq!(
+        resolve_sc_click(&layout.cards, close.center(), layout.view),
+        ScClick::Close(0)
+    );
+    assert_eq!(
+        resolve_sc_click(&layout.cards, Pos2::new(5.0, 250.0), layout.view),
+        ScClick::None
+    );
+    assert_eq!(
+        resolve_sc_click(&layout.cards, Pos2::new(900.0, 10.0), layout.view),
+        ScClick::None
+    );
+    // Bottom corners stick to the lower edge and the content anchors bottom.
+    let bottom = sc_layout(area, ScCorner::BottomLeft, 1.0, &heights, 6, 0.0, 1.0);
+    // The legacy stack total includes a trailing gap, so the last card
+    // bottom sits one gap above the view bottom.
+    assert!((bottom.cards[1].rect.bottom() - 286.0).abs() < 1e-3);
+    assert!((bottom.cards[0].rect.bottom() - (286.0 - 50.0 - 4.0)).abs() < 1e-3);
+    assert!((bottom.cards[0].rect.left() - 10.0).abs() < 1e-3);
+    assert!((bottom.view.bottom() - 290.0).abs() < 1e-3);
+}
+
+#[test]
+fn paid_message_scroll_threshold_and_wheel_are_bounded() {
+    let area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0));
+    // 10 cards of 40 + 4 gap = 440 content; threshold 3 => 132 view height.
+    let heights: Vec<f32> = (0..10).map(|_| 40.0).collect();
+    let layout = sc_layout(area, ScCorner::TopRight, 1.0, &heights, 3, 0.0, 1.0);
+    assert!((layout.view.height() - 132.0).abs() < 1e-3);
+    assert!(layout.max_scroll > 0.0);
+    assert!(layout.scrollbar.is_some() && layout.thumb.is_some());
+    // Positive wheel delta shows newer cards (scroll offset decreases), at
+    // 0.6 px per notch, clamped to [0, max].
+    // One legacy notch (raw delta 120) moves a card 72 points; the recorded
+    // value is notches, so 1.0 must move 72 points and 10 notches hit the cap.
+    assert!((sc_scroll_after(100.0, 1.0, 200.0) - 28.0).abs() < 1e-3);
+    assert_eq!(sc_scroll_after(0.0, -1.0, 200.0), 72.0);
+    assert_eq!(sc_scroll_after(100.0, 10.0, 200.0), 0.0);
+    assert_eq!(sc_scroll_after(500.0, 0.0, 200.0), 200.0);
+    assert_eq!(sc_scroll_after(f32::NAN, f32::NAN, 200.0), 0.0);
+    // Two cards fit: no scrollbar and no scrolling.
+    let short = sc_layout(area, ScCorner::TopRight, 1.0, &[40.0, 40.0], 6, 0.0, 1.0);
+    assert!(short.scrollbar.is_none());
+    assert_eq!(short.max_scroll, 0.0);
+    // A scrolled layout moves the newest card up with the offset.
+    let scrolled = sc_layout(area, ScCorner::TopRight, 1.0, &heights, 3, 20.0, 1.0);
+    assert!((scrolled.cards[0].rect.top() - (12.0 - 20.0)).abs() < 1e-3);
+    assert_eq!(scrolled.scroll, 20.0);
+}
+
+#[test]
+fn paid_message_badge_is_content_sized_and_hugs_the_chosen_corner() {
+    let area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0));
+    // The legacy badge is a content-sized pill: text + 20 px / 10 px padding.
+    let badge = sc_badge_rect(area, ScCorner::BottomRight, 1.0, 100.0, 20.0, 1.0);
+    assert!((badge.width() - 120.0).abs() < 1e-3);
+    // Legacy drawn pill height: text + 13*scale padding (~57 px at 2x).
+    assert!((badge.height() - 33.0).abs() < 1e-3);
+    assert!((badge.right() - 390.0).abs() < 1e-3);
+    assert!((badge.bottom() - 290.0).abs() < 1e-3);
+    let top_left = sc_badge_rect(area, ScCorner::TopLeft, 1.0, 100.0, 20.0, 1.0);
+    assert!((top_left.left() - 10.0).abs() < 1e-3);
+    assert!((top_left.top() - 12.0).abs() < 1e-3);
+    // 200 % scale doubles text and margins; the 12 px top offset is a fixed
+    // physical pixel value, so it becomes 6 points at 200 % DPI.
+    let scaled = sc_badge_rect(area, ScCorner::TopLeft, 2.0, 100.0, 20.0, 0.5);
+    assert!((scaled.width() - 140.0).abs() < 1e-3);
+    assert!((scaled.height() - 46.0).abs() < 1e-3);
+    assert!((scaled.left() - 20.0).abs() < 1e-3);
+    assert!((scaled.top() - 6.0).abs() < 1e-3);
+}
+
+#[test]
+fn paid_message_reserved_band_and_progress_are_bounded() {
+    assert_eq!(
+        sc_reserved_band(ScMode::Off, ScCorner::TopRight, 2, 500.0, 10.0, 20.0),
+        None
+    );
+    assert_eq!(
+        sc_reserved_band(ScMode::Full, ScCorner::TopRight, 0, 500.0, 10.0, 20.0),
+        None
+    );
+    let top = sc_reserved_band(ScMode::Full, ScCorner::TopRight, 2, 500.0, 10.0, 20.0).unwrap();
+    assert_eq!(top.0, 0.0);
+    assert!(top.1 <= 500.0);
+    let bottom_band =
+        sc_reserved_band(ScMode::Compact, ScCorner::BottomLeft, 2, 500.0, 10.0, 20.0).unwrap();
+    assert_eq!(bottom_band.1, 500.0);
+    assert!(bottom_band.0 >= 0.0);
+    // A tall stack never reserves more than 60% of the picture.
+    let huge = sc_reserved_band(ScMode::Full, ScCorner::TopRight, 100, 500.0, 10.0, 40.0).unwrap();
+    assert!(huge.1 - huge.0 <= 300.0 + 10.0 + 1e-3);
+
+    assert!((sc_progress_ratio(0.0, 10.0, 0.0) - 1.0).abs() < 1e-6);
+    assert!((sc_progress_ratio(0.0, 10.0, 5.0) - 0.5).abs() < 1e-6);
+    assert_eq!(sc_progress_ratio(0.0, 10.0, 20.0), 0.0);
+    assert_eq!(sc_progress_ratio(10.0, 5.0, 6.0), 1.0);
+    assert_eq!(sc_progress_ratio(f64::NAN, 5.0, 1.0), 1.0);
+}
+
+fn chat_message(text: &str) -> DanmakuMessage {
+    DanmakuMessage {
+        image_url: None,
+        id: text.into(),
+        user: "合成".into(),
+        text: text.into(),
+        color: 0xffffff,
+        mode: danmaku::DanmakuMode::Scroll,
+        font_size: 25,
+        user_id: 0,
+        user_level: 0,
+        guard_level: 0,
+        medal: None,
+        image_width: 0,
+        image_height: 0,
+        image_large: false,
+    }
+}
+
+#[test]
+fn time_sequenced_scrolls_never_share_a_lane_while_visible() {
+    // Regression: the path check must compare both messages at the same
+    // instant. Sampling their entry positions made every later message look
+    // clear of the one already flying on that lane (the user's "same lane
+    // overlap" screenshot).
+    let mut scheduler = LaneScheduler::new(1280.0, 720.0, 25.0, 8.0);
+    let mut now = 0.0_f64;
+    for index in 0..48 {
+        let _ = scheduler.push_measured(
+            chat_message(&format!("msg {index} 长时间文案用于占用轨道与验证")),
+            420.0,
+            now,
+        );
+        now += 0.26;
+        scheduler.advance(now);
+    }
+    for sample in [0.5_f64, 2.0, 4.0, 6.5, 9.0] {
+        let items: Vec<&danmaku::FlyingDanmaku> = scheduler
+            .active()
+            .iter()
+            .filter(|item| item.start <= sample && item.visible(sample))
+            .collect();
+        for (index, left) in items.iter().enumerate() {
+            for right in items.iter().skip(index + 1) {
+                if left.lane != right.lane {
+                    continue;
+                }
+                let (l0, l1) = (left.x(sample), left.x(sample) + left.width);
+                let (r0, r1) = (right.x(sample), right.x(sample) + right.width);
+                assert!(
+                    l1 <= r0 + 0.5 || r1 <= l0 + 0.5,
+                    "lane {} overlaps at t={sample}: {l0}..{l1} vs {r0}..{r1}",
+                    left.lane
+                );
+            }
+        }
+    }
+    // A resize keeps the lanes and must not create same-lane overlap.
+    scheduler.refit(900.0, 540.0, now);
+    for sample in [now, now + 0.5, now + 1.5] {
+        let items: Vec<&danmaku::FlyingDanmaku> = scheduler
+            .active()
+            .iter()
+            .filter(|item| item.visible(sample))
+            .collect();
+        let mut lanes = std::collections::BTreeMap::new();
+        for item in items {
+            if let Some(left) = lanes.insert(item.lane, item) {
+                let right = item;
+                let (l0, l1) = (left.x(sample), left.x(sample) + left.width);
+                let (r0, r1) = (right.x(sample), right.x(sample) + right.width);
+                assert!(
+                    l1 <= r0 + 0.5 || r1 <= l0 + 0.5,
+                    "lane {} overlaps after resize",
+                    item.lane
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn viewport_sync_makes_new_messages_enter_from_the_right_edge() {
+    // The scheduler is constructed with the bootstrap size; a later viewport
+    // sync (font-change path) must move the entry edge with the picture.
+    let mut scheduler = LaneScheduler::new(640.0, 240.0, 25.0, 8.0);
+    let early = scheduler
+        .push_measured(chat_message("early"), 100.0, 0.0)
+        .expect("placed");
+    assert!((early.x(0.0) - 640.0).abs() < 1e-3);
+    scheduler.set_viewport(1280.0, 576.0);
+    assert_eq!(scheduler.viewport(), (1280.0, 576.0));
+    let later = scheduler
+        .push_measured(chat_message("later"), 100.0, 0.0)
+        .expect("placed after sync");
+    assert!(
+        (later.x(0.0) - 1280.0).abs() < 1e-3,
+        "new message must enter at the right edge, x={}",
+        later.x(0.0)
+    );
+    assert!((later.speed - (1280.0 + 100.0) / 8.0).abs() < 1e-3);
+}
+
+#[test]
+fn merged_growth_follows_the_legacy_heat_levels() {
+    assert_eq!(merge_level(1), 0);
+    assert_eq!(merge_level(2), 1);
+    assert_eq!(merge_level(8), 3);
+    assert_eq!(merge_level(32), 5);
+    assert_eq!(merge_level(501), 5);
+    assert!((merge_scale(1, 140) - 1.0).abs() < 1e-6);
+    assert!((merge_scale(2, 140) - 1.08).abs() < 1e-6);
+    assert!((merge_scale(8, 140) - 1.24).abs() < 1e-6);
+    assert!((merge_scale(32, 140) - 1.4).abs() < 1e-6);
+    assert!((merge_scale(32, 999) - 1.8).abs() < 1e-6);
+}
+
+#[test]
+fn scrollbar_drag_maps_to_the_pixel_scroll_offset() {
+    // Track 100..300, thumb 60 high, max scroll 240: drag to the middle.
+    // travel = 200-60 = 140; y=170 is half way -> half of max_scroll.
+    assert!((sc_bar_scroll_for(170.0, 0.0, 100.0, 200.0, 60.0, 240.0) - 120.0).abs() < 1e-3);
+    assert_eq!(sc_bar_scroll_for(0.0, 0.0, 100.0, 200.0, 60.0, 240.0), 0.0);
+    assert_eq!(
+        sc_bar_scroll_for(9999.0, 0.0, 100.0, 200.0, 60.0, 240.0),
+        240.0
+    );
+    // Grab offset keeps the thumb from jumping on mouse-down.
+    // Grabbing 40 px below the thumb top keeps the thumb from jumping.
+    assert!((sc_bar_scroll_for(180.0, 40.0, 100.0, 200.0, 60.0, 240.0) - 68.571_43).abs() < 1e-2);
+    assert_eq!(sc_bar_scroll_for(120.0, 0.0, 100.0, 60.0, 60.0, 240.0), 0.0);
+    assert_eq!(
+        sc_bar_scroll_for(f32::NAN, 0.0, 100.0, 200.0, 60.0, 240.0),
+        0.0
+    );
+}
+
+#[test]
+fn global_hotkey_actions_map_to_overlay_events() {
+    use crate::hotkeys::HotkeyAction;
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::ToggleDanmaku),
+        OverlayHotkey::ToggleDanmaku
+    );
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::CycleSc),
+        OverlayHotkey::CycleSuperChat
+    );
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::ToggleOverlay),
+        OverlayHotkey::ToggleOverlay
+    );
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::AreaUp),
+        OverlayHotkey::AreaLarger
+    );
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::SpeedDown),
+        OverlayHotkey::SpeedSlower
+    );
+    assert_eq!(
+        overlay_hotkey_for(HotkeyAction::DelayMore),
+        OverlayHotkey::DelayMore
+    );
+    // Legacy steps stay sorted so the hotkeys walk them in order.
+    assert!(DISPLAY_AREA_STEPS.windows(2).all(|pair| pair[0] > pair[1]));
+    assert!(SPEED_STEPS.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn queued_hotkeys_from_both_ranges_require_the_current_player() {
+    use crate::hotkeys::{FixedOverlayAction, HotkeyAction, HotkeyEvent};
+    for action in HotkeyAction::ALL {
+        let event = HotkeyEvent::Action(action);
+        assert_eq!(active_overlay_hotkey(event, false), None);
+        assert_eq!(
+            active_overlay_hotkey(event, true),
+            Some(overlay_hotkey_for(action))
+        );
+    }
+    for action in FixedOverlayAction::ALL {
+        let event = HotkeyEvent::Fixed(action);
+        assert_eq!(active_overlay_hotkey(event, false), None);
+        assert_eq!(
+            active_overlay_hotkey(event, true),
+            Some(fixed_overlay_hotkey_for(action))
+        );
+    }
+}
+
+#[test]
+fn scheduler_uses_the_legacy_crossing_duration_and_track_height() {
+    // Standard speed: every message crosses the picture in 8 s, so a long
+    // message moves faster than a short one (legacy speed model).
+    let mut scheduler = LaneScheduler::new(1000.0, 600.0, 20.0, 8.0);
+    let short = scheduler
+        .push_measured(chat_message("short"), 100.0, 0.0)
+        .expect("short");
+    let long = scheduler
+        .push_measured(chat_message("a much longer message"), 400.0, 0.0)
+        .expect("long");
+    assert!((short.speed - (1000.0 + 100.0) / 8.0).abs() < 1e-3);
+    assert!((long.speed - (1000.0 + 400.0) / 8.0).abs() < 1e-3);
+    assert!(long.speed > short.speed);
+    // Entry positions: scroll starts just off the right edge, reverse off
+    // the left edge (legacy 4 px offset).
+    assert!(short.x(0.0) >= 1000.0);
+    let reverse = DanmakuMessage {
+        mode: danmaku::DanmakuMode::Reverse,
+        ..chat_message("reverse")
+    };
+    let placed = scheduler
+        .push_measured(reverse, 100.0, 0.0)
+        .expect("reverse");
+    assert!(placed.x(0.0) <= 0.0);
+    assert!(placed.x(1.0) > placed.x(0.0));
+    // Track height is measured from the font box, not a bare 1.35 factor.
+    assert!((danmaku::track_height_points(20.0, 100) - 33.0).abs() < 1e-3);
+    assert!((danmaku::track_height_points(20.0, 150) - 49.5).abs() < 1e-3);
+    assert!((danmaku::crossing_duration_secs(100) - 8.0).abs() < 1e-6);
+    assert!((danmaku::crossing_duration_secs(200) - 4.0).abs() < 1e-6);
+    assert!((danmaku::crossing_duration_secs(25) - 32.0).abs() < 1e-6);
+}
+
+#[test]
+fn resize_preserves_flight_progress_and_track_instead_of_collapsing() {
+    let mut scheduler = LaneScheduler::new(1240.0, 720.0, 20.0, 8.0);
+    scheduler.set_fixed_layout(100, 100, 6);
+    let mut placed = Vec::new();
+    for index in 0..6 {
+        placed.push(
+            scheduler
+                .push_measured(chat_message(&format!("keep-{index}")), 180.0, 0.0)
+                .expect("six distinct lanes"),
+        );
+    }
+    let lanes: Vec<usize> = placed.iter().map(|item| item.lane).collect();
+    assert_eq!(lanes, vec![0, 1, 2, 3, 4, 5]);
+    // Advance three seconds: each message has travelled 3/8 of its path.
+    let now = 3.0;
+    let progress_before: Vec<f32> = placed.iter().map(|item| item.progress(now)).collect();
+    assert!((progress_before[0] - 3.0 / 8.0).abs() < 1e-3);
+    scheduler.refit(1920.0, 1080.0, now);
+    assert_eq!(scheduler.active().len(), 6, "resize must not drop danmaku");
+    let after: Vec<&danmaku::FlyingDanmaku> = scheduler.active().iter().collect();
+    let after_lanes: Vec<usize> = after.iter().map(|item| item.lane).collect();
+    assert_eq!(after_lanes, vec![0, 1, 2, 3, 4, 5], "lanes must be kept");
+    for (index, item) in after.iter().enumerate() {
+        // Same completed fraction, but the speed belongs to the new width.
+        assert!(
+            (item.progress(now) - progress_before[index]).abs() < 0.02,
+            "progress moved: {} vs {}",
+            item.progress(now),
+            progress_before[index]
+        );
+        assert!((item.viewport_width - 1920.0).abs() < 1e-3);
+        assert!(
+            (item.speed - (1920.0 + item.width) / 8.0).abs() < 1e-3,
+            "speed not recomputed: {}",
+            item.speed
+        );
+    }
+    // No two messages on the same lane overlap after the resize.
+    for (index, left) in after.iter().enumerate() {
+        for right in after.iter().skip(index + 1) {
+            if left.lane != right.lane {
+                continue;
+            }
+            let (left_x, right_x) = (left.x(now), right.x(now));
+            let (l0, l1) = (
+                left_x.min(left_x + left.width),
+                left_x.max(left_x + left.width),
+            );
+            let (r0, r1) = (
+                right_x.min(right_x + right.width),
+                right_x.max(right_x + right.width),
+            );
+            assert!(l1 <= r0 || r1 <= l0, "same-lane overlap after resize");
+        }
+    }
+    assert_eq!(scheduler.active()[0].y, 0.0);
+    // A shrink then restore keeps the layer bounded and the lanes unique.
+    scheduler.refit(800.0, 450.0, now + 0.5);
+    scheduler.refit(1240.0, 720.0, now + 1.0);
+    let mut seen = std::collections::BTreeSet::new();
+    for item in scheduler.active() {
+        assert!(seen.insert(item.lane), "duplicate lane after resize");
+        assert!(item.y + item.height <= 720.0 + 0.5);
+    }
+}
+
+#[test]
+fn fixed_zones_limits_and_four_second_lifetime_are_enforced() {
+    // Font 20 => 33 pt tracks. A 100 % top zone keeps every row legal.
+    let mut scheduler = LaneScheduler::new(500.0, 400.0, 20.0, 8.0);
+    scheduler.set_fixed_layout(100, 100, 1);
+    let top = DanmakuMessage {
+        mode: danmaku::DanmakuMode::Top,
+        ..chat_message("top")
+    };
+    let placed = scheduler
+        .push_measured(top.clone(), 100.0, 0.0)
+        .expect("first top");
+    // Fixed rows live for the legacy 4 seconds.
+    assert!(placed.visible(3.9));
+    assert!(!placed.visible(4.0));
+    assert!(scheduler.push_measured(top, 100.0, 0.0).is_none());
+
+    let mut scheduler = LaneScheduler::new(500.0, 400.0, 20.0, 8.0);
+    scheduler.set_fixed_layout(100, 100, 6);
+    let bottom = DanmakuMessage {
+        mode: danmaku::DanmakuMode::Bottom,
+        ..chat_message("bottom")
+    };
+    for _ in 0..6 {
+        assert!(scheduler.push_measured(bottom.clone(), 80.0, 0.0).is_some());
+    }
+    assert!(scheduler.push_measured(bottom, 80.0, 0.0).is_none());
+    // Bottom rows hug the lower edge.
+    let lowest = scheduler
+        .active()
+        .iter()
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("bottom rows");
+    assert!((lowest.y + lowest.height - 400.0).abs() < 0.5);
+}
+
+#[test]
+fn reserved_areas_become_lane_bands_in_points() {
+    let areas = vec![
+        PercentRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 8,
+        },
+        PercentRect {
+            x: 0,
+            y: 85,
+            width: 100,
+            height: 15,
+        },
+    ];
+    let bands = reserved_bands_from_areas(&areas, 1000.0);
+    assert_eq!(bands.len(), 2);
+    assert!((bands[0].0 - 0.0).abs() < 1e-3 && (bands[0].1 - 80.0).abs() < 1e-3);
+    assert!((bands[1].0 - 850.0).abs() < 1e-3 && (bands[1].1 - 1000.0).abs() < 1e-3);
+    assert!(reserved_bands_from_areas(&areas, 0.0).is_empty());
+    assert!(reserved_bands_from_areas(&areas, f32::NAN).is_empty());
+
+    let mut scheduler = LaneScheduler::new(500.0, 200.0, 20.0, 8.0);
+    scheduler.set_line_gap_percent(100);
+    scheduler.set_reserved_bands(vec![(0.0, 33.0)]);
+    let placed = scheduler
+        .push_measured(chat_message("reserved"), 100.0, 0.0)
+        .expect("lane below the reserved band");
+    assert!(placed.y >= 33.0, "y={}", placed.y);
+    scheduler.set_reserved_bands(vec![(0.0, 200.0)]);
+    assert!(
+        scheduler
+            .push_measured(chat_message("blocked"), 100.0, 0.0)
+            .is_none()
+    );
+    scheduler.set_reserved_bands(Vec::new());
+    scheduler.set_line_gap_percent(200);
+    assert!((scheduler.line_height() - 33.0 * 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn multi_row_messages_reserve_every_row_they_occupy() {
+    let mut scheduler = LaneScheduler::new(500.0, 300.0, 20.0, 8.0);
+    let rows = scheduler
+        .push_measured_rows(chat_message("large emote"), 120.0, 2, 0.0)
+        .expect("place multi-row");
+    assert!((rows.height - 2.0 * 33.0).abs() < 1e-3);
+    // A second message must not overlap the two rows it claimed.
+    let next = scheduler
+        .push_measured(chat_message("next"), 120.0, 0.0)
+        .expect("place after multi-row");
+    assert!(
+        next.y >= rows.y + rows.height - 0.1 || next.y + next.height <= rows.y + 0.1,
+        "rows overlap: {} vs {}",
+        next.y,
+        rows.y
+    );
+    // A fixed message wider than the picture is refused (legacy converts it
+    // to a scrolling message before this point).
+    let wide = DanmakuMessage {
+        mode: danmaku::DanmakuMode::Top,
+        ..chat_message("too wide")
+    };
+    assert!(scheduler.push_measured(wide, 9999.0, 0.0).is_none());
+}
+
+#[test]
+fn super_chat_mode_visibility_count_lifetime_and_corners_are_bounded() {
+    assert_eq!(effective_sc_mode(false, ScMode::Full), ScMode::Off);
+    assert_eq!(effective_sc_mode(true, ScMode::Compact), ScMode::Compact);
+    assert_eq!(sc_visible_count(ScMode::Off, 9, 6), 0);
+    assert_eq!(sc_visible_count(ScMode::Badge, 9, 6), 1);
+    assert_eq!(sc_visible_count(ScMode::Full, 9, 6), 6);
+    assert_eq!(sc_visible_count(ScMode::Full, 9, 0), 9);
+    assert_eq!(sc_visible_count(ScMode::Compact, 0, 6), 0);
+    // The platform duration is used as-is at 100 % and scales in bounds.
+    assert!((sc_card_lifetime(60, 100) - 60.0).abs() < 1e-6);
+    assert!((sc_card_lifetime(4, 100) - 4.0).abs() < 1e-6);
+    assert!((sc_card_lifetime(4, 50) - 2.0).abs() < 1e-6);
+    assert!((sc_card_lifetime(4, 999) - 16.0).abs() < 1e-6);
+    assert!((sc_card_lifetime(1, 20) - 0.5).abs() < 1e-6);
+    // The visible window is a scroll threshold, not a drop cap.
+    assert_eq!(sc_visible_count(ScMode::Full, 9, 6), 6);
+    assert_eq!(sc_visible_count(ScMode::Full, 3, 6), 3);
+    assert!(ScCorner::TopRight.left() == false);
+    assert!(ScCorner::BottomLeft.left() && ScCorner::BottomLeft.bottom());
+    assert!(ScCorner::TopLeft.left() && !ScCorner::TopLeft.bottom());
+}
+
+#[test]
+fn scaled_super_chat_push_keeps_rich_fields_and_lifetime() {
+    let mut stack = ScCardStack::new();
+    let card = stack
+        .push_with_scale(0.0, &super_chat("id", "用户", "内容", 3000, 8), 50)
+        .expect("card");
+    assert!((card.expires - 4.0).abs() < 1e-6);
+    assert!(
+        stack
+            .push_with_scale(f64::NAN, &super_chat("x", "u", "t", 1, 1), 100)
+            .is_none()
+    );
+}
+
+#[test]
+fn live_event_labels_match_the_legacy_wording_and_settings_gate_them() {
+    let event = |kind, user: &str, text: &str, count| LiveEvent {
+        source: Default::default(),
+        id: String::new(),
+        kind,
+        user: user.into(),
+        text: text.into(),
+        count,
+    };
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Gift, "甲", "礼物", 3)),
+        "甲 赠送 礼物 ×3"
+    );
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Enter, "甲", "进入直播间", 1)),
+        "甲 进入直播间"
+    );
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Follow, "甲", "", 1)),
+        "甲 关注了主播"
+    );
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Guard, "甲", "开通提督", 1)),
+        "甲 开通提督"
+    );
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Notice, "", "合成公告", 1)),
+        "公告：合成公告"
+    );
+    assert_eq!(
+        live_event_label(&event(LiveEventKind::Status, "", "看过 1234", 1)),
+        "看过 1234"
+    );
+    let behavior = crate::core::DanmakuBehavior::default();
+    // Legacy defaults: gift/guard/notice hint cards are off.
+    assert!(!live_event_visible(
+        &event(LiveEventKind::Gift, "甲", "礼物", 1),
+        &behavior
+    ));
+    let gifts_on = crate::core::DanmakuBehavior {
+        show_gifts: true,
+        ..crate::core::DanmakuBehavior::default()
+    };
+    assert!(live_event_visible(
+        &event(LiveEventKind::Gift, "甲", "礼物", 1),
+        &gifts_on
+    ));
+    assert!(!live_event_visible(
+        &event(LiveEventKind::Enter, "甲", "进入", 1),
+        &behavior
+    ));
+    assert!(!live_event_visible(
+        &event(LiveEventKind::Notice, "", "公告", 1),
+        &behavior
+    ));
+    assert!(!live_event_visible(
+        &event(LiveEventKind::Status, "", "看过 1", 1),
+        &behavior
+    ));
+    let all = crate::core::DanmakuBehavior {
+        show_gifts: true,
+        show_enters: true,
+        show_guards: true,
+        show_notice: true,
+        show_live_stats: true,
+        ..crate::core::DanmakuBehavior::default()
+    };
+    for kind in [
+        LiveEventKind::Gift,
+        LiveEventKind::Enter,
+        LiveEventKind::Guard,
+        LiveEventKind::Notice,
+        LiveEventKind::Status,
+        LiveEventKind::Follow,
+    ] {
+        assert!(
+            live_event_visible(&event(kind, "甲", "x", 1), &all),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn gift_rows_respect_uid_merge_delta_and_total_and_free_expired_slots() {
+    let mut options = OverlaySettings::default();
+    options.behavior.show_gifts = true;
+    options.behavior.blocked_users = vec!["uid:42".into()];
+    options.behavior.event_duration_secs = 4;
+    options.behavior.event_max_visible = 2;
+    let (_, events) = danmaku::bounded_channel(16);
+    let (_, keys) = std::sync::mpsc::channel();
+    let mut overlay = Overlay::new(
+        &eframe::CreationContext::_new_kittest(egui::Context::default()),
+        events,
+        Cancellation::new(),
+        Default::default(),
+        options.clone(),
+        true,
+        keys,
+        shared_options(options),
+        None,
+    );
+    let gift = |command, uid, tx, count| {
+        let json = serde_json::json!({"cmd":command, "data":{
+            "uid":uid, "uname":"guest", "tid":tx, "giftName":"flower", "num":count
+        }});
+        let packet = danmaku::bili_packet(5, 0, json.to_string().as_bytes()).unwrap();
+        let decoded = danmaku::decode_bili(&packet).unwrap();
+        let [DanmakuEvent::Live(event)] = decoded.as_slice() else {
+            panic!("expected gift")
+        };
+        event.clone()
+    };
+    overlay.admit_live_event(gift("SEND_GIFT", 42, 100, 1), 0.0);
+    assert!(overlay.live_events.is_empty());
+    overlay.admit_live_event(gift("SEND_GIFT", 1, 101, 1), 0.0);
+    overlay.admit_live_event(gift("SEND_GIFT", 2, 102, 1), 1.0);
+    overlay.admit_live_event(gift("SEND_GIFT", 1, 103, 1), 3.0);
+    overlay.admit_live_event(gift("SEND_GIFT", 1, 103, 1), 3.1);
+    assert_eq!(overlay.live_events[0].event.count, 2);
+    overlay.admit_live_event(gift("COMBO_SEND", 1, 0, 3), 3.2);
+    assert_eq!(overlay.live_events[0].event.count, 3);
+    overlay.admit_live_event(gift("SEND_GIFT", 3, 104, 1), 6.0);
+    let senders: Vec<_> = overlay
+        .live_events
+        .iter()
+        .map(|row| row.event.source.user_id)
+        .collect();
+    assert_eq!(senders, vec![1, 3]);
+}

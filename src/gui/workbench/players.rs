@@ -49,7 +49,9 @@ impl Launcher {
         let context = context.clone();
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<_> {
-                let path = if download {
+                let path = if download && tool == ToolKind::Mpv {
+                    tool_setup::install_mpv()?
+                } else if download {
                     tool_setup::install_ytdlp(&root, cancel.clone(), progress)?
                 } else {
                     file_dialog::validate_tool_path(tool, &original)?.ok_or_else(|| {
@@ -329,7 +331,7 @@ impl Launcher {
                 ui,
                 Rect::from_min_size(actions + vec2(308.0, 0.0), vec2(112.0, 34.0)),
                 if tool == ToolKind::Mpv {
-                    "获取兼容 mpv"
+                    "下载 mpv (83M)"
                 } else {
                     "获取 PotPlayer"
                 },
@@ -339,11 +341,11 @@ impl Launcher {
             )
             .clicked()
             {
-                self.open_external_url(if tool == ToolKind::Mpv {
-                    "https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/tool-setup.md#mpv"
+                if tool == ToolKind::Mpv {
+                    self.start_tool_setup(tool, true, context);
                 } else {
-                    "https://potplayer.daum.net/"
-                });
+                    self.open_external_url("https://potplayer.daum.net/");
+                }
             }
             text_in(
                 ui.painter(),

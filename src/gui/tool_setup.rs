@@ -83,6 +83,25 @@ fn powershell() -> PathBuf {
         .join("System32/WindowsPowerShell/v1.0/powershell.exe")
 }
 
+pub fn install_mpv() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let parent = std::env::var_os("LOCALAPPDATA").context("找不到本地应用目录")?;
+        let mut command = Command::new(powershell());
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("download_mpv.ps1"),
+        ]);
+        run(&mut command, Duration::from_secs(180))
+            .context("获取或校验 mpv 失败，请检查 GitHub 连接或手动选择播放器")?;
+        Ok(PathBuf::from(parent).join("JuboLive/Players/mpv-43692afa/mpv.exe"))
+    }
+    #[cfg(not(windows))]
+    bail!("仅支持 Windows")
+}
+
 pub fn resolve_shortcut(path: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -281,6 +300,27 @@ pub fn install_ytdlp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "downloads a pinned release and probes an external player in an isolated child"]
+    fn pinned_mpv_first_run() {
+        const CHILD: &str = "JUBO_MPV_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "pinned_mpv_first_run"])
+                .env(CHILD, "1")
+                .env("LOCALAPPDATA", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = install_mpv().unwrap();
+        probe(ToolKind::Mpv, &path).unwrap();
+        assert_eq!(install_mpv().unwrap(), path);
+    }
     #[test]
     fn installers_and_scripts_are_rejected_without_execution() {
         for name in ["setup.exe", "mpv.cmd", "powershell.exe", "yt-dlp.exe.lnk"] {

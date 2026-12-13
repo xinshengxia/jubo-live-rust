@@ -2,6 +2,10 @@
 
 ## mpv
 
+首次播放或在“播放器与画质”中点击下载，程序会从 [C# 版 1.2.13 的公开发行包](https://github.com/xinshengxia/jubo-live/releases/tag/v1.2.13) 获取播放器。核对包大小、包和程序的 SHA-256 后，仅保留 mpv.exe 和许可说明，存放在 %LOCALAPPDATA%/JuboLive/Players/mpv-43692afa。不会启动 C# 应用或读取其数据。校验不符时请手动选择可信程序。取消保存不会中断已开始的后台下载。
+
+### 手动配置
+
 推荐使用 **shinchiro 最新成功的普通 Windows x64 构建**。打开作者的 Actions 构建记录，从最近的一次开始查看 `Building mpv (x86_64)` 作业。只要该作业成功且产物可用，即可登录 GitHub，在该次运行的 Artifacts 下下载 `mpv-x86_64`。其他架构可能让整次运行显示失败。[查看各日期的构建记录](https://github.com/shinchiro/mpv-winbuild-cmake/actions/workflows/mpv_clang.yml)
 
 已核验的 2026-11-25 构建为 `v0.42.0-229-gd32c910be`，已通过 OpenAL/WASAPI 双声道静音播放测试。本次普通 x64 下载有效至 2027-02-23 00:00 UTC。此链接过期后，请从上方的构建记录选择最新可用作业。[查看本次 x64 成功作业](https://github.com/shinchiro/mpv-winbuild-cmake/actions/runs/45514553107/job/138870539617) · [下载本次 mpv-x86_64](https://github.com/shinchiro/mpv-winbuild-cmake/actions/runs/45514553107/artifacts/14979868817)

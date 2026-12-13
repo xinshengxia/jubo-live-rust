@@ -1,4 +1,13 @@
-# Validation report
+# 验证范围
+
+## 1.1.14
+
+- 使用独立空数据目录，分别匿名读取四个平台各一个公开直播间，均收到视频帧。短采样中时间戳存在异常，不据此推断帧率或长期音画同步。
+- Windows CI 每次运行连接上限和八路重连测试。每周及手动运行再进行 20 分钟合成流持续测试。查看[实际运行状态](https://github.com/xinshengxia/jubo-live-rust/actions/workflows/windows-ci.yml)。
+- 首次获取 mpv 的联网测试需显式执行 cargo test --lib -- --ignored pinned_mpv_first_run。它使用临时目录并检查播放器能力和再次使用缓存的行为。
+- 以上测试不覆盖登录权益、长时间真实播放、桌面交互或 PotPlayer 实播。复测可使用独立空目录运行 live-hub-rust.exe --data-dir 目录 streaminfo 平台:房间号 --seconds 5。
+
+## 历史验证记录
 
 更新：2026-11-17。本报告区分真实验证与合成回归；不包含账号、Cookie、宿主路径或截图。
 
@@ -524,4 +533,3 @@ sessions_contract 7、login_contract 18、settings_contract 8，均 0 失败；l
 - 构建与测试（本机，隔离工具链、`CARGO_NET_OFFLINE=true`）：`cargo build --release` 通过；`cargo test --locked --offline` 全部目标通过（含新增 flv 代际/两小时跨度/u32 上限、重定向策略脱敏、规则契约、队列优先级、搜索分页等合成回归；默认测试不联网）。
 - 程序包与入口：`artifacts/release-1.0.4`（462 文件 / exe 23,353,085 B / sha256 `31d13f8a17a0aa69b03696e34fde4cc35f12399e590ac56cd8419ba46a02fa47`）；Test-Preview：FilesChecked 464 / Entries 462 / ManifestMatches true / SortedManifest true / RequiredEntries 13 / PrivatePathFindings 0；包内 exe `--version` = 1.0.4、`self-test` 7/7；`licenses/rust/SOURCES.json` 219 包、missingOriginals 0（alloc-stdlib 0.2.4 用上游 LICENSE 快照补齐，SHA-256 校验通过）。
 - 未验证/限制：真实抖音房间（登录/验证码/风控）取流与弹幕、真实长时音画同步、物理声画输出测量、多显示器与休眠/网络切换；验收协议见任务 `2026-11-06-看直播双版本修复/output/音画同步验收协议.md`。
-

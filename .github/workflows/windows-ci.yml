@@ -17,7 +17,7 @@ env:
 jobs:
   windows:
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -42,6 +42,17 @@ jobs:
           cargo test --locked --offline
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --offline --no-default-features
+      - name: Relay connection limit and eight-player reconnect storm
+        shell: pwsh
+        env:
+          STRESS_STORM_SECS: '30'
+        run: cargo test --locked --offline --test relay_stress -- --ignored --test-threads=1 stress_ --skip stress_soak
+      - name: Weekly relay soak
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          STRESS_SOAK_SECS: '1200'
+        run: cargo test --locked --offline --test relay_stress -- --ignored --test-threads=1 stress_soak
       - name: Formatting and Clippy
         shell: pwsh
         run: |

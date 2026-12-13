@@ -440,6 +440,13 @@ impl Launcher {
                 pending.target.room
             ));
             ui.label(&pending.message);
+            let download = tool == file_dialog::ToolKind::Mpv
+                && ui
+                    .add_enabled(
+                        !pending.busy && !self.tool_setup_busy,
+                        egui::Button::new("下载并校验 mpv（约 83 MB）后继续"),
+                    )
+                    .clicked();
             ui.horizontal(|ui| {
                 let pick = ui
                     .add_enabled(
@@ -450,27 +457,42 @@ impl Launcher {
                 if ui.button("取消").clicked() {
                     ui.close();
                 }
-                pick
+                (pick, download)
             })
             .inner
         });
         if modal.should_close() {
             self.player_setup_for_room = None;
-        } else if modal.inner
+        } else if (modal.inner.0 || modal.inner.1)
             && let Some(pending) = self.player_setup_for_room.as_mut()
         {
             let current = match pending.launch.player {
                 Player::Mpv => &self.mpv_path,
                 Player::PotPlayer => &self.potplayer_path,
             };
-            if let Some(path) = file_dialog::pick_executable(tool, current) {
+            let selected = if modal.inner.1 {
+                None
+            } else {
+                file_dialog::pick_executable(tool, current)
+            };
+            if modal.inner.1 || selected.is_some() {
                 pending.busy = true;
-                pending.message = "正在检查播放器版本和能力…".into();
+                pending.message = if modal.inner.1 {
+                    "正在下载并校验，关闭对话框将放弃自动播放。"
+                } else {
+                    "正在检查播放器版本和能力…"
+                }
+                .into();
                 let id = pending.id;
                 let sender = self.event_sender.clone();
                 let context = context.clone();
                 thread::spawn(move || {
-                    let result = file_dialog::validate_tool_path(tool, &path.to_string_lossy())
+                    let result = selected
+                        .map(Ok)
+                        .unwrap_or_else(tool_setup::install_mpv)
+                        .and_then(|path| {
+                            file_dialog::validate_tool_path(tool, &path.to_string_lossy())
+                        })
                         .and_then(|path| path.context("未找到有效播放器"))
                         .and_then(|path| tool_setup::probe(tool, &path).map(|_| path))
                         .map_err(|error| format!("{error:#}"));
