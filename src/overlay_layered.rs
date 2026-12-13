@@ -30,7 +30,6 @@ unsafe extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn EnableWindow(window: Hwnd, enable: i32) -> i32;
     fn GetDpiForWindow(window: Hwnd) -> u32;
-    fn GetClassNameW(window: Hwnd, name: *mut u16, len: i32) -> i32;
     fn UpdateLayeredWindowIndirect(window: Hwnd, update: *const LayeredUpdate) -> i32;
 }
 
@@ -46,55 +45,6 @@ struct LayeredUpdate {
     blend: *const [u8; 4],
     flags: u32,
     dirty: *const Rect,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn QueryFullProcessImageNameW(process: Hwnd, flags: u32, name: *mut u16, len: *mut u32) -> i32;
-}
-
-pub(in crate::overlay) fn use_bitmap(pid: u32) -> bool {
-    match std::env::var("LIVE_HUB_OVERLAY_PLAYER").as_deref() {
-        Ok("mpv") => return true,
-        Ok("potplayer") => return false,
-        _ => {}
-    }
-    // Standalone overlay commands can lack a launcher hint. Identify an existing
-    // PotPlayer window even when the program was renamed, or its usual executable
-    // before the player has shown its first window.
-    unsafe {
-        let hwnd = player_window(pid);
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-        if n > 0 {
-            let class = String::from_utf16_lossy(&class[..n as usize]).to_ascii_lowercase();
-            if class.contains("potplayer") {
-                return false;
-            }
-            if class == "mpv" {
-                return true;
-            }
-        }
-        let handle = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-        if !handle.is_null() {
-            let mut path = vec![0u16; 32768];
-            let mut len = path.len() as u32;
-            let got = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len);
-            CloseHandle(handle);
-            if got != 0 {
-                let path = String::from_utf16_lossy(&path[..len as usize]);
-                if let Some(name) = std::path::Path::new(&path)
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                {
-                    if name.to_ascii_lowercase().starts_with("potplayer") {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
 }
 
 #[repr(C)]
@@ -745,11 +695,7 @@ fn restore_lost_layered_style(window: Hwnd) -> io::Result<bool> {
     Ok(true)
 }
 
-pub(in crate::overlay) fn create(
-    renderer_title: &str,
-    title: &str,
-    bitmap: bool,
-) -> io::Result<Windows> {
+pub(in crate::overlay) fn create(renderer_title: &str, title: &str) -> io::Result<Windows> {
     unsafe {
         let renderer = FindWindowW(ptr::null(), wide(renderer_title).as_ptr());
         if renderer.is_null() {
@@ -771,12 +717,6 @@ pub(in crate::overlay) fn create(
         {
             return Err(io::Error::last_os_error());
         }
-        if !bitmap {
-            return Ok(Windows {
-                renderer: renderer as isize,
-                visible: renderer as isize,
-            });
-        }
         let name = wide("LiveHubDanmakuLayered");
         let instance = GetModuleHandleW(ptr::null());
         let mut class: WndClassExW = std::mem::zeroed();
@@ -796,14 +736,18 @@ pub(in crate::overlay) fn create(
             std::env::var("LIVE_HUB_OVERLAY_PRESENTER").as_deref(),
             Ok("dcomp-sprites") | Err(std::env::VarError::NotPresent)
         ) && std::env::var_os("LIVE_HUB_OVERLAY_VERIFY_DAMAGE").is_none()
-          && std::env::var_os("LIVE_HUB_OVERLAY_DIAG_SCREENSHOT").is_none()
-          && super::super::diag_freeze_ms_from(|key| std::env::var(key).ok()).is_none();
+            && std::env::var_os("LIVE_HUB_OVERLAY_DIAG_SCREENSHOT").is_none()
+            && super::super::diag_freeze_ms_from(|key| std::env::var(key).ok()).is_none();
         // This is the same HWND that the existing follow and SC hit-window code tracks.
         let window = CreateWindowExW(
             0x0808_00a0,
             name.as_ptr(),
             wide(title).as_ptr(),
-            if sprites_requested { 0x8800_0000 } else { 0x8000_0000 },
+            if sprites_requested {
+                0x8800_0000
+            } else {
+                0x8000_0000
+            },
             0,
             0,
             1,
@@ -1007,7 +951,9 @@ impl Presenter {
         }
         // DWM draws the HWND backing pixels below the visuals. A hide/show or a
         // resize round trip can invalidate them while the FBO keeps the same size.
-        if (self.sprites.is_some() || self.gpu_requested) && self.composition_base_size != Some(size) {
+        if (self.sprites.is_some() || self.gpu_requested)
+            && self.composition_base_size != Some(size)
+        {
             if let Err(error) = Dib::submit_clear(self.window, size) {
                 if client_area(self.window).is_some_and(|area| [area.width, area.height] != size) {
                     return Ok(());
@@ -1147,7 +1093,9 @@ impl Presenter {
             // Reapplying WS_EX_LAYERED discards the window's retained pixels.
             // Submit the entire DIB before publishing any card hit targets.
             if let Err(retry_error) = dib.submit(self.window, None) {
-                if client_area(self.window).is_some_and(|area| [area.width, area.height] != dib.size) {
+                if client_area(self.window)
+                    .is_some_and(|area| [area.width, area.height] != dib.size)
+                {
                     return Ok(());
                 }
                 return Err(anyhow::anyhow!(
@@ -1265,7 +1213,11 @@ pub(in crate::overlay) fn has_presenter() -> bool {
     PRESENTER.with(|slot| slot.borrow().is_some())
 }
 
-pub(in crate::overlay) fn schedule(ctx: &egui::Context, sc_hits: InteractionState, batch: SpriteBatch) {
+pub(in crate::overlay) fn schedule(
+    ctx: &egui::Context,
+    sc_hits: InteractionState,
+    batch: SpriteBatch,
+) {
     if sprites_enabled() {
         sprite_frames::schedule(ctx, sc_hits, batch);
         return;

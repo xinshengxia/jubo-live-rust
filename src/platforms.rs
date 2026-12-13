@@ -2365,6 +2365,13 @@ fn bili_playback_titles(room: &str, deadline: Instant) -> (Option<String>, Optio
     )
     .ok()
     .and_then(|url| title_json(url, "https://live.bilibili.com/", deadline));
+    let canonical = info
+        .as_ref()
+        .map(|value| str_field(&value["data"], "room_id"));
+    let room = canonical
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(room);
     let anchor = endpoint(
         "https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room",
         &[("roomid", room.into())],
@@ -2415,8 +2422,8 @@ fn douyu_playback_titles(room: &str, deadline: Instant) -> (Option<String>, Opti
     douyu_title_parts_from_json(&root)
 }
 
-/// On-demand enrichment after opening a player. Never on the media resolver's
-/// critical path or a relay reconnect. Short-lived results belong to the caller.
+/// Optional metadata for the launcher only. mpv can read it asynchronously;
+/// PotPlayer needs the static title at spawn. Never used by a relay reconnect.
 pub(crate) fn playback_title_hints(target: &Target, vault: Option<&CookieVault>) -> StreamHints {
     let read = || {
         let deadline = Instant::now() + Duration::from_secs(5);

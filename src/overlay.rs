@@ -1926,12 +1926,9 @@ fn run_configured(
                 }
             })?;
         let title = format!("LiveHub Rust Overlay {}", uuid::Uuid::new_v4().simple());
-        let bitmap = native::layered::use_bitmap(player_pid);
-        let render_title = if bitmap {
-            format!("LiveHub frame renderer {}", uuid::Uuid::new_v4().simple())
-        } else {
-            title.clone()
-        };
+        // Both players need a per-pixel alpha window. A fullscreen WGL surface
+        // can obscure video on the display even when desktop capture looks fine.
+        let render_title = format!("LiveHub frame renderer {}", uuid::Uuid::new_v4().simple());
         let render_window_title = render_title.clone();
         let app_cancel = cancellation.clone();
         let app_fatal = fatal.clone();
@@ -1944,9 +1941,9 @@ fn run_configured(
                 .with_active(false)
                 .with_visible(false)
                 .with_taskbar(false)
-                .with_transparent(!bitmap)
-                .with_mouse_passthrough(!bitmap),
-            vsync: !bitmap,
+                .with_transparent(false)
+                .with_mouse_passthrough(false),
+            vsync: false,
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         };
@@ -1954,7 +1951,7 @@ fn run_configured(
             &render_title,
             native_options,
             Box::new(move |context| {
-                let windows = native::layered::create(&render_window_title, &title, bitmap)?;
+                let windows = native::layered::create(&render_window_title, &title)?;
                 // A hidden window still needs its first paint; the watcher will show
                 // it only when a suitable player client area is in the foreground.
                 let (hotkey_sender, hotkey_receiver) = std::sync::mpsc::sync_channel(16);

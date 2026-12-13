@@ -2996,7 +2996,9 @@ impl eframe::App for Launcher {
             if self.rendered_first_frame {
                 if let Some((path, ticket)) = self.update_health.take() {
                     thread::spawn(move || {
-                        let _ = updater::acknowledge_health(&path, &ticket);
+                        if updater::acknowledge_health(&path, &ticket).is_ok() {
+                            updater::schedule_retention();
+                        }
                     });
                 }
             } else {
@@ -3480,13 +3482,16 @@ fn launch_overlay(
 }
 
 #[cfg(windows)]
-fn spawn_overlay_child(executable: &Path, arguments: &[OsString], player: Player) -> OverlayLaunch {
+fn spawn_overlay_child(
+    executable: &Path,
+    arguments: &[OsString],
+    _player: Player,
+) -> OverlayLaunch {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut command = Command::new(executable);
     command
         .args(arguments)
-        .env("LIVE_HUB_OVERLAY_PLAYER", player.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

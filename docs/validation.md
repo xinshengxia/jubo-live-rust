@@ -1,5 +1,12 @@
 # 验证范围
 
+## 1.1.16
+
+[本版说明](release-notes-1.1.16.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
+
+- 离线回归覆盖 PotPlayer 标题补全、缺失值回退和升级事务。清理测试在隔离目录检查旧程序、回退文件及数据保护。
+- 截图无法证明显示器的实际输出。全屏黑层仍需在受影响的显示器上复核。
+
 ## 1.1.15
 
 [本版说明](release-notes-1.1.15.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

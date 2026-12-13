@@ -2305,6 +2305,28 @@ fn observer_with_hints(
     })
 }
 
+fn potplayer_base_title(
+    fallback: &str,
+    known: &platforms::StreamHints,
+    extra: &platforms::StreamHints,
+) -> String {
+    let clean = |part: &Option<String>| {
+        part.as_deref()
+            .map(sanitize_title_text)
+            .filter(|v| !v.is_empty())
+    };
+    let anchor = clean(&known.anchor).or_else(|| clean(&extra.anchor));
+    let room = clean(&known.room_title).or_else(|| clean(&extra.room_title));
+    match (anchor, room) {
+        (Some(a), Some(b)) if a != b => format!("{a} - {b}"),
+        (Some(one), _) | (_, Some(one)) if fallback.contains(" - ") && fallback.contains(&one) => {
+            fallback.to_owned()
+        }
+        (Some(one), _) | (_, Some(one)) => one,
+        _ => fallback.to_owned(),
+    }
+}
+
 fn compose_potplayer_title(base: &str, bitrate_kbps: Option<u32>) -> String {
     match bitrate_kbps.filter(|bitrate| *bitrate > 0) {
         Some(bitrate) => format!("{base}  ·  {bitrate}kbps"),
@@ -2684,7 +2706,7 @@ pub fn launch_controlled(
         }
         forwarding(event);
     });
-    let (resolved, stream_hints) = resolve_until_ready(
+    let (mut resolved, stream_hints) = resolve_until_ready(
         control,
         &capturing,
         settings.playback.wait_for_live,
@@ -2692,6 +2714,30 @@ pub fn launch_controlled(
         room,
         Duration::from_secs(20),
     )?;
+    if player == Player::PotPlayer
+        && !settings
+            .playback
+            .potplayer_extra_args
+            .iter()
+            .any(|v| v.to_ascii_lowercase().starts_with("/title="))
+    {
+        // room_init commonly contains only IDs. Unlike mpv, PotPlayer cannot
+        // pick up a later Lua title hint. Read metadata once, never a second stream.
+        let extra = if target.platform != Platform::Douyin
+            && (stream_hints.anchor.is_none() || stream_hints.room_title.is_none())
+        {
+            let target = target.clone();
+            let vault = vault.cloned();
+            cancellable_request(control, move || {
+                Ok(platforms::playback_title_hints(&target, vault.as_ref()))
+            })
+            .unwrap_or_default()
+        } else {
+            platforms::StreamHints::default()
+        };
+        control.check_start()?;
+        resolved.title = potplayer_base_title(&resolved.title, &stream_hints, &extra);
+    }
     let initial_room = observed
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -2756,6 +2802,30 @@ mod tests {
 
     const SYNTHETIC_CHILD_ENV: &str = "LIVE_HUB_SYNTHETIC_CHILD";
     const SYNTHETIC_LOCK_ENV: &str = "LIVE_HUB_SYNTHETIC_LOCK";
+
+    #[test]
+    fn potplayer_fills_missing_metadata_before_spawning() {
+        let empty = platforms::StreamHints::default();
+        let mut hints = platforms::StreamHints {
+            anchor: Some("主播".into()),
+            room_title: Some("标题".into()),
+            ..Default::default()
+        };
+        let fallback = "B站 · 12345";
+        assert_eq!(
+            potplayer_base_title(fallback, &empty, &hints),
+            "主播 - 标题"
+        );
+        assert_eq!(potplayer_base_title(fallback, &empty, &empty), fallback);
+        hints.room_title = None;
+        assert_eq!(
+            potplayer_base_title("主播 - 标题", &hints, &empty),
+            "主播 - 标题"
+        );
+        assert_eq!(potplayer_base_title(fallback, &hints, &empty), "主播");
+        hints.room_title = Some(" 主播 ".into());
+        assert_eq!(potplayer_base_title(fallback, &empty, &hints), "主播");
+    }
 
     #[test]
     fn potplayer_title_uses_available_metadata_without_probing_media() {

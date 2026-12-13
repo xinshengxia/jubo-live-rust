@@ -197,3 +197,4 @@ if([IO.File]::ReadAllText((Join-Path $installRoot $exeName)) -cne 'old portable 
 if((Get-Item $junction -Force).LinkType -ne 'Junction'){throw 'unexpected test link'}
 [IO.Directory]::Delete($junction,$false)
 Write-Output 'PASS in-place failure rollback, signed Rust package and catalog, interrupted managed rollback, and acknowledged version switch'
+& (Join-Path $PSScriptRoot 'Test-Retention.ps1') -Workspace $Workspace

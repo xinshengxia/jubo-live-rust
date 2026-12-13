@@ -111,6 +111,44 @@ pub(super) fn acknowledge_health(path: &Path, ticket: &str) -> anyhow::Result<()
     Ok(())
 }
 
+// Run the new package's cleanup even when the installer came from an older
+// version. The worker mutex plus committed rollback marker fence this operation.
+#[cfg(windows)]
+pub(super) fn schedule_retention() {
+    use std::os::windows::process::CommandExt;
+    let Some(root) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_owned))
+    else {
+        return;
+    };
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let result =
+        Command::new(PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(root.join("assets/updater/Retain-Versions.ps1"))
+            .args(["-Version", env!("CARGO_PKG_VERSION")])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    if !result.is_ok_and(|status| status.success()) {
+        eprintln!("旧版清理已跳过，安装不受影响。");
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn schedule_retention() {}
+
 fn cache() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("JuboLive/Updates/rust"))
 }
