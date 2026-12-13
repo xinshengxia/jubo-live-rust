@@ -268,7 +268,7 @@ impl Launcher {
                 let inner = 12.0;
                 let avatar_rect =
                     Rect::from_min_size(card.min + vec2(inner, 10.0), Vec2::splat(36.0));
-                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room);
+                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
                 avatar(ui.painter(), avatar_rect, texture.as_ref(), name, pal);
                 let text_left = inner + 36.0 + 10.0;
                 // Right side: two action buttons (102x29, 8px gap, 12px inset).

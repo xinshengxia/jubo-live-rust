@@ -902,7 +902,7 @@ impl Launcher {
                 if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) {
                     note.show(&response);
                 }
-                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room);
+                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
                 self.paint_room_card(
                     ui,
                     card,
@@ -1032,7 +1032,7 @@ impl Launcher {
         pal: &Pal,
     ) {
         let painter = ui.painter();
-        let box_rect = Rect::from_min_size(card.min, vec2(card.width() - 1.0, card.height() - 1.0));
+        let box_rect = card.shrink(0.5);
         rounded(
             painter,
             box_rect,
@@ -1043,19 +1043,6 @@ impl Launcher {
                 pal.card
             },
         );
-        rounded_stroke(
-            painter,
-            box_rect,
-            CARD_RADIUS,
-            Stroke::new(
-                1.0_f32,
-                if hovered {
-                    pal.border_hover
-                } else {
-                    pal.border
-                },
-            ),
-        );
         // Cover gradient: blend(accent, card, .55) -> blend(accent, card, .88).
         let accent = pal.platform(target.platform);
         let tone = if selected {
@@ -1063,10 +1050,7 @@ impl Launcher {
         } else {
             pal.card
         };
-        let cover = Rect::from_min_size(
-            card.min + vec2(1.0, 1.0),
-            vec2(card.width() - 2.0, CARD_COVER),
-        );
+        let cover = Rect::from_min_size(box_rect.min, vec2(box_rect.width(), CARD_COVER));
         gradient_cover(
             painter,
             cover,
@@ -1074,6 +1058,21 @@ impl Launcher {
             blend(accent, tone, 0.55),
             blend(accent, tone, 0.88),
         );
+        if !selected {
+            rounded_stroke(
+                painter,
+                box_rect,
+                CARD_RADIUS,
+                Stroke::new(
+                    1.0,
+                    if hovered {
+                        pal.border_hover
+                    } else {
+                        pal.border
+                    },
+                ),
+            );
+        }
         // Avatar 36px at (14,14).
         let avatar_rect = Rect::from_min_size(card.min + vec2(14.0, 14.0), Vec2::splat(36.0));
         avatar(painter, avatar_rect, texture.as_ref(), name, pal);
@@ -1157,8 +1156,8 @@ impl Launcher {
         if selected {
             rounded_stroke(
                 painter,
-                Rect::from_min_size(card.min - Vec2::splat(1.0), card.size() + Vec2::splat(2.0)),
-                CARD_RADIUS + 1.0,
+                box_rect,
+                CARD_RADIUS,
                 Stroke::new(2.0_f32, pal.selection_border),
             );
         }
@@ -1373,7 +1372,9 @@ impl Launcher {
                             .as_ref()
                             .map(|target| (target.platform, target.room.clone()))
                     })
-                    .and_then(|(platform, room)| self.avatar_texture(ui.ctx(), platform, &room));
+                    .and_then(|(platform, room)| {
+                        self.avatar_texture(ui.ctx(), platform, &room, 32.0)
+                    });
                 // Allocate the row before painting. A ScrollArea can only scroll
                 // what the layout reports; painting at a computed offset without
                 // allocating kept the content height near zero, so the overflowing

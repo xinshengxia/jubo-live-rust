@@ -654,10 +654,8 @@ pub fn gradient_h(painter: &Painter, rect: Rect, left: Color32, right: Color32) 
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// 圆角矩形内的竖直渐变（原版卡片封面：LinearGradientBrush 裁进圆角路径）。
-///
-/// 实现上按 2px 横带逐条填充，并按四角半径收缩左右边界 —— 形状与原版视觉一致，
-/// 每张封面约 32 条横带，开销可忽略。
+/// One textured rounded path, so both upper arcs use egui's normal pixel coverage.
+/// The 2 texels represent the two stops, sampled at their centers.
 pub fn gradient_round_rect(
     painter: &Painter,
     rect: Rect,
@@ -665,55 +663,24 @@ pub fn gradient_round_rect(
     top: Color32,
     bottom: Color32,
 ) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+    if !rect.is_positive() {
         return;
     }
-    let band = 2.0_f32;
-    let mut y = rect.top();
-    while y < rect.bottom() - 0.01 {
-        let y2 = (y + band).min(rect.bottom());
-        let t = ((y + y2) / 2.0 - rect.top()) / rect.height().max(0.001);
-        let color = blend(top, bottom, t);
-        let top_inset = round_rect_inset(rect, y - rect.top(), corner_radius);
-        let bottom_inset = round_rect_inset(rect, y2 - rect.top(), corner_radius);
-        let left = top_inset.0.max(bottom_inset.0);
-        let right = top_inset.1.max(bottom_inset.1);
-        let band_rect = Rect::from_min_max(
-            egui::pos2(rect.left() + left, y),
-            egui::pos2(rect.right() - right, y2),
-        );
-        if band_rect.width() > 0.0 && band_rect.height() > 0.0 {
-            painter.rect_filled(band_rect, 0.0, color);
-        }
-        y = y2;
-    }
-}
-
-/// 计算圆角矩形在相对高度 y 处的左右内缩量，支持四角独立半径。
-pub fn round_rect_inset(rect: Rect, y: f32, radius: CornerRadius) -> (f32, f32) {
-    let h = rect.height();
-    let inset = |dy: f32, r: f32| -> f32 {
-        if r <= 0.5 || dy < 0.0 || dy >= r {
-            0.0
-        } else {
-            (r - (r * r - (r - dy) * (r - dy)).max(0.0).sqrt()).max(0.0)
-        }
-    };
-    let left = if y < radius.nw as f32 {
-        inset(y, radius.nw as f32)
-    } else if y > h - radius.sw as f32 {
-        inset(h - y, radius.sw as f32)
-    } else {
-        0.0
-    };
-    let right = if y < radius.ne as f32 {
-        inset(y, radius.ne as f32)
-    } else if y > h - radius.se as f32 {
-        inset(h - y, radius.se as f32)
-    } else {
-        0.0
-    };
-    (left, right)
+    let ctx = painter.ctx();
+    let key = egui::Id::new(("cover-gradient", top, bottom));
+    let cached = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key));
+    let texture = cached.unwrap_or_else(|| {
+        let image = egui::ColorImage::new([1, 2], vec![top, bottom]);
+        let texture = ctx.load_texture("cover-gradient", image, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+        texture
+    });
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.25), egui::pos2(1.0, 0.75));
+    painter.add(
+        egui::epaint::RectShape::filled(rect, corner_radius, Color32::WHITE)
+            .with_texture(texture.id(), uv)
+            .with_round_to_pixels(true),
+    );
 }
 
 /// 画一条水平分隔线。
@@ -2203,21 +2170,40 @@ mod tests {
     }
 
     #[test]
-    fn round_rect_inset_matches_corner_geometry() {
-        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0));
-        let radius = CornerRadius::same(10);
-        let (left, right) = round_rect_inset(rect, 0.0, radius);
-        assert!((left - 10.0).abs() < 0.01, "left inset at top edge: {left}");
-        assert!(
-            (right - 10.0).abs() < 0.01,
-            "right inset at top edge: {right}"
+    fn cover_is_one_rounded_shape_with_matching_top_corners() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            gradient_round_rect(
+                &ctx.debug_painter(),
+                Rect::from_min_size(egui::pos2(0.3, 0.3), egui::vec2(232., 64.)),
+                CornerRadius {
+                    nw: 11,
+                    ne: 11,
+                    sw: 0,
+                    se: 0,
+                },
+                Color32::RED,
+                Color32::BLUE,
+            );
+        });
+        let rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects[0].corner_radius,
+            CornerRadius {
+                nw: 11,
+                ne: 11,
+                sw: 0,
+                se: 0
+            }
         );
-        let (left, right) = round_rect_inset(rect, 25.0, radius);
-        assert!(left.abs() < 0.01 && right.abs() < 0.01);
-        let (left, _) = round_rect_inset(rect, 10.0, radius);
-        assert!(left.abs() < 0.01);
-        let (left, _) = round_rect_inset(rect, 45.0, radius);
-        assert!(left > 0.5, "bottom-left corner must inset: {left}");
     }
 
     /// 测试专用：用指定字体目录构建定义并做探针校验，不安装进全局 Context。

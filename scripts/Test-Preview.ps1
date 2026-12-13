@@ -14,6 +14,10 @@ if ((-not $isPreview -and -not $isRelease) -or $manifest.target -ne 'windows-x64
 if ($manifest.version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$') { throw 'Unexpected preview version' }
 $allowedFields = @('schema','version','stage','sourceState','target','files')
 foreach ($field in $manifest.PSObject.Properties.Name) { if ($field -notin $allowedFields) { throw 'Unexpected manifest metadata' } }
+$releaseNotes = @(Get-ChildItem -LiteralPath (Join-Path $packagePath 'docs') -Filter 'release-notes-*.md' -File)
+if ($releaseNotes.Count -ne 1 -or $releaseNotes[0].Name -cne "release-notes-$($manifest.version).md") {
+    throw 'The program package must include exactly its own release note'
+}
 $hashLine = ((Get-Content -LiteralPath ($manifestPath+'.sha256') -Raw).Trim() -split '\s+')
 if ($hashLine.Count -lt 2 -or $hashLine[0] -ne (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() -or $hashLine[1] -ne 'manifest.json') { throw 'Manifest checksum mismatch' }
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)

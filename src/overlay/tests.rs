@@ -1714,3 +1714,14 @@ fn gift_rows_respect_uid_merge_delta_and_total_and_free_expired_slots() {
         .collect();
     assert_eq!(senders, vec![1, 3]);
 }
+
+#[test]
+fn sc_header_and_body_tile_one_surface_at_fractional_dpi() {
+    for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+        let rect = Rect::from_min_size(Pos2::new(1.33, 10.25), Vec2::new(222., 113.));
+        let (top, bottom) = sc_surface_clips(rect, 50.5, dpi);
+        assert_eq!(top.bottom(), bottom.top());
+        assert_eq!(top.union(bottom), rect);
+        assert!((top.bottom() * dpi - (top.bottom() * dpi).round()).abs() < 0.001);
+    }
+}

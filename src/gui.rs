@@ -937,7 +937,7 @@ enum Event {
         key: String,
         result: std::result::Result<crate::room_state::RoomState, &'static str>,
     },
-    /// A bounded 48px avatar decoded on the download worker, ready for upload.
+    /// A bounded 96px avatar decoded on the download worker, ready for upload.
     LookupAvatar {
         url: String,
         result: std::result::Result<image::RgbaImage, String>,
@@ -1104,7 +1104,7 @@ struct Launcher {
     health_cancel: Option<login::Cancellation>,
     browser_path: String,
     image_loader: crate::images::ImageLoader,
-    avatar_textures: BTreeMap<String, egui::TextureHandle>,
+    avatar_textures: BTreeMap<(String, u32), egui::TextureHandle>,
     /// Lookup candidate avatars keyed by their normalized avatar URL, plus the
     /// URLs already queued (one fetch per URL) and bounded decoded thumbnails
     /// waiting for the next frame to turn them into a texture.

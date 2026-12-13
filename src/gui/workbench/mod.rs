@@ -1041,7 +1041,15 @@ pub(super) fn avatar(
         Some(texture) => {
             let mut mesh = egui::Mesh::with_texture(texture.id());
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+            let ppp = painter.ctx().pixels_per_point();
+            let snapped = Rect::from_min_size(
+                pos2(
+                    (rect.left() * ppp).round() / ppp,
+                    (rect.top() * ppp).round() / ppp,
+                ),
+                Vec2::splat((rect.width() * ppp).round() / ppp),
+            );
+            mesh.add_rect_with_uv(snapped, uv, Color32::WHITE);
             painter.add(egui::Shape::mesh(mesh));
         }
         None => {
@@ -1165,10 +1173,11 @@ impl Launcher {
             self.ai_settings_dialog(context);
         }
         // Avatar updates arrive from the background pool; drop the stale texture
-        // so the next card paint re-uploads the cached 48px PNG.
+        // so the next card paint re-uploads the cached PNG.
         let mut avatar_updates = 0;
         while let Some(update) = self.avatar_service.try_recv() {
-            self.avatar_textures.remove(&update.key());
+            let updated = update.key();
+            self.avatar_textures.retain(|(key, _), _| key != &updated);
             avatar_updates += 1;
         }
         if avatar_updates > 0 {
@@ -1678,16 +1687,28 @@ impl Launcher {
         context: &egui::Context,
         platform: Platform,
         room: &str,
+        points: f32,
     ) -> Option<egui::TextureHandle> {
-        let key = crate::avatars::avatar_key(platform, room);
+        let edge = (points * context.pixels_per_point())
+            .round()
+            .clamp(1.0, crate::avatars::AVATAR_EDGE as f32) as u32;
+        let key = (crate::avatars::avatar_key(platform, room), edge);
         if let Some(texture) = self.avatar_textures.get(&key) {
             return Some(texture.clone());
         }
         if let Some(entry) = self.avatar_service.cached(platform, room) {
             let decoded = crate::avatars::decode_avatar(&entry.png)?;
+            let decoded = if decoded.width() == edge {
+                decoded
+            } else {
+                image::imageops::resize(&decoded, edge, edge, image::imageops::FilterType::Lanczos3)
+            };
             let size = [decoded.width() as usize, decoded.height() as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, decoded.as_raw());
-            let texture = context.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+            let texture = context.load_texture(key.0.clone(), image, egui::TextureOptions::LINEAR);
+            if self.avatar_textures.len() >= 256 {
+                self.avatar_textures.clear();
+            }
             self.avatar_textures.insert(key, texture.clone());
             return Some(texture);
         }

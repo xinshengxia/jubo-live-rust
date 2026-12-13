@@ -41,7 +41,7 @@ fn bili_7777_avatar_resolves_and_downloads_png() {
         &bytes[..bytes.len().min(8)]
     );
 
-    // End-to-end through the service: resolve + download + 48px PNG + disk cache.
+    // End-to-end through the service: resolve + download + 96px PNG + disk cache.
     let directory = tempfile::tempdir().expect("temp data dir");
     let service = AvatarService::new(directory.path());
     service.request(Platform::Bili, "7777");
@@ -61,7 +61,7 @@ fn bili_7777_avatar_resolves_and_downloads_png() {
         update.entry.width,
         update.entry.height
     );
-    assert_eq!((update.entry.width, update.entry.height), (48, 48));
+    assert_eq!((update.entry.width, update.entry.height), (96, 96));
     assert!(
         service.cached(Platform::Bili, "7777").is_some(),
         "disk cache must serve a restart without network"

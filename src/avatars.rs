@@ -44,7 +44,7 @@ const MAX_AVATAR_BYTES: usize = 256 * 1024;
 /// Largest accepted source image edge (the platform image is downscaled after).
 const MAX_SOURCE_EDGE: u32 = 2048;
 /// Cached image edge: the legacy launcher stored 48px PNGs.
-pub const AVATAR_EDGE: u32 = 48;
+pub const AVATAR_EDGE: u32 = 96;
 const DEFAULT_CONCURRENCY: usize = 4;
 const DEFAULT_MEMORY_CACHE: usize = 32;
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -57,7 +57,7 @@ const MAX_QUEUED_UPDATES: usize = 256;
 const INDEX_FILE: &str = "index.json";
 const INDEX_VERSION: u32 = 1;
 
-/// One resolved avatar: canonical HTTPS URL and a bounded 48px PNG.
+/// One resolved avatar: canonical HTTPS URL and a bounded 96px PNG.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvatarEntry {
     pub url: String,
@@ -212,7 +212,7 @@ pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<image::RgbaImage> {
             .resize_to_fill(
                 AVATAR_EDGE,
                 AVATAR_EDGE,
-                image::imageops::FilterType::Triangle,
+                image::imageops::FilterType::Lanczos3,
             )
             .into_rgba8(),
     )
@@ -254,7 +254,7 @@ fn normalize_avatar_png(bytes: &[u8], max_bytes: usize) -> Option<(Arc<Vec<u8>>,
     let resized = image.resize_to_fill(
         AVATAR_EDGE,
         AVATAR_EDGE,
-        image::imageops::FilterType::Triangle,
+        image::imageops::FilterType::Lanczos3,
     );
     let mut png = Vec::new();
     resized
@@ -628,7 +628,7 @@ impl Shared {
         }
         self.ensure_index(&mut state);
         let index_entry = state.index.entries.get(&key)?.clone();
-        // Cached files are generated 48px thumbnails. Never trust index paths,
+        // Cached files are generated 96px thumbnails. Never trust index paths,
         // file sizes or compressed image dimensions merely because they are local.
         let bytes = (|| {
             if index_entry.file != avatar_file_name(platform, room) {

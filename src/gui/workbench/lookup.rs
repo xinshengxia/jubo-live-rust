@@ -847,7 +847,7 @@ impl Launcher {
             // Room-stage rows use the platform avatar service (deduplicated disk
             // cache) exactly like favourites/recent cards; only account-stage rows
             // fall back to their reported avatar URL.
-            return self.avatar_texture(context, candidate.platform, &candidate.room);
+            return self.avatar_texture(context, candidate.platform, &candidate.room, 32.0);
         }
         let url = candidate.avatar_url.as_deref()?.trim();
         if url.is_empty() {
@@ -1106,7 +1106,7 @@ mod tests {
             app.event_sender
                 .send(Event::LookupAvatar {
                     url,
-                    result: Ok(image::RgbaImage::new(48, 48)),
+                    result: Ok(image::RgbaImage::new(96, 96)),
                 })
                 .unwrap();
         }
@@ -1129,13 +1129,13 @@ mod tests {
         for index in 0..256 {
             app.apply_lookup_avatar(
                 format!("https://p3.douyinpic.com/queued-{index}.png"),
-                Ok(image::RgbaImage::new(48, 48)),
+                Ok(image::RgbaImage::new(96, 96)),
             );
         }
         assert_eq!(app.lookup_avatar_images.len(), LOOKUP_AVATAR_CACHE_LIMIT);
         for index in 0..256 {
             let url = format!("https://p3.douyinpic.com/visible-{index}.png");
-            app.apply_lookup_avatar(url.clone(), Ok(image::RgbaImage::new(48, 48)));
+            app.apply_lookup_avatar(url.clone(), Ok(image::RgbaImage::new(96, 96)));
             let candidate = platforms::LookupCandidate {
                 avatar_url: Some(url),
                 ..Default::default()
@@ -1143,7 +1143,7 @@ mod tests {
             let texture = app
                 .lookup_avatar(&context, &candidate)
                 .expect("small thumbnail texture");
-            assert_eq!(texture.size(), [48, 48]);
+            assert_eq!(texture.size(), [96, 96]);
         }
         assert_eq!(app.lookup_avatar_textures.len(), LOOKUP_AVATAR_CACHE_LIMIT);
         assert!(app.lookup_avatar_images.len() <= LOOKUP_AVATAR_CACHE_LIMIT);

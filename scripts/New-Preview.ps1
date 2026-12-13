@@ -50,7 +50,7 @@ Copy-Item -LiteralPath $binary -Destination (Join-Path $outputPath 'live-hub-rus
 foreach ($name in @('README.md', 'THIRD_PARTY_NOTICES.md', 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repoPath $name) -Destination (Join-Path $outputPath $name)
 }
-foreach ($name in @('assets/audio', 'assets/updater', 'assets/player-styles', 'assets/fonts', 'assets/lua', 'assets/emoji-sheet.png', 'assets/emoji-sheet.txt', 'docs')) {
+foreach ($name in @('assets/audio', 'assets/updater', 'assets/player-styles', 'assets/fonts', 'assets/lua', 'assets/emoji-sheet.png', 'assets/emoji-sheet.txt')) {
     $destination = Join-Path $outputPath $name
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoPath $name) -Destination $destination -Recurse
@@ -64,6 +64,22 @@ foreach ($entry in Get-ChildItem -LiteralPath (Join-Path $repoPath 'licenses') -
 Copy-Item -LiteralPath (Join-Path $repoPath 'Cargo.lock') -Destination (Join-Path $outputPath 'Cargo.lock')
 $versionLine = (Get-Content -LiteralPath (Join-Path $repoPath 'Cargo.toml') | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1)
 $version = [regex]::Match($versionLine, '"([^"]+)"').Groups[1].Value
+# Keep all historical notes in Git and the source archive only.
+$docs = Join-Path $outputPath 'docs'
+[void][IO.Directory]::CreateDirectory($docs)
+$latest = "release-notes-$version.md"
+foreach ($entry in Get-ChildItem -LiteralPath (Join-Path $repoPath 'docs')) {
+    if ($entry.Name -in @('changes-through-1.0.8.md','releases.md','validation.md')) { continue }
+    if ($entry.Name -like 'release-notes-*.md' -and $entry.Name -cne $latest) { continue }
+    Copy-Item -LiteralPath $entry.FullName -Destination $docs -Recurse
+}
+if (!(Test-Path -LiteralPath (Join-Path $docs $latest) -PathType Leaf)) { throw "Missing $latest" }
+$validation = [IO.File]::ReadAllText((Join-Path $repoPath 'docs/validation.md'))
+$sections = [regex]::Split($validation, '(?m)(?=^## [0-9]+[.])')
+if ($sections.Count -lt 2 -or !$sections[1].StartsWith("## $version"+[char]10) -and !$sections[1].StartsWith("## $version"+[char]13)) {
+    throw 'Missing validation section for the current version'
+}
+[IO.File]::WriteAllText((Join-Path $docs 'validation.md'), $sections[0]+$sections[1], [Text.UTF8Encoding]::new($false))
 & (Join-Path $PSScriptRoot 'Write-PreviewManifest.ps1') -Path $outputPath -Version $version
 if (-not $SkipVerify) {
     # An unverified package must not be handed out as a release preview.

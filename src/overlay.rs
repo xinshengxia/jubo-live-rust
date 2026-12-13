@@ -839,6 +839,14 @@ pub fn merge_scale(repeat_count: u32, merged_max_scale_percent: u16) -> f32 {
     1.0 + (max - 1.0) * merge_level(repeat_count) as f32 / 5.0
 }
 
+fn sc_surface_clips(rect: Rect, height: f32, ppp: f32) -> (Rect, Rect) {
+    let split = ((rect.top() + height) * ppp).round() / ppp;
+    (
+        Rect::from_min_max(rect.min, Pos2::new(rect.right(), split)),
+        Rect::from_min_max(Pos2::new(rect.left(), split), rect.max),
+    )
+}
+
 /// Platform duration with the user multiplier applied; bounded so a hostile
 /// or broken platform value can never keep a card forever.
 pub fn sc_card_lifetime(duration_secs: u32, duration_scale_percent: u16) -> f64 {
@@ -3501,19 +3509,30 @@ impl Overlay {
         let (lines, trans_lines, content_height) = self.sc_full_content(painter, card, scale);
         let _ = text_x;
         let radius = egui::CornerRadius::same((6.0 * scale).round().clamp(1.0, 24.0) as u8);
-        // ---- header band ----
-        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), top_height));
-        painter.rect_filled(
-            header,
+        // Both colors use the same outer silhouette and one physical-pixel
+        // split. Clipping, unlike two antialiased fills, neither overlaps the
+        // translucent surfaces nor leaves a hairline between them.
+        let surface = Rect::from_min_size(
+            rect.min,
+            Vec2::new(rect.width(), top_height + content_height),
+        );
+        let (head, body) = sc_surface_clips(surface, top_height, painter.ctx().pixels_per_point());
+        painter.with_clip_rect(head).rect_filled(
+            surface,
             radius,
             color_with_alpha(card.background_color, alpha),
         );
+        painter.with_clip_rect(body).rect_filled(
+            surface,
+            radius,
+            color_with_alpha(card.background_bottom_color, alpha),
+        );
         painter.rect_stroke(
-            header,
+            surface,
             radius,
             Stroke::new(
                 1.0_f32.max(scale),
-                color_with_alpha(card.background_bottom_color, 255),
+                color_with_alpha(card.background_bottom_color, alpha),
             ),
             StrokeKind::Inside,
         );
@@ -3554,22 +3573,6 @@ impl Overlay {
             ),
             price_galley,
             price_color,
-        );
-        // ---- content band (only the bottom corners are rounded) ----
-        let content = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + top_height),
-            Vec2::new(rect.width(), content_height),
-        );
-        let content_radius = egui::CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: radius.sw,
-            se: radius.se,
-        };
-        painter.rect_filled(
-            content,
-            content_radius,
-            color_with_alpha(card.background_bottom_color, alpha),
         );
         let body_color = color_with_alpha(card.message_font_color, 255);
         let show_images = self.options.behavior.show_images;

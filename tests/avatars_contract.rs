@@ -476,7 +476,7 @@ fn a_corrupt_index_or_missing_image_degrades_to_a_placeholder() {
 }
 
 #[test]
-fn avatar_entries_are_png_and_48px() {
+fn avatar_entries_are_png_and_96px() {
     let directory = tempfile::tempdir().unwrap();
     let transport = FakeTransport::new(
         &[(
