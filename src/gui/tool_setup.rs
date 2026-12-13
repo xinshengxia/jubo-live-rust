@@ -83,7 +83,20 @@ fn powershell() -> PathBuf {
         .join("System32/WindowsPowerShell/v1.0/powershell.exe")
 }
 
-pub const MPV_BYTES: u64 = 82_985_547;
+// Progress is normalized so the next Release may have a different size.
+pub const MPV_PROGRESS: u64 = 1000;
+
+fn valid_player_directory(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    parts.next() == Some("mpv")
+        && parts
+            .next()
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next().is_some_and(|hash| hex(hash, 8))
+        && parts.next().is_none_or(|suffix| hex(suffix, 32))
+        && parts.next().is_none()
+}
 
 #[cfg(windows)]
 fn wait_for_download(
@@ -102,7 +115,8 @@ fn wait_for_download(
         .spawn()
         .context("无法启动 Windows PowerShell，请手动选择播放器")?;
     let timeout = Instant::now() + Duration::from_secs(600);
-    let archive = work.join("package.zip");
+    let archive = work.join("package.7z");
+    let mut total = None;
     loop {
         let cancelled = cancel.load(Ordering::Acquire);
         if cancelled || Instant::now() >= timeout {
@@ -117,19 +131,39 @@ fn wait_for_download(
             return match status.code() {
                 Some(0) => Ok(()),
                 Some(21) => bail!("无法连接 GitHub，请检查网络或手动选择播放器"),
+                Some(23) => bail!("Windows 无法解压 7z，请更新系统或手动选择 mpv.exe"),
+                Some(24) => bail!("已有更新的 mpv，请稍后重试检查"),
                 Some(22) => bail!("下载内容校验失败，未启用。请重试或手动选择播放器"),
                 _ => bail!("无法准备播放器，请检查磁盘空间及写入权限，或手动选择播放器"),
             };
         }
         // On Windows directory metadata can report zero until the writer closes. Read the open file size.
         if let Ok(info) = std::fs::File::open(&archive).and_then(|file| file.metadata()) {
-            progress.store(info.len().min(MPV_BYTES), Ordering::Release);
+            let size = *total.get_or_insert_with(|| {
+                std::fs::read_to_string(work.join("size"))
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(34_578_079)
+                    .max(1)
+            });
+            progress.store(
+                info.len().min(size).saturating_mul(MPV_PROGRESS) / size,
+                Ordering::Release,
+            );
         }
         std::thread::sleep(Duration::from_millis(120));
     }
 }
 
 pub fn install_mpv(cancel: &AtomicBool, progress: &AtomicU64) -> Result<PathBuf> {
+    install_mpv_for(cancel, progress, None)
+}
+
+pub fn install_mpv_for(
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+    current: Option<&Path>,
+) -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本地应用目录")?)
@@ -139,6 +173,7 @@ pub fn install_mpv(cancel: &AtomicBool, progress: &AtomicU64) -> Result<PathBuf>
             .prefix(".setup-")
             .tempdir_in(&base)?;
         let mut command = Command::new(powershell());
+        command.env("JUBO_MPV_CURRENT", current.unwrap_or(Path::new("")));
         command.env("JUBO_MPV_STAGE", work.path()).args([
             "-NoProfile",
             "-NonInteractive",
@@ -148,14 +183,13 @@ pub fn install_mpv(cancel: &AtomicBool, progress: &AtomicU64) -> Result<PathBuf>
         wait_for_download(&mut command, work.path(), cancel, progress)?;
         ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
         let name = std::fs::read_to_string(work.path().join("ready"))?;
-        ensure!(
-            name == "mpv-43692afa"
-                || name
-                    .strip_prefix("mpv-43692afa-")
-                    .is_some_and(|suffix| suffix.len() == 32
-                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())),
-            "播放器目录无效"
-        );
+        if name == "current" {
+            return current
+                .filter(|p| p.is_file())
+                .map(Path::to_owned)
+                .context("当前播放器已移除");
+        }
+        ensure!(valid_player_directory(&name), "播放器目录无效");
         Ok(base.join(name).join("mpv.exe"))
     }
     #[cfg(not(windows))]
@@ -394,7 +428,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let progress = AtomicU64::new(0);
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-            .join("JuboLive/Players/mpv-43692afa");
+            .join("JuboLive/Players/mpv-20261210-f91b579e");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("mpv.exe"), b"damaged").unwrap();
         let path = install_mpv(&cancel, &progress).unwrap();
@@ -403,6 +437,21 @@ mod tests {
         assert_eq!(std::fs::read(base.join("mpv.exe")).unwrap(), b"damaged");
         probe(ToolKind::Mpv, &path).unwrap();
         assert_eq!(install_mpv(&cancel, &progress).unwrap(), path);
+    }
+    #[test]
+    fn release_cache_names_cannot_escape_the_player_directory() {
+        assert!(valid_player_directory("mpv-20261210-f91b579e"));
+        assert!(valid_player_directory(
+            "mpv-20261210-f91b579e-0123456789abcdef0123456789abcdef"
+        ));
+        for name in [
+            "mpv-20261210-f91b579e/..",
+            "../mpv-20261210-f91b579e",
+            "mpv-20261210-f91b579e-f",
+            "mpv-20261210-v3",
+        ] {
+            assert!(!valid_player_directory(name));
+        }
     }
     #[test]
     fn installers_and_scripts_are_rejected_without_execution() {

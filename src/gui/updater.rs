@@ -329,6 +329,47 @@ fn version(s: &str) -> Option<[u32; 3]> {
     p.next().is_none().then_some(parts)
 }
 
+pub fn update_from_cli(data: &Path, install: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if has_pending_recovery(
+        std::env::current_exe()?
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("找不到程序目录"))?,
+    ) {
+        anyhow::bail!("更新尚未完成，请从正常入口打开程序以恢复");
+    }
+    let ticket = uuid::Uuid::new_v4().simple().to_string();
+    let dir = cache()
+        .ok_or_else(|| anyhow::anyhow!("找不到更新目录"))?
+        .join("requests")
+        .join(&ticket);
+    let status = dir.join("status.txt");
+    let message = || fs::read_to_string(&status).unwrap_or_else(|_| "更新任务已停止".into());
+    let mut check = start("Check", &ticket, data, None).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(check.wait()?.success(), "{}", message());
+    let latest = fs::read_to_string(dir.join("version.txt"))?;
+    let target = version(&latest).ok_or_else(|| anyhow::anyhow!("通告版本无效"))?;
+    println!(
+        "current={} latest={}",
+        env!("CARGO_PKG_VERSION"),
+        latest.trim()
+    );
+    if !install || Some(target) <= version(env!("CARGO_PKG_VERSION")) {
+        return Ok(());
+    }
+    let mut worker = start("Install", &ticket, data, None).map_err(anyhow::Error::msg)?;
+    while worker.try_wait()?.is_none() {
+        if dir.join("ready").is_file() {
+            // The signed installer waits for this process to release its executable.
+            fs::write(dir.join("idle-ok"), b"idle")?;
+            println!("安装已交接，结果见 {}", status.display());
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    anyhow::bail!("{}", message())
+}
+
 impl Updater {
     pub(super) fn sidebar_label(&self) -> String {
         match &self.available {
@@ -693,7 +734,36 @@ mod sidebar_hit_test {
         size: egui::Vec2,
         x: f32,
     ) {
-        let pos = egui::pos2(x, size.y - 30.);
+        click_at(app, ctx, tick, size, egui::pos2(x, size.y - 30.));
+    }
+
+    #[test]
+    fn mpv_action_cancels_only_its_worker_at_minimum_size() {
+        let size = egui::vec2(760., 520.);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.tool_setup_busy = true;
+        app.tool_feedback_kind = Some(file_dialog::ToolKind::Mpv);
+        let mut tick = 0;
+        click_at(
+            &mut app,
+            &ctx,
+            &mut tick,
+            size,
+            egui::pos2(82., size.y - 72.),
+        );
+        assert!(app.tool_cancel.load(Ordering::Acquire));
+        assert!(app.updater.worker.is_none());
+    }
+
+    fn click_at(
+        app: &mut Launcher,
+        ctx: &egui::Context,
+        tick: &mut u32,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) {
         for phase in [0, 0, 1, 2] {
             let mut events = vec![egui::Event::PointerMoved(pos)];
             if phase != 0 {

@@ -48,6 +48,15 @@ enum Action {
     },
     #[command(hide = true)]
     PotplayerReload { pid: u32, started: u64 },
+    /// Check the signed application release channel.
+    #[command(long_flag = "check-update")]
+    CheckUpdate,
+    /// Download, verify and hand off to the application installer.
+    #[command(long_flag = "update")]
+    Update,
+    /// Install or update the recommended Windows x64 mpv.
+    #[command(long_flag = "update-mpv")]
+    UpdateMpv,
     /// Open the native desktop launcher.
     Gui,
     /// Parse a room without network or persistent writes.
@@ -711,6 +720,9 @@ fn action_name(action: &Action) -> &'static str {
     match action {
         Action::MpvHelper { .. } => "mpv-helper",
         Action::PotplayerReload { .. } => "potplayer-reload",
+        Action::CheckUpdate => "check-update",
+        Action::Update => "update",
+        Action::UpdateMpv => "update-mpv",
         Action::Gui => "gui",
         Action::Parse { .. } => "parse",
         Action::Resolve { .. } => "resolve",
@@ -875,6 +887,19 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                     &serde_json::json!({"executable":plan.executable,"arguments":plan.arguments.iter().map(|x|x.to_string_lossy()).collect::<Vec<_>>()})
                 )?
             );
+        }
+        Action::CheckUpdate | Action::Update | Action::UpdateMpv => {
+            #[cfg(feature = "gui")]
+            {
+                let root = data_root(data_dir)?;
+                if matches!(action, Action::UpdateMpv) {
+                    live_hub_rust::gui::update_mpv_from_cli(root)?;
+                } else {
+                    live_hub_rust::gui::update_from_cli(&root, matches!(action, Action::Update))?;
+                }
+            }
+            #[cfg(not(feature = "gui"))]
+            bail!("请使用 Windows 桌面发行包执行更新");
         }
         Action::Gui => {
             #[cfg(feature = "gui")]
@@ -1129,6 +1154,15 @@ mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    #[test]
+    fn updater_switches_are_distinct_from_playback() {
+        use clap::Parser;
+        for command in ["check-update", "update", "update-mpv"] {
+            let cli = super::Cli::try_parse_from(["app", &format!("--{command}")]).unwrap();
+            assert_eq!(super::action_name(&cli.command.unwrap()), command);
+        }
+    }
 
     fn portable_directory(root: &Path) {
         std::fs::create_dir_all(root.join("bin/mpv")).unwrap();

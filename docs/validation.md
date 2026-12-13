@@ -1,5 +1,11 @@
 # 验证范围
 
+## 1.1.17
+
+[本版说明](release-notes-1.1.17.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
+
+离线测试覆盖命令行选项、侧栏更新操作、播放器目录校验、并发收藏写入和头像线程退出。联网下载与实际播放器检测需单独运行。
+
 ## 1.1.16
 
 [本版说明](release-notes-1.1.16.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

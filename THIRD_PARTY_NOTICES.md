@@ -72,4 +72,4 @@ Windows 无障碍树由 egui-winit 和 [AccessKit](https://github.com/AccessKit/
 
 ## 外部程序
 
-mpv、PotPlayer 和 yt-dlp 由用户另行提供。本工程的源码及预览构建不打包这些程序，使用时各自适用原许可。尤其不能将支持 PotPlayer 误认为获得其再分发权。新工程也不携带原应用的凭据、配置、收藏、历史或浏览器 profile。
+用户可自行提供 mpv、PotPlayer 和 yt-dlp，或主动从 [shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 下载单独运行的 [mpv](https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/Copyright)。本工程的源码及预览构建不打包这些程序，使用时各自适用原许可。尤其不能将支持 PotPlayer 误认为获得其再分发权。新工程也不携带原应用的凭据、配置、收藏、历史或浏览器 profile。

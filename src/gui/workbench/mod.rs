@@ -1307,14 +1307,15 @@ impl Launcher {
             pal.text,
             Align2::LEFT_CENTER,
         );
+        let compact = rect.height() < 565.0;
+        let offset = if compact { 16.0 } else { 0.0 };
         let mut group_rect = Rect::from_min_size(
-            pos2(rect.left() + 12.0, rect.top() + 76.0),
+            pos2(rect.left() + 12.0, rect.top() + 76.0 - offset),
             vec2(140.0, 16.0),
         );
         group_label(ui, group_rect, "观看", pal);
         // Reserve the bottom action even at the minimum supported window height.
-        let compact = rect.height() < 525.0;
-        let mut y = rect.top() + 100.0;
+        let mut y = rect.top() + 100.0 - offset;
         for (index, page) in Page::ALL
             .into_iter()
             .filter(|p| *p != Page::Updates)
@@ -1331,7 +1332,7 @@ impl Launcher {
             } else {
                 NAV_H
             };
-            let height = if compact { height - 6.0 } else { height };
+            let height = if compact { height - 8.0 } else { height };
             let item = Rect::from_min_size(pos2(rect.left() + NAV_INDENT, y), vec2(NAV_W, height));
             let selected = self.page == page;
             let response = ui.interact(item, Id::new(("nav", page.key())), Sense::click());
@@ -1388,6 +1389,32 @@ impl Launcher {
             pos2(rect.left() + NAV_INDENT, rect.bottom() - 48.0),
             vec2(rect.width() - 2.0 * NAV_INDENT, 36.0),
         );
+        let mpv = update.translate(vec2(0.0, -42.0));
+        let busy =
+            self.tool_setup_busy && self.tool_feedback_kind == Some(file_dialog::ToolKind::Mpv);
+        if button_with_icon(
+            ui,
+            mpv,
+            if busy {
+                "取消检测或下载"
+            } else {
+                "更新 mpv"
+            },
+            Btn::Secondary,
+            pal,
+            busy || (!self.tool_setup_busy && self.storage_pending == 0),
+            Some(Glyph::MonitorPlay),
+        )
+        .clicked()
+        {
+            if busy {
+                self.tool_cancel.store(true, Ordering::Release);
+            } else {
+                self.show_page(Page::Players);
+                self.player_edit = Player::Mpv;
+                self.start_tool_setup(file_dialog::ToolKind::Mpv, true, ui.ctx());
+            }
+        }
         let label = self.updater.sidebar_label();
         let style = if self.page == Page::Updates {
             Btn::Primary

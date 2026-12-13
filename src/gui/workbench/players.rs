@@ -22,7 +22,12 @@ impl Launcher {
             ToolKind::YtDlp => self.ytdlp_path = value,
         }
     }
-    fn start_tool_setup(&mut self, tool: ToolKind, download: bool, context: &egui::Context) {
+    pub(super) fn start_tool_setup(
+        &mut self,
+        tool: ToolKind,
+        download: bool,
+        context: &egui::Context,
+    ) {
         if self.tool_setup_busy || self.storage_pending > 0 {
             return;
         }
@@ -50,7 +55,11 @@ impl Launcher {
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<_> {
                 let path = if download && tool == ToolKind::Mpv {
-                    tool_setup::install_mpv(&cancel, &progress)?
+                    tool_setup::install_mpv_for(
+                        &cancel,
+                        &progress,
+                        Some(std::path::Path::new(&original)),
+                    )?
                 } else if download {
                     tool_setup::install_ytdlp(&root, cancel.clone(), progress)?
                 } else {
@@ -174,7 +183,7 @@ impl Launcher {
                             track.width()
                                 * (bytes as f32
                                     / (if self.tool_feedback_kind == Some(ToolKind::Mpv) {
-                                        tool_setup::MPV_BYTES
+                                        tool_setup::MPV_PROGRESS
                                     } else {
                                         tool_setup::YTDLP_SIZE
                                     }) as f32)
@@ -338,7 +347,11 @@ impl Launcher {
                 ui,
                 Rect::from_min_size(actions + vec2(308.0, 0.0), vec2(112.0, 34.0)),
                 if tool == ToolKind::Mpv {
-                    "下载 mpv"
+                    if self.mpv_path.trim().is_empty() {
+                        "一键安装 mpv"
+                    } else {
+                        "更新 mpv"
+                    }
                 } else {
                     "获取 PotPlayer"
                 },
@@ -358,7 +371,7 @@ impl Launcher {
                 ui.painter(),
                 Rect::from_min_size(player_card.min + vec2(pad, 177.0), vec2(inner, 18.0)),
                 if tool == ToolKind::Mpv {
-                    "可拖入程序或快捷方式 · 下载约 83 MB，自动检查 OpenAL"
+                    "推荐 shinchiro x64 正式版 · 约 35 MB，检测 OpenAL 后切换，保留原文件"
                 } else {
                     "支持拖入程序或快捷方式 · PotPlayer 无需 OpenAL"
                 },

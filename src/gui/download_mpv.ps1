@@ -1,36 +1,67 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$base = Join-Path $env:LOCALAPPDATA 'JuboLive/Players'
+$work = $env:JUBO_MPV_STAGE
+$tag = '20261210'
+$asset = 'mpv-x86_64-20261210-git-afd386480c.7z'
+$size = 34578079
+$digest = 'f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a'
+$expected = '96339a3869bdbaeb4dde87bd38bada73dfdd7ac36a9b8b3139a27d947e5dc1f0'
 function Get-PlayerDigest($path) {
     $hash = [Security.Cryptography.SHA256]::Create()
     $stream = [IO.File]::OpenRead($path)
     try { [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') }
     finally { $stream.Dispose(); $hash.Dispose() }
 }
-$base = Join-Path $env:LOCALAPPDATA 'JuboLive/Players'
-$work = $env:JUBO_MPV_STAGE
-$prefix = 'mpv-43692afa'
-$expected = '43692AFA32CA24956ABC2EA9C38B01A24EB0181628BBD7BFF10C63D93077C655'
-$members = 'bin/mpv/mpv.exe','licenses/mpv-Copyright.txt','licenses/mpv-LICENSE.GPL.txt','licenses/mpv-LICENSE.LGPL.txt','THIRD_PARTY_NOTICES.md'
+# Keep a pinned, public Release for first use behind GitHub API rate limits.
+$latest = $null
+try {
+    $latest = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -UserAgent 'JuboLive-PlayerSetup' -TimeoutSec 10 -MaximumRedirection 0
+} catch { Write-Verbose 'Using the bundled Release metadata' }
+if ($latest) {
+    if ($latest.draft -or $latest.prerelease -or $latest.tag_name -cnotmatch '^[0-9]{8}$') { exit 22 }
+    if ([int]$latest.tag_name -gt [int]$tag) {
+        $tag = [string]$latest.tag_name
+        $available = @($latest.assets | Where-Object { $_.name -cmatch ('^mpv-x86_64-' + $tag + '-git-[0-9a-f]{7,40}\.7z$') })
+        if ($available.Count -ne 1 -or $available[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') { exit 22 }
+        $asset = $available[0].name
+        $size = [long]$available[0].size
+        if ($size -lt 1MB -or $size -gt 128MB) { exit 22 }
+        $digest = $available[0].digest.Substring(7)
+        $expected = $null
+    }
+}
+$prefix = 'mpv-' + $tag + '-' + $digest.Substring(0,8)
+$cache = @(Get-ChildItem -LiteralPath $base -Directory -Filter 'mpv-*')
+foreach ($dir in $cache) {
+    if ($dir.Name -cmatch '^mpv-([0-9]{8})-[a-f0-9]{8}(-[a-f0-9]{32})?$' -and [int]$Matches[1] -gt [int]$tag) { exit 24 }
+}
 function Select-Player($directory) {
-    if ($directory.Name -cnotmatch '^mpv-43692afa(-[a-f0-9]{32})?$' -or
+    if ($directory.Name -cnotmatch ('^' + $prefix + '(-[a-f0-9]{32})?$') -or
         ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
     try {
-        foreach ($item in $members) {
-            $file = Get-Item -LiteralPath (Join-Path $directory.FullName ([IO.Path]::GetFileName($item)))
-            if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
-        }
-        if ((Get-PlayerDigest (Join-Path $directory.FullName 'mpv.exe')) -ne $expected) { return $false }
+        $file = Get-Item -LiteralPath (Join-Path $directory.FullName 'mpv.exe')
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-PlayerDigest $file.FullName) -ne $expected) { return $false }
     } catch { return $false }
     [IO.File]::WriteAllText((Join-Path $work 'ready'),$directory.Name)
     return $true
 }
-foreach ($dir in Get-ChildItem -LiteralPath $base -Directory -Filter 'mpv-43692afa*') {
-    if (Select-Player $dir) { return }
+if ($expected) {
+    if ($env:JUBO_MPV_CURRENT -and [IO.File]::Exists($env:JUBO_MPV_CURRENT)) {
+        try {
+            if ((Get-PlayerDigest $env:JUBO_MPV_CURRENT) -eq $expected) {
+                [IO.File]::WriteAllText((Join-Path $work 'ready'),'current')
+                return
+            }
+        } catch { Write-Verbose 'Current player is inaccessible' }
+    }
+    foreach ($dir in $cache) { if (Select-Player $dir) { return } }
 }
-$zip = Join-Path $work 'package.zip'
-$url = 'https://github.com/xinshengxia/jubo-live/releases/download/v1.2.13/jubo-live-1.2.13-win-x64-full.zip'
-$size = 82985547
+$archive = Join-Path $work 'package.7z'
+[IO.File]::WriteAllText((Join-Path $work 'size'),[string]$size)
+$url = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/' + $tag + '/' + $asset
 $request = [Net.HttpWebRequest]::Create($url)
 $request.Timeout = 30000
 $request.ReadWriteTimeout = 30000
@@ -39,7 +70,7 @@ try { $response = $request.GetResponse() } catch { exit 21 }
 try {
     if ($response.ContentLength -ge 0 -and $response.ContentLength -ne $size) { exit 22 }
     $inputStream = $response.GetResponseStream()
-    $outputStream = [IO.File]::Open($zip,'CreateNew','Write','Read')
+    $outputStream = [IO.File]::Open($archive,'CreateNew','Write','Read')
     try {
         $buffer = New-Object byte[] 65536
         while ($true) {
@@ -50,23 +81,22 @@ try {
         }
     } finally { $outputStream.Dispose() }
 } finally { $response.Dispose() }
-if ((Get-Item -LiteralPath $zip).Length -ne $size -or
-    (Get-PlayerDigest $zip) -ne '90D9A74F8404ED2EDBE959460EBA233232579AF83FA55F99FA4DBCDE378FA62C') { exit 22 }
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+if ((Get-Item -LiteralPath $archive).Length -ne $size -or (Get-PlayerDigest $archive) -ne $digest) { exit 22 }
 $stage = Join-Path $work 'payload'
 [void][IO.Directory]::CreateDirectory($stage)
-$archive = [IO.Compression.ZipFile]::OpenRead($zip)
-try {
-    foreach ($name in $members) {
-        $file = Join-Path $stage ([IO.Path]::GetFileName($name))
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($name), $file)
-    }
-} finally { $archive.Dispose() }
-if ((Get-PlayerDigest (Join-Path $stage 'mpv.exe')) -ne $expected) { exit 22 }
+$tar = Join-Path ([Environment]::SystemDirectory) 'tar.exe'
+if (![IO.File]::Exists($tar)) { exit 23 }
+& $tar -xf $archive -C $stage mpv.exe
+if ($LASTEXITCODE) { exit 23 }
+$file = Get-Item -LiteralPath (Join-Path $stage 'mpv.exe')
+if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 22 }
+$actual = Get-PlayerDigest $file.FullName
+if ($expected -and $actual -ne $expected) { exit 22 }
+$expected = $actual
+foreach ($dir in $cache) { if (Select-Player $dir) { return } }
 $dest = Join-Path $base $prefix
 try { [IO.Directory]::Move($stage, $dest) }
 catch {
-    # A concurrent installer may have finished first. Never replace a user's existing directory.
     if (!(Test-Path -LiteralPath $dest)) { throw }
     if (Select-Player (Get-Item -LiteralPath $dest)) { return }
     $dest = Join-Path $base ($prefix + '-' + [guid]::NewGuid().ToString('N'))

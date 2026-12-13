@@ -450,7 +450,7 @@ impl Launcher {
                 let bytes = pending.progress.load(Ordering::Acquire);
                 if bytes > 0 {
                     ui.add(
-                        egui::ProgressBar::new(bytes as f32 / tool_setup::MPV_BYTES as f32)
+                        egui::ProgressBar::new(bytes as f32 / tool_setup::MPV_PROGRESS as f32)
                             .show_percentage(),
                     );
                 }
@@ -460,7 +460,7 @@ impl Launcher {
                 && ui
                     .add_enabled(
                         !pending.busy && !self.tool_setup_busy,
-                        egui::Button::new("下载并校验 mpv（约 83 MB）后继续"),
+                        egui::Button::new("下载并校验 mpv（约 35 MB）后继续"),
                     )
                     .clicked();
             ui.horizontal(|ui| {

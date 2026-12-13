@@ -49,6 +49,21 @@ pub mod theme;
 mod tool_setup;
 mod ui_shot;
 mod updater;
+pub use updater::update_from_cli;
+
+pub fn update_mpv_from_cli(data: PathBuf) -> Result<()> {
+    let mut store = Store::open(data)?;
+    let path = tool_setup::install_mpv_for(
+        &AtomicBool::new(false),
+        &std::sync::atomic::AtomicU64::new(0),
+        store.settings().mpv.as_deref(),
+    )?;
+    let report = tool_setup::probe(file_dialog::ToolKind::Mpv, &path)?;
+    store.save_tool_paths([(crate::core::PlayerTool::Mpv, path.clone())])?;
+    println!("mpv={} {report}", path.display());
+    Ok(())
+}
+
 pub mod widgets;
 mod window_frame;
 mod work_queue;
