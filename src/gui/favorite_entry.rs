@@ -103,7 +103,9 @@ mod tests {
         let id = app.player_setup_for_room.as_ref().unwrap().id;
         app.resume_room_after_save(id, &Err("合成写入失败".into()));
         assert_eq!(app.player_setup_for_room.as_ref().unwrap().target, target);
+        let download = app.player_setup_for_room.as_ref().unwrap().cancel.clone();
         app.show_page(Page::Recent);
+        assert!(download.load(Ordering::Acquire));
         app.receive_favorite_share(
             99,
             Ok(Favorite {
@@ -282,6 +284,8 @@ pub(super) struct FavoriteShare {
 }
 
 pub(super) struct PlayerSetupForRoom {
+    pub(super) cancel: Arc<AtomicBool>,
+    progress: Arc<std::sync::atomic::AtomicU64>,
     id: u64,
     target: Target,
     launch: SessionLaunch,
@@ -416,6 +420,8 @@ impl Launcher {
     ) {
         self.room_action_id = self.room_action_id.wrapping_add(1);
         self.player_setup_for_room = Some(PlayerSetupForRoom {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             id: self.room_action_id,
             target,
             launch,
@@ -440,6 +446,16 @@ impl Launcher {
                 pending.target.room
             ));
             ui.label(&pending.message);
+            if pending.busy {
+                let bytes = pending.progress.load(Ordering::Acquire);
+                if bytes > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(bytes as f32 / tool_setup::MPV_BYTES as f32)
+                            .show_percentage(),
+                    );
+                }
+                context.request_repaint_after(Duration::from_millis(200));
+            }
             let download = tool == file_dialog::ToolKind::Mpv
                 && ui
                     .add_enabled(
@@ -462,6 +478,7 @@ impl Launcher {
             .inner
         });
         if modal.should_close() {
+            pending.cancel.store(true, Ordering::Release);
             self.player_setup_for_room = None;
         } else if (modal.inner.0 || modal.inner.1)
             && let Some(pending) = self.player_setup_for_room.as_mut()
@@ -477,8 +494,11 @@ impl Launcher {
             };
             if modal.inner.1 || selected.is_some() {
                 pending.busy = true;
+                pending.progress.store(0, Ordering::Release);
+                let cancel = pending.cancel.clone();
+                let progress = pending.progress.clone();
                 pending.message = if modal.inner.1 {
-                    "正在下载并校验，关闭对话框将放弃自动播放。"
+                    "正在下载并校验，点取消可停止下载。"
                 } else {
                     "正在检查播放器版本和能力…"
                 }
@@ -489,7 +509,7 @@ impl Launcher {
                 thread::spawn(move || {
                     let result = selected
                         .map(Ok)
-                        .unwrap_or_else(tool_setup::install_mpv)
+                        .unwrap_or_else(|| tool_setup::install_mpv(&cancel, &progress))
                         .and_then(|path| {
                             file_dialog::validate_tool_path(tool, &path.to_string_lossy())
                         })

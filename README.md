@@ -1,30 +1,57 @@
+<div align="center">
+
 # 看直播 · Rust 版
 
-用 mpv 或 PotPlayer 看 **B站、虎牙、斗鱼、抖音**。跨平台收藏主播，在播放器上看弹幕、醒目留言和直播事件。
+**跨平台收藏主播，用 mpv 或 PotPlayer 看直播和弹幕。**
 
-[下载 Windows x64 版](https://github.com/xinshengxia/jubo-live-rust/releases/latest) · [使用指南](docs/getting-started.md) · [反馈问题](https://github.com/xinshengxia/jubo-live-rust/issues)
+B站　·　虎牙　·　斗鱼　·　抖音
 
-<img src="docs/images/workbench.png" width="760" alt="看直播工作台，演示数据为空">
+[**下载 Windows x64 版**](https://github.com/xinshengxia/jubo-live-rust/releases/latest)　 · 　[9 秒看操作](docs/tour.md)　 · 　[使用指南](docs/getting-started.md)　 · 　[反馈问题](https://github.com/xinshengxia/jubo-live-rust/issues)
 
-## 打开第一个直播间
+</div>
 
-1. 下载文件名以 **win-x64-lite.zip** 结尾的压缩包，完整解压后运行 **live-hub-rust.exe**。
-2. 粘贴直播间链接，点击用 **mpv** 播放。
-3. 还没有播放器时，点击 **下载并校验 mpv**。完成后会继续打开刚才的房间。已有播放器也可以直接选择程序或快捷方式。
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/showcase/light.png">
+  <img src="docs/showcase/dark.png" width="100%" alt="收藏工作台，左侧按开播状态展示主播，右侧可从最近播放返回房间">
+</picture>
 
-下载需要连接 GitHub，约 83 MB。只提取播放器和许可说明。网络受限时可[手动配置](docs/tool-setup.md)，或选用已有的 PotPlayer。程序未做 Windows 代码签名，请从本仓库下载。
+<sub>应用实际界面。主播、房间、状态和历史均为演示数据。 [深色大图](docs/showcase/dark.png) · [浅色大图](docs/showcase/light.png)</sub>
 
-## 按你的习惯看直播
+## 第一次看直播
 
-- **找主播**　搜索主播、收藏房间，从最近播放返回直播间。收藏和历史保存在本机。
-- **看多场直播**　在观看会话里查看播放器状态和实时指标，按需调整画质和缓冲。
-- **播放器外观**　可以沿用自己的配置，也可以选择[附带的外观](docs/player-styles.md)。
-- **需要时再登录**　可先尝试公开直播间。遇到验证提示时到[账号与登录](docs/login.md)操作，登录不保证额外画质。凭据由 Windows DPAPI 加密。
+1. 下载以 **win-x64-lite.zip** 结尾的文件，完整解压，运行 `live-hub-rust.exe`。Rust 版不自带播放器。
+2. 在 **我的收藏** 粘贴直播间链接，按回车用 mpv 打开。也可以选择 **用 PotPlayer 打开**。
+3. 没有 mpv 时，点 **下载并校验 mpv**，也可以点 **选择播放器并继续**，选中已有程序或快捷方式。
 
-## 更新和故障排查
+遇到平台验证提示时再登录。下载 mpv 需要连接 GitHub，约 83 MB，取消后可重试。网络受限时，进入 **播放器与画质** 选择本机程序。PotPlayer 需要自备。
 
-在左下角检查更新，安装前会等待播放结束。手动升级请先备份数据，详见[数据目录和升级说明](docs/getting-started.md)。反馈时请附平台、版本和现象，勿提交登录信息或带签名的播放地址。
+## 三个常用操作
 
-[播放与中转](docs/relay-playback.md) · [验证范围](docs/validation.md) · [架构](docs/architecture.md) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+| 想做什么 | 在哪里操作 |
+| --- | --- |
+| 开播就看 | 在收藏卡片上选 mpv 或 PotPlayer。选中房间后按 `Enter` 用 mpv，按 `Shift + Enter` 用 PotPlayer。 |
+| 找回上次的直播间 | 点 **最近播放**，切换平台，从记录右侧选择播放器。 |
+| 看清画面又保留弹幕 | 在 **弹幕与 SC 设置** 调小字号、限制显示区域或合并重复弹幕，调整后记得保存。 |
 
-开发者可用 Rust Windows GNU 工具链运行 scripts/Build.ps1 -Release，离线回归入口为 scripts/Test.ps1。
+<details>
+<summary>展开界面演示 · 收藏 → 最近播放 → 弹幕设置</summary>
+
+![每三秒切换一个实际界面的操作演示](docs/showcase/tour.png)
+
+[逐步查看操作说明](docs/tour.md)
+
+</details>
+
+## 播放器与数据
+
+- 已有播放器可以沿用原来的设置。[手动配置说明](docs/tool-setup.md) · [播放器外观](docs/player-styles.md)
+- 收藏和历史保存在本机。两个版本的数据独立，换版本前请备份并主动导出收藏。
+- 只从本仓库发布页下载。反馈时请附版本、平台和错误提示，勿附登录凭据、个人数据或带签名的直播地址。
+
+## 开发与验证
+
+[性能基准和原始样本](bench/README.md) · [自动化检查](https://github.com/xinshengxia/jubo-live-rust/actions) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+[登录与验证](docs/login.md) · [中转与播放](docs/relay-playback.md) · [验证记录](docs/validation.md) · [架构](docs/architecture.md)
+
+使用 Rust Windows GNU 工具链，运行 `scripts/Build.ps1 -Release` 构建，`scripts/Test.ps1` 执行离线测试。

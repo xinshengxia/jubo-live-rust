@@ -83,20 +83,80 @@ fn powershell() -> PathBuf {
         .join("System32/WindowsPowerShell/v1.0/powershell.exe")
 }
 
-pub fn install_mpv() -> Result<PathBuf> {
+pub const MPV_BYTES: u64 = 82_985_547;
+
+#[cfg(windows)]
+fn wait_for_download(
+    command: &mut Command,
+    work: &Path,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .context("无法启动 Windows PowerShell，请手动选择播放器")?;
+    let timeout = Instant::now() + Duration::from_secs(600);
+    let archive = work.join("package.zip");
+    loop {
+        let cancelled = cancel.load(Ordering::Acquire);
+        if cancelled || Instant::now() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if cancelled {
+                bail!("已取消下载");
+            }
+            bail!("下载超时，请重试或手动选择播放器");
+        }
+        if let Some(status) = child.try_wait()? {
+            return match status.code() {
+                Some(0) => Ok(()),
+                Some(21) => bail!("无法连接 GitHub，请检查网络或手动选择播放器"),
+                Some(22) => bail!("下载内容校验失败，未启用。请重试或手动选择播放器"),
+                _ => bail!("无法准备播放器，请检查磁盘空间及写入权限，或手动选择播放器"),
+            };
+        }
+        // On Windows directory metadata can report zero until the writer closes. Read the open file size.
+        if let Ok(info) = std::fs::File::open(&archive).and_then(|file| file.metadata()) {
+            progress.store(info.len().min(MPV_BYTES), Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+pub fn install_mpv(cancel: &AtomicBool, progress: &AtomicU64) -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        let parent = std::env::var_os("LOCALAPPDATA").context("找不到本地应用目录")?;
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本地应用目录")?)
+            .join("JuboLive/Players");
+        std::fs::create_dir_all(&base)?;
+        let work = tempfile::Builder::new()
+            .prefix(".setup-")
+            .tempdir_in(&base)?;
         let mut command = Command::new(powershell());
-        command.args([
+        command.env("JUBO_MPV_STAGE", work.path()).args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             include_str!("download_mpv.ps1"),
         ]);
-        run(&mut command, Duration::from_secs(180))
-            .context("获取或校验 mpv 失败，请检查 GitHub 连接或手动选择播放器")?;
-        Ok(PathBuf::from(parent).join("JuboLive/Players/mpv-43692afa/mpv.exe"))
+        wait_for_download(&mut command, work.path(), cancel, progress)?;
+        ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+        let name = std::fs::read_to_string(work.path().join("ready"))?;
+        ensure!(
+            name == "mpv-43692afa"
+                || name
+                    .strip_prefix("mpv-43692afa-")
+                    .is_some_and(|suffix| suffix.len() == 32
+                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())),
+            "播放器目录无效"
+        );
+        Ok(base.join(name).join("mpv.exe"))
     }
     #[cfg(not(windows))]
     bail!("仅支持 Windows")
@@ -303,6 +363,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn cancelled_mpv_download_does_not_start_a_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = wait_for_download(
+            &mut Command::new("not-an-executable"),
+            dir.path(),
+            &AtomicBool::new(true),
+            &AtomicU64::new(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "已取消下载");
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "downloads a pinned release and probes an external player in an isolated child"]
     fn pinned_mpv_first_run() {
         const CHILD: &str = "JUBO_MPV_FIXTURE_CHILD";
@@ -317,9 +391,18 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let path = install_mpv().unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("JuboLive/Players/mpv-43692afa");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("mpv.exe"), b"damaged").unwrap();
+        let path = install_mpv(&cancel, &progress).unwrap();
+        assert!(progress.load(Ordering::Acquire) > 0);
+        assert_ne!(path, base.join("mpv.exe"));
+        assert_eq!(std::fs::read(base.join("mpv.exe")).unwrap(), b"damaged");
         probe(ToolKind::Mpv, &path).unwrap();
-        assert_eq!(install_mpv().unwrap(), path);
+        assert_eq!(install_mpv(&cancel, &progress).unwrap(), path);
     }
     #[test]
     fn installers_and_scripts_are_rejected_without_execution() {

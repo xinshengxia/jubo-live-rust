@@ -2,7 +2,7 @@
 
 ## mpv
 
-首次播放或在“播放器与画质”中点击下载，程序会从 [C# 版 1.2.13 的公开发行包](https://github.com/xinshengxia/jubo-live/releases/tag/v1.2.13) 获取播放器。核对包大小、包和程序的 SHA-256 后，仅保留 mpv.exe 和许可说明，存放在 %LOCALAPPDATA%/JuboLive/Players/mpv-43692afa。不会启动 C# 应用或读取其数据。校验不符时请手动选择可信程序。取消保存不会中断已开始的后台下载。
+首次播放或在“播放器与画质”中点击下载，程序会从 [C# 版 1.2.13 的公开发行包](https://github.com/xinshengxia/jubo-live/releases/tag/v1.2.13) 获取播放器。核对包大小、包和程序的 SHA-256 后，仅保留 mpv.exe 和许可说明，存放在 %LOCALAPPDATA%/JuboLive/Players/mpv-43692afa。不会启动 C# 应用或读取其数据。缓存损坏时可再次下载，程序会使用带随机后缀的新目录。下载期间点取消可停止传输，原设置保留。
 
 ### 手动配置
 

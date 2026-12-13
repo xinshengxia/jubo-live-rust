@@ -53,6 +53,9 @@ jobs:
         env:
           STRESS_SOAK_SECS: '1200'
         run: cargo test --locked --offline --test relay_stress -- --ignored --test-threads=1 stress_soak
+      - name: FLV relay benchmark and output verification
+        shell: pwsh
+        run: ./bench/Run.ps1
       - name: Formatting and Clippy
         shell: pwsh
         run: |

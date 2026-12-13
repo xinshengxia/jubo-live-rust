@@ -1414,7 +1414,9 @@ impl Launcher {
     pub(crate) fn show_page(&mut self, page: Page) {
         if page != self.page {
             self.cancel_favorite_share();
-            self.player_setup_for_room = None;
+            if let Some(pending) = self.player_setup_for_room.take() {
+                pending.cancel.store(true, Ordering::Release);
+            }
         }
         self.page = page;
         self.cleanup_confirm = false;

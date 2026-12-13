@@ -50,7 +50,7 @@ impl Launcher {
         thread::spawn(move || {
             let result = (|| -> anyhow::Result<_> {
                 let path = if download && tool == ToolKind::Mpv {
-                    tool_setup::install_mpv()?
+                    tool_setup::install_mpv(&cancel, &progress)?
                 } else if download {
                     tool_setup::install_ytdlp(&root, cancel.clone(), progress)?
                 } else {
@@ -171,7 +171,14 @@ impl Launcher {
                     Rect::from_min_size(
                         track.min,
                         vec2(
-                            track.width() * (bytes as f32 / tool_setup::YTDLP_SIZE as f32).min(1.0),
+                            track.width()
+                                * (bytes as f32
+                                    / (if self.tool_feedback_kind == Some(ToolKind::Mpv) {
+                                        tool_setup::MPV_BYTES
+                                    } else {
+                                        tool_setup::YTDLP_SIZE
+                                    }) as f32)
+                                    .min(1.0),
                             2.0,
                         ),
                     ),
@@ -331,7 +338,7 @@ impl Launcher {
                 ui,
                 Rect::from_min_size(actions + vec2(308.0, 0.0), vec2(112.0, 34.0)),
                 if tool == ToolKind::Mpv {
-                    "下载 mpv (83M)"
+                    "下载 mpv"
                 } else {
                     "获取 PotPlayer"
                 },
@@ -351,7 +358,7 @@ impl Launcher {
                 ui.painter(),
                 Rect::from_min_size(player_card.min + vec2(pad, 177.0), vec2(inner, 18.0)),
                 if tool == ToolKind::Mpv {
-                    "支持拖入程序或快捷方式 · mpv 将检查 OpenAL 兼容性"
+                    "可拖入程序或快捷方式 · 下载约 83 MB，自动检查 OpenAL"
                 } else {
                     "支持拖入程序或快捷方式 · PotPlayer 无需 OpenAL"
                 },
