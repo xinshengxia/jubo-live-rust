@@ -17,6 +17,77 @@ struct Item {
     size: [i32; 2],
 }
 
+/// Keep one extra viewport on each side of a moving visual. The raster
+/// coordinates are integer pixels so a boundary never loses a column at
+/// fractional DPI. The number of live surfaces stays bounded on tiny windows.
+fn tile_origins(extent: i32, viewport: i32, position: f32) -> impl Iterator<Item = i32> {
+    let span = viewport.max(1) as i64;
+    let first = ((-position as f64 / span as f64).floor() as i64)
+        .saturating_sub(1)
+        .max(0);
+    let last = (((viewport as f64 - position as f64) / span as f64).ceil() as i64)
+        .saturating_add(1)
+        .min((extent as i64 + span - 1) / span);
+    (first..last).map(move |i| (i * span) as i32)
+}
+
+impl Item {
+    fn split(self, viewport: [i32; 2], scale: f32, now: f64, output: &mut Vec<Self>) {
+        if viewport[0] < 1 || viewport[1] < 1 {
+            return;
+        }
+        if self.size[0] <= viewport[0] && self.size[1] <= viewport[1] {
+            output.push(self);
+            return;
+        }
+        let age = (now - self.track.start).clamp(0., self.track.duration);
+        let x = self.track.x + self.track.velocity * age as f32;
+        for left in tile_origins(self.size[0], viewport[0], x) {
+            for top in tile_origins(self.size[1], viewport[1], self.track.y) {
+                let size = [
+                    (self.size[0] - left).min(viewport[0]),
+                    (self.size[1] - top).min(viewport[1]),
+                ];
+                let offset = egui::vec2(left as f32, top as f32);
+                let clip = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size[0] as f32, size[1] as f32) / scale,
+                );
+                let shapes = self
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| {
+                        if !cs
+                            .shape
+                            .visual_bounding_rect()
+                            .intersects(clip.translate(offset / scale))
+                        {
+                            return None;
+                        }
+                        let mut part = cs.clone();
+                        part.shape.translate(-offset / scale);
+                        part.clip_rect = clip;
+                        Some(part)
+                    })
+                    .collect::<Vec<_>>();
+                if shapes.is_empty() {
+                    continue;
+                }
+                output.push(Self {
+                    id: format!("tile:{left}:{top}:{}", self.id),
+                    track: dcomp::Track {
+                        x: self.track.x + offset.x,
+                        y: self.track.y + offset.y,
+                        ..self.track
+                    },
+                    size,
+                    shapes: Arc::new(shapes),
+                });
+            }
+        }
+    }
+}
+
 impl SpriteBatch {
     pub fn shape_count(painter: &egui::Painter) -> usize {
         painter.ctx().graphics(|layers| {
@@ -89,7 +160,7 @@ impl SpriteBatch {
             duration: item.duration.max(0.01),
         };
         self.items.push(Item {
-            id: item.message.id.clone(),
+            id: format!("whole:{}", item.message.id),
             track,
             shapes,
             size,
@@ -251,12 +322,21 @@ pub(super) fn schedule(ctx: &egui::Context, hits: InteractionState, mut batch: S
     if batch.clip[2] <= batch.clip[0] || batch.clip[3] <= batch.clip[1] {
         batch.clip = [0.0, 0.0, size[0] as f32, size[1] as f32];
     }
-    // A sprite larger than the viewport needs only the corresponding visible
-    // bounds. Oversized content uses the compatibility renderer for full parity.
-    let oversize = batch
-        .items
-        .iter()
-        .any(|item| item.size[0] > size[0] || item.size[1] > size[1]);
+    if size[0] <= 0
+        || size[1] <= 0
+        || batch
+            .items
+            .iter()
+            .any(|item| item.size[0] > size[0] || item.size[1] > size[1])
+    {
+        let now = batch
+            .clock
+            .map_or(0., |start| start.elapsed().as_secs_f64());
+        let items = std::mem::take(&mut batch.items);
+        for item in items {
+            item.split(size, ctx.pixels_per_point(), now, &mut batch.items);
+        }
+    }
     let ids: Vec<_> = batch.items.iter().map(|item| item.id.clone()).collect();
     let scene_for_frame = scene.clone();
     let ctx_owned = ctx.clone();
@@ -268,22 +348,17 @@ pub(super) fn schedule(ctx: &egui::Context, hits: InteractionState, mut batch: S
                     if !p.painting || p.sprites.is_none() {
                         return;
                     }
-                    let result = if oversize {
-                        Err(anyhow::anyhow!(
-                            "danmaku raster exceeds the overlay framebuffer"
-                        ))
-                    } else {
-                        let ids = ids.iter().map(String::as_str).collect();
+                    let ids = ids.iter().map(String::as_str).collect();
+                    if let Err(error) =
                         p.submit_static(painter.gl(), &scene_for_frame, batch.clip, &ids)
-                    };
-                    if let Err(error) = result {
+                    {
                         p.disable_sprites(&ctx_owned, error);
                     }
                 }
             });
         })),
     });
-    if let Some(clock) = batch.clock.filter(|_| !oversize) {
+    if let Some(clock) = batch.clock {
         for item in batch.items {
             let needs_pixels = PRESENTER.with(|slot| {
                 let guard = slot.borrow();
@@ -379,4 +454,94 @@ pub(super) fn schedule(ctx: &egui::Context, hits: InteractionState, mut batch: S
 
 fn scene_scale_mismatch(ctx: &egui::Context, actual: f32) -> bool {
     ctx.pixels_per_point() != actual
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+    #[test]
+    fn tile_covers_visible_pixels_with_a_bounded_working_set() {
+        for (width, viewport) in [
+            (640, 640),
+            (641, 640),
+            (68301, 320),
+            (1000, 1),
+            (8192, 1333),
+        ] {
+            for pos in [
+                0.,
+                -0.5,
+                -319.5,
+                -1200.0,
+                -(width as f32) + 0.5,
+                viewport as f32 - 0.5,
+            ] {
+                let tiles: Vec<_> = tile_origins(width, viewport, pos).collect();
+                assert!(tiles.len() <= 4);
+                for px in 0..viewport {
+                    let source = (px as f32 - pos).floor() as i32;
+                    if (0..width).contains(&source) {
+                        assert_eq!(
+                            tiles
+                                .iter()
+                                .filter(|&&x| (x..(x + viewport).min(width)).contains(&source))
+                                .count(),
+                            1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_and_tall_sprites_keep_motion_clip_and_scale() {
+        let scale = 1.5;
+        for velocity in [-70., 0., 70.] {
+            let shape = Shape::rect_filled(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 120.)),
+                0.,
+                egui::Color32::WHITE,
+            );
+            let item = Item {
+                id: "whole:synthetic".into(),
+                track: dcomp::Track {
+                    x: 0.,
+                    y: 0.,
+                    velocity,
+                    start: 1.,
+                    duration: 10.,
+                },
+                size: [750, 180],
+                shapes: Arc::new(vec![ClippedShape {
+                    clip_rect: egui::Rect::EVERYTHING,
+                    shape,
+                }]),
+            };
+            let mut parts = vec![];
+            item.split([480, 120], scale, 1., &mut parts);
+            assert_eq!(parts.len(), 4);
+            assert_eq!(
+                parts.iter().map(|p| p.size[0] * p.size[1]).sum::<i32>(),
+                750 * 180
+            );
+            assert_eq!(parts.iter().map(|p| &p.id).collect::<HashSet<_>>().len(), 4);
+            for p in &parts {
+                assert!(p.size[0] <= 480 && p.size[1] <= 120);
+                assert_eq!(p.track.velocity, velocity);
+                assert_eq!(p.track.duration, 10.);
+                let shape = &p.shapes[0];
+                assert_eq!(shape.clip_rect.width() * scale, p.size[0] as f32);
+                assert_eq!(shape.clip_rect.height() * scale, p.size[1] as f32);
+                assert_eq!(
+                    shape.shape.visual_bounding_rect().left() * scale + p.track.x,
+                    0.
+                );
+                assert_eq!(
+                    shape.shape.visual_bounding_rect().top() * scale + p.track.y,
+                    0.
+                );
+            }
+        }
+    }
 }
