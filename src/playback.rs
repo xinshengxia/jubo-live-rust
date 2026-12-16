@@ -2411,7 +2411,10 @@ where
     let relayed = uses_relay(target, resolved, preferences);
     let mut playable = if relayed {
         notify(&observer, PlaybackEvent::WaitingRelay);
-        let (child, url) = start_relay(resolved)?;
+        let (child, mut url) = start_relay(resolved)?;
+        if player == Player::PotPlayer {
+            url.push_str("&player=potplayer");
+        }
         relay = Some(child);
         ResolvedStream {
             url,

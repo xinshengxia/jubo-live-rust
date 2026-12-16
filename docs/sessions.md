@@ -92,6 +92,13 @@ records incident counters (up to 60 observations over two minutes, newest first,
 subject to the logger's message cap) and observed recovery duration.
 No media address or player command line is part of a health sample.
 
+The authenticated PotPlayer loopback URL selects HTTP/1.1 chunked transfer
+coding. A separate diagnostic watches for a single connection crossing a
+4 GiB multiple just before a sustained pause at a stationary seekable edge.
+It requires prior progress, continued output and video arrival, and consistent
+window readings. This is also a user-controlled prompt. It never sends a
+window command or clears a pause on the user's behalf.
+
 ## Clock loss and moving windows
 
 The mpv subscription can also reload its own source when the clock disappears

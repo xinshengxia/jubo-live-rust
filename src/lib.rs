@@ -29,6 +29,7 @@ pub mod platforms;
 pub mod playback;
 pub mod playback_health;
 mod player_metrics;
+mod potplayer_edge;
 pub mod relay;
 pub mod room_state;
 pub mod search;

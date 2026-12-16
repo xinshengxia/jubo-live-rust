@@ -117,6 +117,58 @@ fn response(mut stream: TcpStream) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn potplayer_chunked_response_preserves_flv_and_auth_and_http10() {
+    let media = fixture(&[
+        (9, 0, &[0x17, 1, 0, 0, 0, 0x22]),
+        (8, 25, &[0xaf, 1, 1, 2, 3]),
+    ]);
+    for version in ["HTTP/1.1", "HTTP/1.0"] {
+        let (url, up) = upstream(vec![media.clone()]);
+        let (address, relay, _) = start(
+            RelayConfig {
+                max_reconnects: 0,
+                ..config()
+            },
+            url,
+        );
+        let (denied, _) = response(player(address, "wrong&player=potplayer"));
+        assert!(denied.contains("403"));
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(stream,"GET /live.flv?t=synthetic-session&player=potplayer {version}\r\nHost: localhost\r\n\r\n").unwrap();
+        let (header, body) = response(stream);
+        assert!(header.contains("200 OK"));
+        if version == "HTTP/1.1" {
+            assert!(header.contains("Transfer-Encoding: chunked"));
+            assert!(!header.contains("Content-Length"));
+            let mut decoded = Vec::new();
+            let mut stream = std::io::BufReader::new(body.as_slice());
+            loop {
+                let mut line = String::new();
+                assert!(stream.read_line(&mut line).unwrap() > 0);
+                let size = usize::from_str_radix(line.trim(), 16).unwrap();
+                let mut chunk = vec![0; size + 2];
+                stream.read_exact(&mut chunk).unwrap();
+                assert_eq!(&chunk[size..], b"\r\n");
+                if size == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&chunk[..size]);
+            }
+            assert!(stream.fill_buf().unwrap().is_empty());
+            assert_eq!(decoded, media);
+        } else {
+            assert!(!header.contains("Transfer-Encoding"));
+            assert_eq!(body, media);
+        }
+        up.join().unwrap();
+        relay.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn confirmed_offline_reconnects_skip_upstream_until_a_new_session() {
     use live_hub_rust::{
         broadcast::{BroadcastBackend, BroadcastResolver},

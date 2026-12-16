@@ -220,6 +220,18 @@ Round-6 targeted offline checks include:
     cargo test --locked --offline --no-default-features --test relay_contract
     cargo test --locked --offline --no-default-features --lib relay::tests
 
+## PotPlayer long HTTP responses
+
+For the authenticated loopback FLV URL only, the launcher appends
+`&player=potplayer` for PotPlayer. With HTTP/1.1 this selects chunked transfer
+coding. A synthetic unframed stream reproduced a stalled seekable edge near
+4 GiB on the tested player. Short HTTP chunks delimit the response without
+changing media tags, timestamps or the upstream request. A reconnect within the
+same session continues the chunk stream. Only response completion writes the
+terminal zero chunk. Counters describe media bytes without HTTP framing.
+HTTP/1.0, mpv, direct media URLs and status routes retain their prior behavior.
+No player action is triggered by a byte counter.
+
 ## PotPlayer command-line compatibility
 
 PotPlayer parses its raw Windows command line. Quote an option value after the equals sign, such as /title=quoted-value, rather than quoting the entire option. Otherwise a title containing spaces can become part of the media URL. The launcher passes the escaped line directly to CreateProcess, never to a shell. A synthetic HTTP listener and real production playback established this regression and its fix; strict relay method/path/token checks remain unchanged.

@@ -209,11 +209,10 @@ fn count(field: &str) -> String {
 }
 
 #[cfg(windows)]
-fn pot_snapshot(pid: u32, read_window: bool) -> Option<PotSnapshot> {
+fn pot_window(pid: u32) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
-        SendMessageTimeoutW, WM_USER,
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
     };
     struct Search {
         pid: u32,
@@ -241,14 +240,24 @@ fn pot_snapshot(pid: u32, read_window: bool) -> Option<PotSnapshot> {
         window: std::ptr::null_mut(),
     };
     unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) };
+    (!search.window.is_null()).then_some(search.window)
+}
+
+#[cfg(windows)]
+fn pot_snapshot(pid: u32, read_window: bool) -> Option<PotSnapshot> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_USER,
+    };
+    let window = pot_window(pid)?;
     let read = |command| -> Option<usize> {
         let mut result = 0;
-        if search.window.is_null() {
+        let mut owner = 0;
+        if unsafe { GetWindowThreadProcessId(window, &mut owner) } == 0 || owner != pid {
             return None;
         }
         let ok = unsafe {
             SendMessageTimeoutW(
-                search.window,
+                window,
                 WM_USER,
                 command,
                 0,

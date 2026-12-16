@@ -64,7 +64,7 @@ impl Reading {
         }
     }
 
-    fn flowing(self, prev: Self) -> bool {
+    pub(crate) fn flowing(self, prev: Self) -> bool {
         self.state == State::Streaming
             && self.video > prev.video
             && self.bytes > prev.bytes
@@ -82,12 +82,14 @@ impl Reading {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issue {
     PausedAfterGap,
+    PotEdge,
     OutputStalled,
     Disconnected,
 }
 impl Issue {
     pub fn label(self) -> &'static str {
         match self {
+            Self::PotEdge => "PotPlayer 在大流量边界持续停在时移窗口尾部",
             Self::PausedAfterGap => "直播流已恢复，PotPlayer 仍暂停",
             Self::OutputStalled => "仍在送流，播放进度持续未更新",
             Self::Disconnected => "播放器连接已断开，播放进度未恢复",
@@ -126,6 +128,7 @@ pub(crate) struct Monitor {
     recovery_ms: Option<u64>,
     good: u8,
     window: RollingWindow,
+    edge: crate::potplayer_edge::EdgeWatch,
 }
 
 /// Learn a rolling window from the observed duration plateau and position
@@ -213,6 +216,7 @@ impl Monitor {
     pub(crate) fn invalidate(&mut self) {
         self.previous = None;
         self.window = RollingWindow::default();
+        self.edge = Default::default();
         self.advanced = false;
         self.gap = None;
         self.good = 0;
@@ -317,6 +321,7 @@ impl Monitor {
         if player == Player::PotPlayer {
             self.window.observe(now, old.player, p, flow);
         }
+        let at_edge = player == Player::PotPlayer && self.edge.observe(now, r);
         let forward = positions.is_some_and(|(a, b)| b > a);
         let progressing = forward || (changed && self.window.tail.is_some());
         if p.mode == Mode::Running && progressing && flow {
@@ -365,6 +370,8 @@ impl Monitor {
         });
         let issue = if !self.advanced {
             None
+        } else if at_edge {
+            Some(Issue::PotEdge)
         } else if player == Player::PotPlayer
             && p.mode == Mode::Paused
             && old.player.mode == Mode::Paused

@@ -408,6 +408,7 @@ fn snapshot_with_timing(store: &Mutex<RelayStatistics>) -> RelayStatistics {
 }
 
 struct StreamStatistics {
+    chunked: bool,
     store: Arc<Mutex<RelayStatistics>>,
     id: u64,
     log_dir: Option<PathBuf>,
@@ -462,7 +463,12 @@ impl StreamStatistics {
                 last_policy_reject: None,
             });
         }
-        let statistics = Self { store, id, log_dir };
+        let statistics = Self {
+            store,
+            id,
+            log_dir,
+            chunked: false,
+        };
         statistics.log(diag::Level::Info, format!("connection #{id} opened"));
         statistics
     }
@@ -516,7 +522,16 @@ impl StreamStatistics {
     fn write_to_player(&self, writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
         self.update(|_, r| r.flow.writing_at = Some(Instant::now()));
         // Do not hold the statistics lock across this potentially blocking call.
-        if let Err(error) = writer.write_all(bytes) {
+        let result = if self.chunked {
+            // HTTP framing is outside the FLV accounting. Never send a zero
+            // chunk at an upstream segment boundary: the response continues.
+            write!(writer, "{:x}\r\n", bytes.len())
+                .and_then(|_| writer.write_all(bytes))
+                .and_then(|_| writer.write_all(b"\r\n"))
+        } else {
+            writer.write_all(bytes)
+        };
+        if let Err(error) = result {
             let kind = error.kind();
             self.update(|_, r| {
                 r.flow.end_write(Instant::now(), false);
@@ -2355,12 +2370,50 @@ fn pump(
         reject(stream, "410 Gone")?;
         return Ok(());
     }
-    let statistics = StreamStatistics::begin(statistics, config.log_dir.clone());
-    // A streaming response has neither Content-Length nor chunked encoding.
-    if let Err(error) = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n") {
-        statistics.finish(RelayConnectionState::WriteFailed, Some(RelayFailure::PlayerWriteFailed));
+    let mut statistics = StreamStatistics::begin(statistics, config.log_dir.clone());
+    // Some PotPlayer builds stop consuming an unframed, open-ended HTTP
+    // response at a 4 GiB boundary. Keep legacy framing for all other clients.
+    statistics.chunked = request
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(2))
+        == Some("HTTP/1.1")
+        && request_query(&request, "GET", "/live.flv")
+            .is_some_and(|q| q.split('&').any(|field| field == "player=potplayer"));
+    let http_header: &[u8] = if statistics.chunked {
+        b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    } else {
+        b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    };
+    if let Err(error) = stream.write_all(http_header) {
+        statistics.finish(
+            RelayConnectionState::WriteFailed,
+            Some(RelayFailure::PlayerWriteFailed),
+        );
         return Err(error.into());
     }
+    let result = pump_response(
+        stream,
+        config,
+        resolver,
+        confirmed_offline,
+        resolver_workers,
+        &statistics,
+    );
+    if result.is_ok() && statistics.chunked && !client_gone(stream) {
+        stream.write_all(b"0\r\n\r\n")?;
+    }
+    result
+}
+
+fn pump_response(
+    stream: &mut TcpStream,
+    config: &RelayConfig,
+    resolver: &Arc<dyn StreamResolver>,
+    confirmed_offline: &AtomicBool,
+    resolver_workers: &Arc<AtomicUsize>,
+    statistics: &StreamStatistics,
+) -> Result<()> {
     let mut timeline = ReconnectTimeline::default();
     let mut header_sent = false;
     let mut reconnect = false;
@@ -2545,7 +2598,7 @@ fn pump(
                     ended => {
                         if let Err(error) = flush_player(
                             stream,
-                            &statistics,
+                            statistics,
                             &mut write_buffer,
                             &mut pending_media_tags,
                             &mut pending_stable,
@@ -2607,7 +2660,7 @@ fn pump(
                 {
                     if let Err(error) = flush_player(
                         stream,
-                        &statistics,
+                        statistics,
                         &mut write_buffer,
                         &mut pending_media_tags,
                         &mut pending_stable,
