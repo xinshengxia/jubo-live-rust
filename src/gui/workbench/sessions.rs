@@ -16,8 +16,36 @@ impl Launcher {
     ) {
         let mut area = child(ui, host);
         egui::ScrollArea::vertical().id_salt("sessions-workbench-all").show(&mut area, |ui| {
-            ui.heading("正在观看 / 最近打开");
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("正在观看 / 最近打开");
+                ui.checkbox(&mut self.health_prompts, "播放异常提示").on_hover_text("仅本次运行生效。关闭后仍可查看诊断，不自动操作播放器。");
+            });
             let snapshots = self.sessions.snapshots();
+            if snapshots.iter().any(|s| s.phase == SessionPhase::Playing) {
+                context.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            if self.health_prompts {
+                for row in &snapshots {
+                    if row.phase == SessionPhase::Playing
+                        && let Some(alert) = self.sessions.health(&row.id).and_then(|h| h.alert) {
+                        ui.push_id((&row.id,alert.serial), |ui| ui.group(|ui| {
+                            ui.colored_label(pal.danger, format!("{} · {} · {}", row.title, row.player, alert.issue.label()));
+                            ui.small("若主动暂停或正在回看，请保持现状。可先在原播放器窗口按 Ctrl+R 刷新，观察约 10 秒。仍未恢复时可重开，仅停止本场并保留原选项。");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("查看此场").clicked() { self.session_selected = Some(row.id.clone()); }
+                                if ui.button("重新打开本场").clicked() {
+                                    match self.sessions.recover(&row.id, alert) {
+                                        Ok(()) => self.set_status("正在重新打开此场，等待原播放器退出。",false),
+                                        Err(e) => self.set_status(e.to_string(),true),
+                                    }
+                                }
+                                let dismiss = if alert.issue == crate::playback_health::Issue::PausedAfterGap { "保持暂停" } else { "忽略本次" };
+                                if ui.button(dismiss).clicked() { self.sessions.dismiss_health(&row.id,alert); }
+                            });
+                        }));
+                    }
+                }
+            }
             let selected = self.session_selected.as_ref().and_then(|id| snapshots.iter().find(|row| &row.id == id)).cloned();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(selected.is_some(), egui::Button::new("重新打开选中房间")).clicked()
@@ -41,6 +69,9 @@ impl Launcher {
                     let metrics = self.sessions.player_metrics(&session.id, true);
                     let message = format!("session={} player={} phase={} 播放器采样={} {}", session.id,
                         session.player, session.phase.label(), metrics, counters);
+                    let message = if let Some(health) = self.sessions.health(&session.id) {
+                        format!("{message} {} {:?}", health.status, health.flow)
+                    } else { message };
                     let saved = crate::diag::append(&self.snapshot.root.join("logs"), "avsync",
                         crate::diag::Level::Info, &message);
                     self.set_status(if saved { "已记录异常时间、播放器采样与当前中继计数，可在诊断日志查看。" }
@@ -64,6 +95,26 @@ impl Launcher {
             if let Some(session) = selected {
                 ui.strong(format!("{} · {}", session.room_state.label(), session.phase.label()));
                 ui.label(self.sessions.player_metrics(&session.id, false));
+                if session.relay.is_some() && let Some(view) = self.sessions.health(&session.id) {
+                    ui.label(format!("播放检测 · {}", view.status));
+                    if let Some(r) = view.flow {
+                        let ms = |v:Option<u64>| v.map(|t| format!("{t} ms")).unwrap_or_else(|| "—".into());
+                        ui.small(format!("连接 #{} · 采样时距上个视频包 {} · 距上次成功写入 {} · 正在写入 {} · 最长写入 {} ms · 写超时 {} 次",
+                            r.connection, ms(r.video_age_ms), ms(r.write_age_ms), ms(r.writing_ms), r.max_write_ms, r.timeouts));
+                        if let Some(reason) = r.reason {
+                            ui.small(format!("最近连接事件 · {}",reason.label()));
+                        }
+                        if let Some(tail) = view.rolling_tail_ms {
+                            ui.small(format!("滚动时移 · 距可寻址窗口尾部 {:.1} 秒（不代表直播延迟）",tail as f64/1000.0));
+                        }
+                        if let Some(window) = r.player.window {
+                            ui.small(format!("时移总长 {:.1} 秒 · 位置 {}（时移总长不代表前向缓存）",window as f64/1000.0,ms(r.player.position)));
+                        }
+                    }
+                    if let Some(ms) = view.recovery_ms {
+                        ui.small(format!("最近一次恢复至连续两次进度确认用时 {:.1} 秒",ms as f64/1000.0));
+                    }
+                }
                 if !session.phase.is_terminal() {
                     context.request_repaint_after(std::time::Duration::from_secs(1));
                 }

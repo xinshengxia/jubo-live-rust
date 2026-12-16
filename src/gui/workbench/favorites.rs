@@ -20,7 +20,7 @@ const QUALITY_ITEMS: [&str; 3] = ["原画优先", "高画质", "流畅"];
 const BUFFER_ITEMS: [&str; 2] = ["延迟更低", "播放更稳定"];
 const DANMAKU_ITEMS: [&str; 3] = ["跟随设置", "开启", "关闭"];
 const SC_ITEMS: [&str; 4] = ["完整卡片", "紧凑模式", "角标模式", "关闭"];
-const ENHANCE_ITEMS: [&str; 3] = ["无", "轻度", "高质量"];
+const ENHANCE_ITEMS: [&str; 4] = ["无", "轻度", "高质量", "多开省资源"];
 
 impl Launcher {
     /// Launch settings for this playback: the two "本次" overrides (buffer,
@@ -31,6 +31,7 @@ impl Launcher {
             .launch_buffer
             .unwrap_or(self.playback_draft.buffer_mode);
         settings.playback.enhancement = self.playback_draft.enhancement;
+        settings.playback.economical_render = self.launch_economical;
         settings.overlay.sc_mode = self.overlay_draft.sc_mode;
         match self.launch_danmaku {
             1 => {
@@ -467,10 +468,14 @@ impl Launcher {
                 self.set_status("SC 显示模式已保存为偏好。", false);
             }
         }
-        let mut enhance = match self.playback_draft.enhancement {
-            Enhancement::Off => 0,
-            Enhancement::Light => 1,
-            Enhancement::High => 2,
+        let mut enhance = if self.launch_economical {
+            3
+        } else {
+            match self.playback_draft.enhancement {
+                Enhancement::Off => 0,
+                Enhancement::Light => 1,
+                Enhancement::High => 2,
+            }
         };
         if dropdown(
             ui,
@@ -482,8 +487,16 @@ impl Launcher {
         )
         .changed()
         {
-            let value = [Enhancement::Off, Enhancement::Light, Enhancement::High][enhance];
-            if value != self.playback_draft.enhancement {
+            self.launch_economical = enhance == 3;
+            if self.launch_economical {
+                self.set_status(
+                    "已启用 mpv 多开省资源，缩放画质会降低。仅本次运行有效。",
+                    false,
+                );
+            } else if let Some(&value) =
+                [Enhancement::Off, Enhancement::Light, Enhancement::High].get(enhance)
+                && value != self.playback_draft.enhancement
+            {
                 self.playback_draft.enhancement = value;
                 self.send_store(StoreAction::SaveEnhancement(value));
                 self.set_status("mpv 画质增强已保存为偏好。", false);
@@ -513,7 +526,11 @@ impl Launcher {
             hint(
                 ui,
                 hint_rect,
-                "画质、缓冲、弹幕用于本次播放；SC 与画质增强保存为偏好。",
+                if self.launch_economical {
+                    "mpv 多开省资源仅本次运行有效，原画质偏好已保留。"
+                } else {
+                    "画质、缓冲、弹幕用于本次播放；SC 与画质增强保存为偏好。"
+                },
                 pal,
             );
             let settings_rect = Rect::from_min_size(

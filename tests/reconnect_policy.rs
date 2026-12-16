@@ -141,6 +141,9 @@ fn production_budget_survives_more_than_five_hundred_productive_reconnects() {
     }
     let stats = relay::query_statistics(&control_url).unwrap();
     assert!(stats.stable_segments >= count as u64, "{stats:?}");
+    let flow = &stats.connections[0].flow;
+    assert!(flow.write_age_ms.is_some());
+    assert!(flow.video_tags > 0 && flow.video_age_ms.is_some());
     assert!(stats.reconnects > 500, "{stats:?}");
     assert_eq!(stats.budget_exhaustions, 0, "{stats:?}");
     assert!(calls.load(Ordering::SeqCst) >= count);

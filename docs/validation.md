@@ -1,5 +1,11 @@
 # 验证范围
 
+## 1.1.18
+
+[本版说明](release-notes-1.1.18.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
+
+合成回归覆盖中转读写计时、暂停和切台保护、动态时移、单会话重开及多开渲染参数。Lua 夹具检查非终止性时钟丢失和已有重试流程。播放器内部指标不能代替屏幕与扬声器同步测量。
+
 ## 1.1.17
 
 [本版说明](release-notes-1.1.17.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

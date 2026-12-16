@@ -98,6 +98,10 @@ pub enum PlaybackEvent {
     RelayStatistics {
         telemetry: RelayTelemetry,
     },
+    HealthSample {
+        player_pid: u32,
+        sample: Option<crate::playback_health::Reading>,
+    },
     RelayExited {
         exit_code: Option<i32>,
     },
@@ -163,9 +167,11 @@ pub struct RelayTelemetry {
 }
 
 impl RelayTelemetry {
-    pub fn from_statistics(statistics: &crate::relay::RelayStatistics) -> Self {
+    fn selected(
+        statistics: &crate::relay::RelayStatistics,
+    ) -> Option<&crate::relay::RelayConnectionStatistics> {
         use crate::relay::RelayConnectionState as State;
-        let selected = statistics
+        statistics
             .connections
             .iter()
             .filter(|connection| {
@@ -185,7 +191,12 @@ impl RelayTelemetry {
                     .connections
                     .iter()
                     .max_by_key(|connection| connection.id)
-            });
+            })
+    }
+
+    pub fn from_statistics(statistics: &crate::relay::RelayStatistics) -> Self {
+        use crate::relay::RelayConnectionState as State;
+        let selected = Self::selected(statistics);
         let state = selected
             .map(|connection| match connection.state {
                 State::Connecting => "connecting",
@@ -718,14 +729,32 @@ pub fn plan_with_preferences(
                         .map(OsString::from),
                 ),
             }
-            match preferences.enhancement {
-                Enhancement::Off => (),
-                Enhancement::Light => args.push("--scale-antiring=0.7".into()),
-                Enhancement::High => args.extend(
-                    ["--vo=gpu-next,gpu", "--profile=high-quality"]
-                        .iter()
-                        .map(OsString::from),
-                ),
+            if preferences.economical_render {
+                // Opt-in scaling tradeoff for several simultaneous windows.
+                // Keep the normal hardware fallback, clocks and user overrides.
+                args.extend(
+                    [
+                        "--vo=gpu-next,gpu",
+                        "--scale=bilinear",
+                        "--dscale=bilinear",
+                        "--cscale=bilinear",
+                        "--correct-downscaling=no",
+                        "--deband=no",
+                        "--interpolation=no",
+                    ]
+                    .iter()
+                    .map(OsString::from),
+                );
+            } else {
+                match preferences.enhancement {
+                    Enhancement::Off => (),
+                    Enhancement::Light => args.push("--scale-antiring=0.7".into()),
+                    Enhancement::High => args.extend(
+                        ["--vo=gpu-next,gpu", "--profile=high-quality"]
+                            .iter()
+                            .map(OsString::from),
+                    ),
+                }
             }
             #[cfg(windows)]
             crate::mpv_audio::append_defaults(&mut args, &preferences.mpv_extra_args);
@@ -1135,6 +1164,8 @@ fn supervise_controlled(
     if let Some(relay_url) = relay_url {
         let stop = telemetry_stop.clone();
         let observer = observer.clone();
+        let player_pid = player.id();
+        let path = display_metrics.clone();
         let control = control.clone();
         // Statistics HTTP has its own bounded socket timeout. Keeping it off the
         // process-owner thread means a slow response cannot delay explicit stop.
@@ -1145,15 +1176,38 @@ fn supervise_controlled(
                     && control.is_running()
                     && !control.is_stop_requested()
                 {
-                    if let Ok(statistics) = crate::relay::query_statistics(&relay_url) {
-                        if !stop.load(Ordering::Acquire) && control.is_running() {
-                            notify(
-                                &observer,
-                                PlaybackEvent::RelayStatistics {
-                                    telemetry: RelayTelemetry::from_statistics(&statistics),
-                                },
-                            );
+                    let requested = Instant::now();
+                    let statistics = crate::relay::query_statistics(&relay_url).ok();
+                    if stop.load(Ordering::Acquire) || !control.is_running() {
+                        break;
+                    }
+                    let mut sample = None;
+                    if let Some(stats) = statistics {
+                        notify(
+                            &observer,
+                            PlaybackEvent::RelayStatistics {
+                                telemetry: RelayTelemetry::from_statistics(&stats),
+                            },
+                        );
+                        // Concurrent probe connections cannot identify the player's input.
+                        if stats.active_streams <= 1
+                            && let Some(connection) = RelayTelemetry::selected(&stats)
+                            && let Some(activity) = crate::player_metrics::activity(
+                                player_kind,
+                                path.as_deref(),
+                                player_pid,
+                            )
+                            && requested.elapsed() < Duration::from_secs(2)
+                        {
+                            sample =
+                                Some(crate::playback_health::Reading::new(connection, activity));
                         }
+                    }
+                    if !stop.load(Ordering::Acquire) && control.is_running() {
+                        notify(
+                            &observer,
+                            PlaybackEvent::HealthSample { player_pid, sample },
+                        );
                     }
                     let next = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < next
@@ -3565,6 +3619,30 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(wait_for_lock(&lock, false, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn economical_render_is_opt_in_and_does_not_change_saved_settings() {
+        let stream = synthetic_stream();
+        let prefs = PlaybackPreferences {
+            economical_render: true,
+            enhancement: Enhancement::High,
+            mpv_extra_args: vec!["--scale=spline36".into()],
+            ..Default::default()
+        };
+        let plan = plan_with_preferences(Player::Mpv, "synthetic".into(), &stream, &prefs).unwrap();
+        let args = plan.arguments;
+        assert!(args.iter().any(|x| x == "--hwdec=auto-safe"));
+        assert!(args.iter().any(|x| x == "--dscale=bilinear"));
+        assert!(!args.iter().any(|x| x == "--profile=high-quality"));
+        assert_eq!(args[args.len() - 3], "--scale=spline36");
+        let saved: PlaybackPreferences =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!saved.economical_render);
+        assert_eq!(saved.enhancement, Enhancement::High);
+        let pot =
+            plan_with_preferences(Player::PotPlayer, "synthetic".into(), &stream, &prefs).unwrap();
+        assert!(!pot.arguments.iter().any(|x| x == "--dscale=bilinear"));
     }
 
     #[test]

@@ -58,7 +58,58 @@ Keeping a player's stream open across an offline/reopen period is the relay
 resolver's responsibility; this module does not pretend that a UI label alone
 implements media reconnection or replay support.
 
+## Playback health and user-initiated recovery
+
+A running launcher samples each relayed player on the existing statistics worker
+about every two seconds. The first-frame phase stays separate from ongoing
+activity. Use `SessionManager::health` to read the current view. One ambiguous
+multi-connection snapshot, missing read, outdated sample, media switch or
+waiting state cancels the pending decision. Direct streams have no relay evidence.
+
+PotPlayer must show earlier progress, a measured video gap of at least four
+seconds outside a pending write, and resumed video and byte delivery. A fixed
+position and pause or continued lack of progress must persist for 20 seconds
+after delivery resumes. Normal CDN rotation alone cannot trigger a prompt.
+Rolling positions may change in either direction. mpv reports its file
+generation, time position, pause, seek, cache, idle and retry state through
+the v3 slots. v1/v2 remain readable for display. A frozen or absent clock needs
+corroborating flow or connection evidence. An advancing clock, explicit pause,
+media detachment or active player retry disarms recovery.
+
+The incident serial and session UUID must still match when the user clicks.
+A dismissed, stale, stopped or already claimed incident cannot open a player.
+The existing explicit resync path stops only owned handles, waits for completion
+and creates a new session with the original launch settings. A 60-second prompt
+cooldown covers the replacement. Two consecutive progress observations with
+flow confirm recovery. The new monitor never drives a background window or
+independently retries a reload.
+
+The relay status includes per-connection video input count, elapsed milliseconds
+since video and successful output, pending/last/maximum write durations and
+write timeout count. Clocks use monotonic time within one process. Timings are
+sampled without holding the relay lock during I/O. The local playback-health log
+records incident counters (up to 60 observations over two minutes, newest first,
+subject to the logger's message cap) and observed recovery duration.
+No media address or player command line is part of a health sample.
+
+## Clock loss and moving windows
+
+The mpv subscription can also reload its own source when the clock disappears
+continuously for 20 seconds after proven progress. A fixed numeric position is
+not a missing clock. This path shares the existing reload guard and waits at
+least 60 seconds before another clock-loss evaluation. Seeking, user pause,
+media switches, long timer gaps and blocked room states clear the timer.
+PotPlayer's observed duration must plateau while a moving position shows
+non-linear progression. Losing the duration, changing connections or resizing
+the window discards the estimate. Never use the distance from the seekable
+edge as an end-to-end latency metric.
+
 ## Validation
+
+Run `lua tests/playback_health.lua` from the repository root for a separate
+synthetic test of the two Lua scripts. It uses an in-memory mpv API stub and
+no player process. Default Rust tests also cover the incident timer, session
+ownership, the headless prompt and the relay timing wire format.
 
 The default contracts use injected launch backends, temporary values and synthetic
 child processes. They do not open real player windows, read user credentials or

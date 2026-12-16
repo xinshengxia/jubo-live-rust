@@ -1118,6 +1118,9 @@ impl Launcher {
     /// Frame entry point: background shell, page content and footer status.
     pub(super) fn render(&mut self, context: &egui::Context) {
         self.poll_events();
+        if self.monitoring_playback {
+            context.request_repaint_after(Duration::from_secs(2));
+        }
         self.maybe_start_health_checks(context);
         self.schedule_room_badges();
         if self.search_refresh_after_login {
@@ -1500,7 +1503,13 @@ impl Launcher {
 
     fn footer(&mut self, ui: &mut Ui, rect: Rect, _context: &egui::Context, pal: &Pal) {
         let idle = self.status.is_empty() || self.status.starts_with("准备就绪");
-        let (text, color) = if idle {
+        let notice = self
+            .health_notice
+            .clone()
+            .filter(|_| self.page != Page::Sessions && !self.playing);
+        let (text, color) = if let Some((_, label)) = &notice {
+            (label.clone(), pal.danger)
+        } else if idle {
             (self.page.idle_hint().to_owned(), pal.text_secondary)
         } else if self.status_error {
             (self.status.clone(), pal.danger)
@@ -1512,7 +1521,25 @@ impl Launcher {
             rect.min,
             pos2(rect.right() - cancel_width - 8.0, rect.bottom()),
         );
-        if self.playing || self.searching || self.verification_pending || self.storage_pending > 0 {
+        if let Some((id, _)) = notice {
+            if ui
+                .interact(status_rect, ui.id().with("playback-alert"), Sense::click())
+                .on_hover_text("查看异常会话和恢复选项")
+                .clicked()
+            {
+                self.session_selected = Some(id);
+                self.show_page(Page::Sessions);
+            }
+            ui.painter().circle_filled(
+                pos2(status_rect.left() + 6.5, status_rect.center().y),
+                4.0,
+                pal.danger,
+            );
+        } else if self.playing
+            || self.searching
+            || self.verification_pending
+            || self.storage_pending > 0
+        {
             spinner(
                 ui,
                 pos2(status_rect.left() + 6.0, status_rect.center().y),

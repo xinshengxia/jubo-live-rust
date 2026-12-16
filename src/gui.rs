@@ -1001,12 +1001,16 @@ struct Launcher {
     /// 2 forces off for this playback only.
     launch_danmaku: u8,
     launch_buffer: Option<BufferMode>,
+    launch_economical: bool,
     /// Selected category tab on the "弹幕与 SC 设置" page.
     danmaku_tab: usize,
     /// Which player the "播放器与画质" page is configuring.
     player_edit: Player,
     /// Selected row on the "观看会话" page (session id).
     session_selected: Option<String>,
+    health_prompts: bool,
+    health_notice: Option<(String, String)>,
+    monitoring_playback: bool,
     /// "查找主播" page: show the extra clue fields (game / identity / alias).
     lookup_clues: bool,
     /// "查找主播" page: show the DeepSeek configuration dialog. The form lives
@@ -1235,9 +1239,13 @@ impl Launcher {
             lookup_selected: None,
             launch_danmaku: 0,
             launch_buffer: None,
+            launch_economical: false,
             danmaku_tab: 0,
             player_edit: Player::Mpv,
             session_selected: None,
+            health_prompts: true,
+            health_notice: None,
+            monitoring_playback: false,
             lookup_clues: false,
             ai_settings_open: false,
             ai_key_visible: false,
@@ -1544,6 +1552,25 @@ impl Launcher {
         self.session_effects.history.retain(|id| ids.contains(id));
         self.session_overlay.retain(|id, _| ids.contains(id));
         self.session_launch.retain(|id, _| ids.contains(id));
+        self.monitoring_playback = self.health_prompts
+            && current
+                .iter()
+                .any(|row| row.phase == SessionPhase::Playing && row.relay.is_some());
+        // Transient UI only. Do not send titles to the diagnostic error logger.
+        self.health_notice = if self.monitoring_playback {
+            current.iter().find_map(|row| {
+                if row.phase != SessionPhase::Playing {
+                    return None;
+                }
+                let alert = self.sessions.health(&row.id)?.alert?;
+                Some((
+                    row.id.clone(),
+                    format!("{} · {} · 点击查看会话", alert.issue.label(), row.title),
+                ))
+            })
+        } else {
+            None
+        };
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Ai {
@@ -4189,6 +4216,44 @@ mod tests {
         assert_eq!(app.health_generation, 4);
         assert!(!app.health_busy);
         assert!(app.health_cancel.is_none());
+    }
+
+    #[test]
+    fn health_prompt_renders_and_dismisses_without_reopening_a_player() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("synthetic-ui")).unwrap();
+        let context = egui::Context::default();
+        let mut app = Launcher::from_context(&context, store);
+        let (m, id, alert) = crate::sessions::recovery_tests::alert_fixture();
+        app.sessions = m.clone();
+        app.session_events = m.subscribe();
+        let frame = |app: &mut Launcher| {
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(MIN_SIZE[0], MIN_SIZE[1]),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.render(ui.ctx()),
+            );
+            assert!(!output.shapes.is_empty());
+        };
+        frame(&mut app);
+        assert_eq!(app.health_notice.as_ref().unwrap().0, id);
+        app.health_prompts = false;
+        frame(&mut app);
+        assert!(app.health_notice.is_none());
+        app.health_prompts = true;
+        app.show_page(Page::Sessions);
+        frame(&mut app);
+        m.dismiss_health(&id, alert);
+        frame(&mut app);
+        assert!(app.health_notice.is_none());
+        assert_eq!(m.snapshots().len(), 1);
+        assert_eq!(m.snapshot(&id).unwrap().phase, SessionPhase::Playing);
+        m.stop(&id).unwrap();
     }
 
     #[test]

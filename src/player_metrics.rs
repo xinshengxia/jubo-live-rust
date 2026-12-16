@@ -1,3 +1,4 @@
+use crate::playback_health::{Mode, Sample};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{
     fs::File,
@@ -22,8 +23,8 @@ impl PlayerMetrics {
             return text.clone();
         }
         let text = if player == crate::core::Player::PotPlayer {
-            let status = match pot_snapshot(pid) {
-                Some((state, position)) if matches!(state, 1 | 2) => {
+            let status = match pot_snapshot(pid, false) {
+                Some((state, position, _)) if matches!(state, 1 | 2) => {
                     let label = if state == 2 { "播放中" } else { "暂停" };
                     match position {
                         Some(ms) => format!("{label} · 播放位置 {:.1} s", ms as f64 / 1000.0),
@@ -48,26 +49,53 @@ impl PlayerMetrics {
 }
 
 pub(crate) fn latest_mpv_sample(path: &Path, pid: u32) -> Option<String> {
-    mpv_sample(path, pid).map(|(_, text, _)| text)
+    mpv_sample(path, pid).map(|(_, text, _, _)| text)
 }
 
 pub(crate) fn mpv_playback_started(path: &Path, pid: u32) -> bool {
-    mpv_sample(path, pid).is_some_and(|(_, _, started)| started)
+    mpv_sample(path, pid).is_some_and(|(_, _, started, _)| started)
 }
 
 pub(crate) fn pot_playback_started(pid: u32) -> bool {
-    pot_snapshot(pid)
-        .is_some_and(|(state, position)| state == 2 && position.is_some_and(|ms| ms > 0))
+    pot_snapshot(pid, false)
+        .is_some_and(|(state, position, _)| state == 2 && position.is_some_and(|ms| ms > 0))
 }
 
-fn mpv_sample(path: &Path, pid: u32) -> Option<(i64, String, bool)> {
+type Metrics = (i64, String, bool, Option<Sample>);
+type PotSnapshot = (usize, Option<usize>, Option<usize>);
+
+/// Separate from the first-frame latch. Unreadable or legacy slots are unknown.
+pub(crate) fn activity(
+    player: crate::core::Player,
+    path: Option<&Path>,
+    pid: u32,
+) -> Option<Sample> {
+    match player {
+        crate::core::Player::Mpv => mpv_sample(path?, pid)?.3,
+        crate::core::Player::PotPlayer => {
+            let (state, position, window) = pot_snapshot(pid, true)?;
+            Some(Sample {
+                position: Some(position? as u64),
+                window: window.map(|ms| ms as u64),
+                mode: match state {
+                    1 => Mode::Paused,
+                    2 => Mode::Running,
+                    _ => return None,
+                },
+                ..Default::default()
+            })
+        }
+    }
+}
+
+fn mpv_sample(path: &Path, pid: u32) -> Option<Metrics> {
     let now = Timestamp::now().as_second();
     (0..2)
         .filter_map(|slot| read_slot(path, slot, pid, now))
         .max_by_key(|item| item.0)
 }
 
-fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<(i64, String, bool)> {
+fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<Metrics> {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".metrics{slot}"));
     let mut text = String::new();
@@ -82,10 +110,10 @@ fn read_slot(path: &Path, slot: u8, pid: u32, now: i64) -> Option<(i64, String, 
     parse(text.strip_suffix('\n')?.trim_end_matches('\r'), pid, now)
 }
 
-fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
+fn parse(line: &str, pid: u32, now: i64) -> Option<Metrics> {
     let mut parts = line.split(' ');
     let version = parts.next()?;
-    if !matches!(version, "v1" | "v2") {
+    if !matches!(version, "v1" | "v2" | "v3") {
         return None;
     }
     let stamp = parts.next()?.parse::<i64>().ok()?;
@@ -96,8 +124,9 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
     let av = number(parts.next()?, true);
     let decoder = count(parts.next()?);
     let output = count(parts.next()?);
-    let cache = number(parts.next()?, false);
-    let started = if version == "v2" {
+    let cache_field = parts.next()?;
+    let cache = number(cache_field, false);
+    let started = if version != "v1" {
         match parts.next()? {
             "playing" => true,
             "waiting" => false,
@@ -105,6 +134,42 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
         }
     } else {
         false
+    };
+    let activity = if version == "v3" {
+        let position = match parts.next()? {
+            "-" => None,
+            value => Some(value.parse().ok()?),
+        };
+        let mode = match parts.next()? {
+            "paused" => Mode::Paused,
+            "detached" => Mode::Detached,
+            "seeking" => Mode::Seeking,
+            "idle" => Mode::Idle,
+            "retrying" => Mode::Retrying,
+            "buffering" => Mode::Buffering,
+            "running" => Mode::Running,
+            _ => return None,
+        };
+        let cache_ms = match cache_field {
+            "-" => None,
+            value => {
+                let seconds: f64 = value.parse().ok()?;
+                if !(0.0..=1e10).contains(&seconds) {
+                    return None;
+                }
+                Some((seconds * 1000.0) as u64)
+            }
+        };
+        Some(Sample {
+            position,
+            mode,
+            cache_ms,
+            generation: parts.next()?.parse().ok()?,
+            stamp: Some(stamp),
+            window: None,
+        })
+    } else {
+        None
     };
     if parts.next().is_some() {
         return None;
@@ -119,6 +184,7 @@ fn parse(line: &str, pid: u32, now: i64) -> Option<(i64, String, bool)> {
             time.strftime("%H:%M:%S")
         ),
         started,
+        activity,
     ))
 }
 
@@ -143,7 +209,7 @@ fn count(field: &str) -> String {
 }
 
 #[cfg(windows)]
-fn pot_snapshot(pid: u32) -> Option<(usize, Option<usize>)> {
+fn pot_snapshot(pid: u32, read_window: bool) -> Option<PotSnapshot> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
@@ -197,11 +263,14 @@ fn pot_snapshot(pid: u32) -> Option<(usize, Option<usize>)> {
     let position = matches!(state, 1 | 2)
         .then(|| read(0x5004).filter(|p| *p <= i32::MAX as usize))
         .flatten();
-    Some((state, position))
+    let window = position
+        .filter(|_| read_window)
+        .and_then(|_| read(0x5002).filter(|p| (1..=i32::MAX as usize).contains(p)));
+    Some((state, position, window))
 }
 
 #[cfg(not(windows))]
-fn pot_snapshot(_: u32) -> Option<(usize, Option<usize>)> {
+fn pot_snapshot(_: u32, _: bool) -> Option<PotSnapshot> {
     None
 }
 
@@ -209,9 +278,38 @@ fn pot_snapshot(_: u32) -> Option<(usize, Option<usize>)> {
 mod tests {
     use super::*;
     #[test]
+    fn metrics_v3_reject_partial_stale_and_unowned_activity() {
+        let sample = "v3 100 9 0 0 7 1.300 playing 23456 buffering 3";
+        let m = parse(sample, 9, 101).unwrap();
+        assert!(m.2);
+        let s = m.3.unwrap();
+        assert_eq!(
+            (s.mode, s.position, s.cache_ms, s.generation),
+            (Mode::Buffering, Some(23456), Some(1300), 3)
+        );
+        for bad in [
+            sample.replace("1.300", "NaN"),
+            sample.replace("buffering", "unknown"),
+            sample.replace("23456", "-3"),
+            format!("{sample} extra"),
+        ] {
+            assert!(parse(&bad, 9, 101).is_none());
+        }
+        assert!(parse(sample, 10, 101).is_none());
+        assert!(parse(sample, 9, 105).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        assert!(read_slot(&temp.path().join("state"), 0, 9, 100).is_none());
+        let slot = temp.path().join("state.metrics0");
+        std::fs::write(&slot, sample).unwrap();
+        assert!(read_slot(&temp.path().join("state"), 0, 9, 100).is_none());
+        std::fs::write(slot, format!("{sample}\n")).unwrap();
+        assert!(read_slot(&temp.path().join("state"), 0, 9, 100).is_some());
+    }
+
+    #[test]
     fn player_metrics_require_current_session_and_fresh_complete_sample() {
         let sample = "v1 100 9 +2.63 0 31 1.8";
-        let (_, label, started) = parse(sample, 9, 101).unwrap();
+        let (_, label, started, _) = parse(sample, 9, 101).unwrap();
         assert!(!started);
         assert!(
             label.contains("+2.63 ms")
@@ -220,7 +318,7 @@ mod tests {
         );
         assert!(parse(sample, 8, 101).is_none() && parse(sample, 9, 105).is_none());
         assert!(parse(sample, 9, 99).is_none() && parse("v1 100 9 1 2", 9, 100).is_none());
-        let (_, unknown, _) = parse("v1 100 9 NaN - 0 -", 9, 100).unwrap();
+        let (_, unknown, _, _) = parse("v1 100 9 NaN - 0 -", 9, 100).unwrap();
         assert!(unknown.contains("A-V —") && unknown.contains("解码 — / 输出 0"));
         assert!(parse("v2 100 9 +2.63 0 31 1.8 playing", 9, 100).unwrap().2);
         assert!(!parse("v2 100 9 - - - - waiting", 9, 100).unwrap().2);

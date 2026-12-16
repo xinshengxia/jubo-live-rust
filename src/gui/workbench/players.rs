@@ -696,6 +696,7 @@ impl Launcher {
                         )
                         .changed()
                         {
+                            self.launch_economical = false;
                             self.playback_draft.enhancement =
                                 [Enhancement::Off, Enhancement::Light, Enhancement::High][value];
                         }

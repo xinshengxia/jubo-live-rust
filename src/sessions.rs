@@ -8,6 +8,7 @@ use crate::playback::{
     self, LaunchCancelled, LaunchOutcome, PlaybackControl, PlaybackEvent, PlaybackObserver,
     RelayTelemetry,
 };
+use crate::playback_health::{Alert, Monitor, View};
 use anyhow::{Result, anyhow, bail, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,7 @@ struct Entry {
     control: PlaybackControl,
     settings: Settings,
     vault: Option<CookieVault>,
+    health: Monitor,
     has_played: bool,
     resync_pending: bool,
     resync_attempts: u32,
@@ -270,6 +272,28 @@ impl SessionManager {
             if entry.snapshot.phase.is_terminal() {
                 return "会话已结束".into();
             }
+            // The health worker already sampled the window. Never issue a
+            // second synchronous Win32 query from the session page for it.
+            if entry.snapshot.player == Player::PotPlayer
+                && entry.snapshot.phase == SessionPhase::Playing
+                && entry.snapshot.relay.is_some()
+            {
+                let view = entry.health.view(Instant::now());
+                return match view.flow {
+                    Some(r) if r.player.position.is_some() => {
+                        let label = if r.player.mode == crate::playback_health::Mode::Paused {
+                            "暂停"
+                        } else {
+                            "播放中"
+                        };
+                        format!(
+                            "PotPlayer {label} · 播放位置 {:.1} s",
+                            r.player.position.unwrap_or_default() as f64 / 1000.0
+                        )
+                    }
+                    _ => "PotPlayer · 等待有效采样".to_owned(),
+                };
+            }
             (
                 entry.control.clone(),
                 entry.snapshot.player_pid,
@@ -278,6 +302,21 @@ impl SessionManager {
         };
         pid.map(|p| control.player_metrics(p, force, player))
             .unwrap_or_else(|| "等待播放器采样".into())
+    }
+
+    pub fn health(&self, id: &str) -> Option<View> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get(id)?;
+        (entry.snapshot.phase == SessionPhase::Playing).then(|| entry.health.view(Instant::now()))
+    }
+
+    pub fn dismiss_health(&self, id: &str, alert: Alert) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get_mut(id)
+            && entry.health.view(Instant::now()).alert == Some(alert)
+        {
+            entry.health.dismiss();
+        }
     }
 
     pub fn launch_settings(&self, id: &str) -> Option<Settings> {
@@ -297,6 +336,17 @@ impl SessionManager {
         player: Player,
         settings: Settings,
         vault: Option<CookieVault>,
+    ) -> Result<String> {
+        self.start_owned(target, player, settings, vault, None)
+    }
+
+    fn start_owned(
+        &self,
+        target: Target,
+        player: Player,
+        settings: Settings,
+        vault: Option<CookieVault>,
+        recovery: Option<Instant>,
     ) -> Result<String> {
         target.validate()?;
         settings.validate()?;
@@ -355,6 +405,7 @@ impl SessionManager {
                     control: control.clone(),
                     settings: settings.clone(),
                     vault: vault.clone(),
+                    health: recovery.map(Monitor::replacement).unwrap_or_default(),
                     has_played: false,
                     resync_pending: false,
                     resync_attempts: 0,
@@ -454,6 +505,17 @@ impl SessionManager {
     /// only possible after that stop actually completes, so no duplicate player
     /// can be spawned while the old one may still be alive.
     pub fn resync(&self, id: &str) -> Result<()> {
+        self.resync_checked(id, None)
+    }
+
+    /// A painted prompt can outlive the evidence, the media, or the session.
+    /// Recheck its exact incident under the same lock that claims the stop.
+    pub fn recover(&self, id: &str, alert: Alert) -> Result<()> {
+        self.resync_checked(id, Some(alert))
+    }
+
+    fn resync_checked(&self, id: &str, alert: Option<Alert>) -> Result<()> {
+        let requested = Instant::now();
         let (target, player, settings, vault, control, attempt) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
@@ -462,6 +524,13 @@ impl SessionManager {
                 .ok_or_else(|| anyhow!("找不到这个观看会话"))?;
             ensure!(entry.snapshot.phase.can_stop(), "该会话当前不能重新同步");
             ensure!(!entry.resync_pending, "该会话已经在重新同步");
+            if let Some(alert) = alert {
+                ensure!(
+                    entry.snapshot.phase == SessionPhase::Playing
+                        && entry.health.view(Instant::now()).alert == Some(alert),
+                    "播放状态已变化，未重开会话"
+                );
+            }
             entry.resync_pending = true;
             entry.resync_attempts = entry.resync_attempts.saturating_add(1);
             let attempt = entry.resync_attempts;
@@ -495,7 +564,7 @@ impl SessionManager {
                 }
                 let stopped = stop_complete();
                 let result = if stopped {
-                    manager.start(target, player, settings, vault)
+                    manager.start_owned(target, player, settings, vault, Some(requested))
                 } else {
                     Err(anyhow!(
                         "旧播放器尚未确认退出（等待 {} 秒），本次未打开重复会话；停止完成后可重新打开",
@@ -581,6 +650,9 @@ impl SessionManager {
         if entry.snapshot.phase.is_terminal() || entry.snapshot.phase == SessionPhase::Stopping {
             return;
         }
+        if room_state == SessionRoomState::Offline {
+            entry.health.invalidate();
+        }
         entry.snapshot.room_state = room_state;
         entry.snapshot.room_note = bounded_text(&note, 256);
         if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
@@ -629,6 +701,9 @@ impl SessionManager {
                     crate::room_state::RoomState::Replay => SessionRoomState::Replay,
                     crate::room_state::RoomState::Unknown => SessionRoomState::Unknown,
                 };
+                if entry.snapshot.room_state == SessionRoomState::Offline {
+                    entry.health.invalidate();
+                }
                 entry.snapshot.room_note = bounded_text(&note, 256);
                 entry.snapshot.room_observed_at = Some(Timestamp::now());
                 if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
@@ -658,9 +733,37 @@ impl SessionManager {
                 if entry.snapshot.phase != SessionPhase::Interrupted {
                     entry.snapshot.phase = SessionPhase::Playing;
                 }
+                if entry
+                    .snapshot
+                    .player_pid
+                    .is_some_and(|old| old != player_pid)
+                {
+                    entry.health.invalidate();
+                }
                 if entry.snapshot.player_pid.replace(player_pid).is_none() {
                     entry.snapshot.title = bounded_text(&title, 512);
                 }
+            }
+            PlaybackEvent::HealthSample { player_pid, sample } => {
+                if entry.snapshot.phase != SessionPhase::Playing
+                    || entry.snapshot.room_state == SessionRoomState::Offline
+                    || entry.snapshot.player_pid != Some(player_pid)
+                {
+                    entry.health.invalidate();
+                    return;
+                }
+                let report = entry
+                    .health
+                    .observe(entry.snapshot.player, Instant::now(), sample);
+                drop(state);
+                if let Some(line) = report {
+                    crate::diag::log(
+                        "playback-health",
+                        crate::diag::Level::Info,
+                        &format!("session={id} {line}"),
+                    );
+                }
+                return;
             }
             PlaybackEvent::RelayStatistics { telemetry } => {
                 if telemetry.state == "waiting" {
@@ -790,6 +893,9 @@ impl SessionManager {
             }
             PlaybackEvent::Stopped => entry.snapshot.phase = SessionPhase::Stopped,
         }
+        if entry.snapshot.phase != SessionPhase::Playing {
+            entry.health.invalidate();
+        }
         entry.snapshot.updated_at = Timestamp::now();
         if entry.snapshot.phase.is_terminal() {
             entry.snapshot.ended_at = Some(entry.snapshot.updated_at);
@@ -870,4 +976,211 @@ fn broadcast(state: &mut State, snapshot: &SessionSnapshot) {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
         });
+}
+
+#[cfg(test)]
+pub(crate) mod recovery_tests {
+    use super::*;
+    use crate::playback_health::{Mode, Reading, Sample};
+    use crate::relay::RelayConnectionState;
+    struct Synthetic;
+    impl SessionLauncher for Synthetic {
+        fn launch(
+            &self,
+            _: &Target,
+            _: Player,
+            _: &Settings,
+            _: Option<&CookieVault>,
+            control: &PlaybackControl,
+            observer: PlaybackObserver,
+        ) -> Result<LaunchOutcome> {
+            observer(PlaybackEvent::Playing {
+                title: "fixture".into(),
+                player_pid: 71,
+            });
+            let owner = control.clone();
+            thread::spawn(move || {
+                while !owner.is_stop_requested() {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                owner.finish();
+                observer(PlaybackEvent::Stopped);
+            });
+            Ok(LaunchOutcome {
+                title: "fixture".into(),
+                player_pid: 71,
+            })
+        }
+    }
+
+    fn seed(m: &SessionManager, id: &str) -> Alert {
+        let mut state = m.inner.state.lock().unwrap();
+        let entry = state.entries.get_mut(id).unwrap();
+        let end = Instant::now();
+        for s in (0..=30).step_by(2) {
+            let reading = Reading {
+                connection: 5,
+                state: if s == 6 {
+                    RelayConnectionState::Retrying
+                } else {
+                    RelayConnectionState::Streaming
+                },
+                reason: None,
+                video: s * 25,
+                bytes: s * 1024,
+                video_age_ms: Some(if s == 6 { 5000 } else { 0 }),
+                write_age_ms: Some(0),
+                writing_ms: None,
+                max_write_ms: 2,
+                timeouts: 0,
+                player: Sample {
+                    position: Some(s.min(8) * 1000),
+                    mode: if s >= 8 { Mode::Paused } else { Mode::Running },
+                    ..Default::default()
+                },
+            };
+            entry.health.observe(
+                entry.snapshot.player,
+                end - Duration::from_secs(30 - s),
+                Some(reading),
+            );
+        }
+        entry.health.view(end).alert.unwrap()
+    }
+
+    fn wait_for(mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "gui")]
+    fn headless_fixture_is_usable() {
+        let (m, id, _) = alert_fixture();
+        assert!(m.health(&id).unwrap().alert.is_some());
+        m.stop(&id).unwrap();
+        wait_for(|| m.snapshot(&id).unwrap().phase.is_terminal());
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn alert_fixture() -> (SessionManager, String, Alert) {
+        let m = SessionManager::with_launcher(Arc::new(Synthetic));
+        let mut settings = Settings::default();
+        settings.playback.monitor_room_state = false;
+        settings.overlay.enabled = false;
+        let id = m
+            .start(
+                Target::parse("huya:synthetic").unwrap(),
+                Player::PotPlayer,
+                settings,
+                None,
+            )
+            .unwrap();
+        wait_for(|| m.snapshot(&id).unwrap().phase == SessionPhase::Playing);
+        m.on_playback(
+            &id,
+            PlaybackEvent::RelayStatistics {
+                telemetry: RelayTelemetry {
+                    state: "streaming".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        let alert = seed(&m, &id);
+        (m, id, alert)
+    }
+
+    #[test]
+    fn recovery_claims_only_a_live_incident_and_preserves_options() {
+        let m = SessionManager::with_launcher(Arc::new(Synthetic));
+        let mut settings = Settings::default();
+        settings.playback.monitor_room_state = false;
+        settings.playback.buffer_mode = crate::core::BufferMode::Stable;
+        let start = |room: &str| {
+            m.start(
+                Target::parse(room).unwrap(),
+                Player::PotPlayer,
+                settings.clone(),
+                None,
+            )
+            .unwrap()
+        };
+        let a = start("huya:synthetic");
+        let b = start("huya:other");
+        wait_for(|| {
+            m.snapshots()
+                .iter()
+                .all(|s| s.phase == SessionPhase::Playing)
+        });
+        let first = seed(&m, &a);
+        let second = seed(&m, &b);
+        assert!(m.recover(&b, first).is_err());
+        m.dismiss_health(&b, second);
+        assert!(m.recover(&b, second).is_err());
+        assert!(m.recover(&a, first).is_ok());
+        assert!(m.recover(&a, first).is_err());
+        wait_for(|| {
+            m.snapshots()
+                .iter()
+                .any(|s| s.id != a && s.id != b && s.phase == SessionPhase::Playing)
+        });
+        assert_eq!(m.snapshots().len(), 3);
+        let new = m
+            .snapshots()
+            .into_iter()
+            .find(|s| s.id != a && s.id != b)
+            .unwrap();
+        assert_eq!(new.player, Player::PotPlayer);
+        assert_eq!(new.target, m.snapshot(&a).unwrap().target);
+        assert_eq!(
+            m.launch_settings(&new.id).unwrap().playback.buffer_mode,
+            settings.playback.buffer_mode
+        );
+        assert_eq!(m.snapshot(&b).unwrap().phase, SessionPhase::Playing);
+        m.stop(&new.id).unwrap();
+        m.stop(&b).unwrap();
+        wait_for(|| m.snapshots().iter().all(|s| s.phase.is_terminal()));
+    }
+
+    #[test]
+    fn old_pid_missing_sample_or_wait_for_live_revokes_button() {
+        for event in [
+            PlaybackEvent::HealthSample {
+                player_pid: 70,
+                sample: None,
+            },
+            PlaybackEvent::HealthSample {
+                player_pid: 71,
+                sample: None,
+            },
+            PlaybackEvent::RelayStatistics {
+                telemetry: RelayTelemetry {
+                    state: "waiting".into(),
+                    waiting_state: Some("verification".into()),
+                    ..Default::default()
+                },
+            },
+        ] {
+            let m = SessionManager::with_launcher(Arc::new(Synthetic));
+            let mut settings = Settings::default();
+            settings.playback.monitor_room_state = false;
+            let id = m
+                .start(
+                    Target::parse("huya:synthetic").unwrap(),
+                    Player::PotPlayer,
+                    settings,
+                    None,
+                )
+                .unwrap();
+            wait_for(|| m.snapshot(&id).unwrap().phase == SessionPhase::Playing);
+            let alert = seed(&m, &id);
+            m.on_playback(&id, event);
+            assert!(m.recover(&id, alert).is_err());
+            m.stop(&id).unwrap();
+            wait_for(|| m.snapshot(&id).unwrap().phase.is_terminal());
+        }
+    }
 }

@@ -27,6 +27,7 @@ pub mod network;
 pub mod overlay;
 pub mod platforms;
 pub mod playback;
+pub mod playback_health;
 mod player_metrics;
 pub mod relay;
 pub mod room_state;

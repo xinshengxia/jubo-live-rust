@@ -7,6 +7,12 @@ local pid = mp.get_property_number("pid")
 if not pid then return end
 local loaded = false
 local started = false
+local generation = 0
+local retrying, detached = false, false
+mp.register_script_message("jubo-retry-state", function(value)
+    retrying = value == "busy"
+    detached = detached or value == "detached"
+end)
 local function number(property, scale, format, signed)
     local value = mp.get_property_number(property)
     if not value or value ~= value or math.abs(value) == math.huge or (not signed and value < 0) then return "-" end
@@ -24,11 +30,19 @@ local function sample()
     local f = io.open(state .. ".metrics" .. (now % 2), "wb")
     if f then
         local phase = started and not mp.get_property_native("idle-active") and "playing" or "waiting"
-        f:write(string.format("v2 %d %d %s %s\n", now, pid, table.concat(values, " "), phase))
+        local mode = "running"
+        if detached then mode = "detached"
+        elseif mp.get_property_native("pause") then mode = "paused"
+        elseif mp.get_property_native("seeking") then mode = "seeking"
+        elseif retrying or mp.get_property_native("eof-reached") then mode = "retrying"
+        elseif mp.get_property_native("idle-active") or not loaded then mode = "idle"
+        elseif mp.get_property_native("paused-for-cache") then mode = "buffering" end
+        f:write(string.format("v3 %d %d %s %s %s %s %d\n", now, pid,
+            table.concat(values, " "), phase, number("time-pos", 1000, "%.0f"), mode, generation))
         f:close()
     end
 end
-mp.register_event("start-file", function() loaded = false; started = false; sample() end)
+mp.register_event("start-file", function() generation = generation + 1; loaded = false; started = false; sample() end)
 mp.register_event("file-loaded", function() loaded = true; sample() end)
 mp.register_event("playback-restart", function() started = true; sample() end)
 mp.register_event("end-file", function() loaded = false; started = false; sample() end)

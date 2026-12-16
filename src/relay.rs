@@ -226,8 +226,50 @@ pub struct PolicyRejectDiagnostics {
     pub status: Option<u16>,
 }
 
+/// Monotonic timestamps stay inside the relay. Only elapsed milliseconds and
+/// counters cross the status socket; sampling never waits for a blocked writer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowTiming {
+    pub video_tags: u64,
+    pub video_age_ms: Option<u64>,
+    pub write_age_ms: Option<u64>,
+    pub writing_ms: Option<u64>,
+    pub last_write_ms: Option<u64>,
+    pub max_write_ms: u64,
+    pub write_timeouts: u64,
+    #[serde(skip)]
+    video_at: Option<Instant>,
+    #[serde(skip)]
+    written_at: Option<Instant>,
+    #[serde(skip)]
+    writing_at: Option<Instant>,
+}
+
+impl FlowTiming {
+    fn sample(&mut self, now: Instant) {
+        let age = |t| now.saturating_duration_since(t).as_millis() as u64;
+        self.video_age_ms = self.video_at.map(age);
+        self.write_age_ms = self.written_at.map(age);
+        self.writing_ms = self.writing_at.map(age);
+    }
+
+    fn end_write(&mut self, now: Instant, success: bool) {
+        if let Some(start) = self.writing_at.take() {
+            let ms = now.saturating_duration_since(start).as_millis() as u64;
+            self.last_write_ms = Some(ms);
+            self.max_write_ms = self.max_write_ms.max(ms);
+        }
+        if success {
+            self.written_at = Some(now);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RelayConnectionStatistics {
+    #[serde(default)]
+    pub flow: FlowTiming,
     pub id: u64,
     pub state: RelayConnectionState,
     pub upstream_attempts: u64,
@@ -356,6 +398,15 @@ pub struct RelayStatistics {
     pub connections: Vec<RelayConnectionStatistics>,
 }
 
+fn snapshot_with_timing(store: &Mutex<RelayStatistics>) -> RelayStatistics {
+    let mut snapshot = store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let now = Instant::now();
+    for connection in &mut snapshot.connections {
+        connection.flow.sample(now);
+    }
+    snapshot
+}
+
 struct StreamStatistics {
     store: Arc<Mutex<RelayStatistics>>,
     id: u64,
@@ -389,6 +440,7 @@ impl StreamStatistics {
             stats.active_streams += 1;
             id = stats.total_streams;
             stats.connections.push(RelayConnectionStatistics {
+                flow: FlowTiming::default(),
                 id,
                 state: RelayConnectionState::Connecting,
                 upstream_attempts: 0,
@@ -454,12 +506,40 @@ impl StreamStatistics {
         }
     }
 
+    fn video_arrived(&self, now: Instant) {
+        self.update(|_, r| {
+            r.flow.video_at = Some(now);
+            r.flow.video_tags = r.flow.video_tags.saturating_add(1);
+        });
+    }
+
+    fn write_to_player(&self, writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+        self.update(|_, r| r.flow.writing_at = Some(Instant::now()));
+        // Do not hold the statistics lock across this potentially blocking call.
+        if let Err(error) = writer.write_all(bytes) {
+            let kind = error.kind();
+            self.update(|_, r| {
+                r.flow.end_write(Instant::now(), false);
+                if matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                    r.flow.write_timeouts = r.flow.write_timeouts.saturating_add(1);
+                }
+            });
+            self.log(
+                diag::Level::Warn,
+                format!("connection #{} downstream write: {kind:?}", self.id),
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn forwarded(&self, bytes: usize, media: bool) {
         self.forwarded_batch(bytes, u64::from(media));
     }
 
     fn forwarded_batch(&self, bytes: usize, media_tags: u64) {
         self.update(|stats, record| {
+            record.flow.end_write(Instant::now(), true);
             stats.forwarded_bytes = stats.forwarded_bytes.saturating_add(bytes as u64);
             record.forwarded_bytes = record.forwarded_bytes.saturating_add(bytes as u64);
             if media_tags > 0 {
@@ -902,10 +982,7 @@ impl RelayServer {
     }
 
     pub fn statistics(&self) -> RelayStatistics {
-        self.statistics
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        snapshot_with_timing(&self.statistics)
     }
 
     pub fn run(self) -> Result<()> {
@@ -1929,7 +2006,7 @@ fn flush_player(
     if write_buffer.is_empty() {
         return Ok(());
     }
-    stream.write_all(write_buffer)?;
+    statistics.write_to_player(stream, write_buffer)?;
     statistics.forwarded_batch(write_buffer.len(), *pending_media_tags);
     if std::mem::take(pending_stable) {
         statistics.stable();
@@ -2246,10 +2323,7 @@ fn pump(
             reject(stream, "403 Forbidden")?;
             return Ok(());
         }
-        let snapshot = statistics
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let snapshot = snapshot_with_timing(&statistics);
         let body = serde_json::to_vec(&snapshot)?;
         write!(
             stream,
@@ -2425,7 +2499,7 @@ fn pump(
             };
             if !header_sent {
                 // A player write error always ends the session, never a retry.
-                if let Err(error) = stream.write_all(&header) {
+                if let Err(error) = statistics.write_to_player(stream, &header) {
                     statistics.finish(
                         RelayConnectionState::WriteFailed,
                         Some(RelayFailure::PlayerWriteFailed),
@@ -2493,6 +2567,9 @@ fn pump(
                     }
                 };
                 let arrival = Instant::now();
+                if tag.kind() == 9 && !tag.is_codec_header() {
+                    statistics.video_arrived(arrival);
+                }
                 let raw_timestamp = tag.timestamp();
                 if timeline.accept(&mut tag) {
                     if timeline.jumps() != reported_jumps {
@@ -2628,6 +2705,48 @@ mod tests {
         assert_eq!(snapshot.forwarded_tags, STABLE_MEDIA_TAGS);
         assert_eq!(destination, b"synthetic media batch");
         assert!(!stable);
+    }
+
+    #[test]
+    fn write_wait_is_visible_and_timeouts_do_not_advance_progress() {
+        struct Timeout(Arc<Mutex<RelayStatistics>>);
+        impl Write for Timeout {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                let snap = snapshot_with_timing(&self.0);
+                let r = &snap.connections[0];
+                assert!(r.flow.writing_ms.is_some());
+                assert_eq!(r.forwarded_bytes, 0);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let store = Arc::new(Mutex::new(RelayStatistics::default()));
+        let stats = StreamStatistics::begin(store.clone(), None);
+        stats.video_arrived(Instant::now() - Duration::from_secs(5));
+        assert!(
+            stats
+                .write_to_player(&mut Timeout(store.clone()), b"video")
+                .is_err()
+        );
+        let snap = snapshot_with_timing(&store);
+        let r = &snap.connections[0];
+        assert_eq!(r.flow.video_tags, 1);
+        assert!(r.flow.video_age_ms.unwrap() >= 5000);
+        assert_eq!(r.flow.write_timeouts, 1);
+        assert_eq!(r.flow.write_age_ms, None);
+        assert_eq!(r.flow.writing_ms, None);
+        assert_eq!(r.forwarded_bytes, 0);
+        let wire = serde_json::to_string(&snap).unwrap();
+        assert!(!wire.contains("written_at") && !wire.contains("video_at"));
+        let mut legacy = serde_json::to_value(&snap).unwrap();
+        legacy["connections"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("flow");
+        let restored: RelayStatistics = serde_json::from_value(legacy).unwrap();
+        assert!(restored.connections[0].flow.video_age_ms.is_none());
     }
 
     #[test]
