@@ -18,7 +18,7 @@ impl Launcher {
         egui::ScrollArea::vertical().id_salt("sessions-workbench-all").show(&mut area, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("正在观看 / 最近打开");
-                ui.checkbox(&mut self.health_prompts, "播放异常提示").on_hover_text("仅本次运行生效。关闭后仍可查看诊断，不自动操作播放器。");
+                ui.checkbox(&mut self.health_prompts, "播放异常提示").on_hover_text("仅控制本次运行的提醒。PotPlayer 无人值守恢复需在播放与恢复设置中单独开启。");
             });
             let snapshots = self.sessions.snapshots();
             if snapshots.iter().any(|s| s.phase == SessionPhase::Playing) {

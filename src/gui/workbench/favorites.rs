@@ -32,6 +32,7 @@ impl Launcher {
             .unwrap_or(self.playback_draft.buffer_mode);
         settings.playback.enhancement = self.playback_draft.enhancement;
         settings.playback.economical_render = self.launch_economical;
+        settings.playback.pot_resume = self.launch_pot_resume;
         settings.overlay.sc_mode = self.overlay_draft.sc_mode;
         match self.launch_danmaku {
             1 => {

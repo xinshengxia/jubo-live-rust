@@ -471,6 +471,8 @@ pub struct PlaybackPreferences {
     /// Temporary launch override. Do not change the stored profile or file format.
     #[serde(skip)]
     pub economical_render: bool,
+    #[serde(skip)]
+    pub pot_resume: bool,
     pub wait_for_live: bool,
     pub monitor_room_state: bool,
     pub relay_bili: bool,
@@ -487,6 +489,7 @@ impl Default for PlaybackPreferences {
             buffer_mode: BufferMode::LowLatency,
             enhancement: Enhancement::Off,
             economical_render: false,
+            pot_resume: false,
             wait_for_live: true,
             monitor_room_state: true,
             relay_bili: true,

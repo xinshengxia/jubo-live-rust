@@ -2558,7 +2558,10 @@ where
     }
     #[cfg(windows)]
     if player == Player::PotPlayer
-        && let Err(error) = potplayer_reload::start(&player_child)
+        && let Err(error) = potplayer_reload::start(
+            &player_child,
+            (preferences.pot_resume && relay.is_some()).then_some(playable.url.as_str()),
+        )
     {
         crate::diag::log(
             "playback",

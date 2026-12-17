@@ -209,7 +209,7 @@ fn count(field: &str) -> String {
 }
 
 #[cfg(windows)]
-fn pot_window(pid: u32) -> Option<windows_sys::Win32::Foundation::HWND> {
+pub(crate) fn pot_window(pid: u32) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId,

@@ -99,6 +99,21 @@ It requires prior progress, continued output and video arrival, and consistent
 window readings. This is also a user-controlled prompt. It never sends a
 window command or clears a pause on the user's behalf.
 
+## Optional unattended recovery
+
+PotPlayer's per-process Ctrl+R helper can additionally monitor a launcher's
+authenticated relay when the user explicitly opts in for new sessions. The
+setting defaults off and is never serialized. The worker does not change
+focus or inject keystrokes. It requires a single identifiable connection,
+previous progress, measured video starvation, a frozen pause within 350 ms of
+the seekable edge for at least eight seconds and three consecutive observations
+of renewed flow. A change in the system input timestamp, unavailable data,
+a seek or a new connection disarms pending recovery. No key contents are read.
+The worker checks the process handle, creation time, HWND owner, current sample
+and input timestamp before using the native reopen command. It attempts at most
+once per connection and waits at least 60 seconds between actions. Byte count
+alone cannot trigger this worker.
+
 ## Clock loss and moving windows
 
 The mpv subscription can also reload its own source when the clock disappears

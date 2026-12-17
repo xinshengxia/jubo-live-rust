@@ -1002,6 +1002,7 @@ struct Launcher {
     launch_danmaku: u8,
     launch_buffer: Option<BufferMode>,
     launch_economical: bool,
+    launch_pot_resume: bool,
     /// Selected category tab on the "弹幕与 SC 设置" page.
     danmaku_tab: usize,
     /// Which player the "播放器与画质" page is configuring.
@@ -1240,6 +1241,7 @@ impl Launcher {
             launch_danmaku: 0,
             launch_buffer: None,
             launch_economical: false,
+            launch_pot_resume: false,
             danmaku_tab: 0,
             player_edit: Player::Mpv,
             session_selected: None,

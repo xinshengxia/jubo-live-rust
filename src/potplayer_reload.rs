@@ -58,8 +58,14 @@ mod native {
         Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
     }
 
-    pub(in crate::playback) fn start(player: &Child) -> Result<()> {
-        super::super::command(&std::env::current_exe()?)
+    const RESUME_RELAY: &str = "LIVE_HUB_POT_RESUME_RELAY";
+    pub(in crate::playback) fn start(player: &Child, relay: Option<&str>) -> Result<()> {
+        let mut command = super::super::command(&std::env::current_exe()?);
+        command.env_remove(RESUME_RELAY);
+        if let Some(url) = relay {
+            command.env(RESUME_RELAY, url);
+        }
+        command
             .arg("potplayer-reload")
             .arg(player.id().to_string())
             .arg(started(player.as_raw_handle())?.to_string())
@@ -102,6 +108,79 @@ mod native {
         unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
     }
 
+    fn input_stamp() -> Option<u32> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
+    }
+
+    // An explicitly requested unattended session only. Never synthesize input
+    // or change focus. A new input event or an ambiguous relay cancels the arm.
+    fn resume_worker(process: std::sync::Arc<OwnedHandle>, pid: u32, url: String) {
+        use crate::playback_health::Reading;
+        use crate::potplayer_edge::ResumeWatch;
+        use std::time::{Duration, Instant};
+        let handle = process.as_raw_handle();
+        let mut watch = ResumeWatch::default();
+        let mut input = input_stamp();
+        let mut acted = None;
+        let mut last_action: Option<Instant> = None;
+        while unsafe { WaitForSingleObject(handle, 1000) } == WAIT_TIMEOUT {
+            let began = Instant::now();
+            let maybe = (|| {
+                let stats = crate::relay::query_statistics(&url).ok()?;
+                if stats.active_streams != 1 {
+                    return None;
+                }
+                let c = stats.connections.iter().find(|c| {
+                    matches!(
+                        c.state,
+                        crate::relay::RelayConnectionState::Streaming
+                            | crate::relay::RelayConnectionState::Retrying
+                            | crate::relay::RelayConnectionState::Connecting
+                    )
+                })?;
+                let sample =
+                    crate::player_metrics::activity(crate::core::Player::PotPlayer, None, pid)?;
+                Some(Reading::new(c, sample))
+            })();
+            let last = input_stamp();
+            let idle = last.is_some() && last == input;
+            input = last;
+            let Some(r) = maybe.filter(|r| {
+                idle && began.elapsed() < Duration::from_secs(1)
+                    && last_action.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    && acted != Some(r.connection)
+            }) else {
+                watch = ResumeWatch::default();
+                continue;
+            };
+            if !watch.observe(Instant::now(), r) {
+                continue;
+            }
+            acted = Some(r.connection);
+            let Some(hwnd) = crate::player_metrics::pot_window(pid) else {
+                continue;
+            };
+            let mut owner = 0;
+            if crate::player_metrics::activity(crate::core::Player::PotPlayer, None, pid)
+                != Some(r.player)
+                || input_stamp() != input
+                || unsafe { GetWindowThreadProcessId(hwnd, &mut owner) } == 0
+                || owner != pid
+                || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+            {
+                continue;
+            }
+            if unsafe { PostMessageW(hwnd, WM_COMMAND, REOPEN_FILE, 0) } != 0 {
+                last_action = Some(Instant::now());
+            }
+        }
+    }
+
     pub fn watch(pid: u32, expected_start: u64) -> Result<()> {
         let handle = unsafe {
             OpenProcess(
@@ -119,6 +198,13 @@ mod native {
             "PotPlayer 会话已更换"
         );
 
+        let process = std::sync::Arc::new(process);
+        if let Ok(url) = std::env::var(RESUME_RELAY) {
+            let bound = process.clone();
+            let _ = std::thread::Builder::new()
+                .name("pot-resume-watch".into())
+                .spawn(move || resume_worker(bound, pid, url));
+        }
         let mut msg = MSG::default();
         unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, 0) }; // create the thread queue
         let hook = unsafe {

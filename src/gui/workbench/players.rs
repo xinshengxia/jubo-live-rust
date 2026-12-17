@@ -713,7 +713,7 @@ impl Launcher {
                 vec2(
                     width,
                     if self.players_recovery_open {
-                        188.0
+                        220.0
                     } else {
                         52.0
                     },
@@ -751,7 +751,7 @@ impl Launcher {
                 let old = self.playback_draft.clone();
                 let mut body = child(
                     ui,
-                    Rect::from_min_size(advanced.min + vec2(pad, 54.0), vec2(inner, 120.0)),
+                    Rect::from_min_size(advanced.min + vec2(pad, 54.0), vec2(inner, 152.0)),
                 );
                 body.checkbox(
                     &mut self.playback_draft.wait_for_live,
@@ -765,6 +765,9 @@ impl Launcher {
                     &mut self.playback_draft.relay_bili,
                     "为 B站 FLV 启用断流恢复",
                 );
+                body.checkbox(&mut self.launch_pot_resume,
+                    "PotPlayer 无人值守断流恢复（仅本次运行新开的直播）")
+                    .on_hover_text("复流后仍停在时移末端并且没有近期输入，尝试重新打开当前直播。可能跳过部分内容。回看或需要保持暂停时请关闭。");
                 body.add_space(4.0);
                 body.label(
                     egui::RichText::new("登录浏览器（留空自动查找 Edge / Chrome）")
