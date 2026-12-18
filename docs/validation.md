@@ -1,5 +1,11 @@
 # 验证范围
 
+## 1.1.19
+
+[本版说明](release-notes-1.1.19.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
+
+用两个虚拟桌面验证任务视图。在一个桌面打开播放器和弹幕，按 Win + Tab，检查另一个桌面的预览没有弹幕或留言卡片。按 Esc 返回，检查弹幕按原设置恢复。另测切换桌面、最小化和置顶模式。
+
 ## 1.1.18
 
 [本版说明](release-notes-1.1.18.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

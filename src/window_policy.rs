@@ -9,7 +9,7 @@
 //!     decides whether it disappears while the player is not the foreground
 //!     window (the overlay itself / its tray menu counts as us);
 //!   * minimized, hidden or DWM-cloaked player windows, invalid client areas,
-//!     and dead player processes always hide it.
+//!     Task View and dead player processes always hide it.
 //!
 //! This module is deliberately free of Windows/egui types so the truth table is
 //! testable offline. The overlay follow thread feeds it plain values, then maps
@@ -105,6 +105,7 @@ pub struct PlayerWindowState {
     pub window_exists: bool,
     pub window_visible: bool,
     pub window_uncloaked: bool,
+    pub task_view: bool,
     pub minimized: bool,
     /// Player window (or one of its owned popups) is the foreground window.
     pub foreground_player: bool,
@@ -119,6 +120,7 @@ impl Default for PlayerWindowState {
             window_exists: true,
             window_visible: true,
             window_uncloaked: true,
+            task_view: false,
             minimized: false,
             foreground_player: false,
             foreground_overlay: false,
@@ -150,6 +152,7 @@ pub enum HideReason {
     ProcessExited,
     WindowMissing,
     HiddenByCompositor,
+    TaskView,
     Minimized,
     InvalidClientArea,
     NotForeground,
@@ -191,6 +194,20 @@ impl OverlayWindowDecision {
     }
 }
 
+/// Task View uses a full-monitor XAML host shared with smaller shell flyouts.
+/// Match the shell process and window class, never a localized caption.
+pub fn is_task_view(shell_pid: u32, pid: u32, class: &str, covers_monitor: bool) -> bool {
+    shell_pid != 0
+        && pid == shell_pid
+        && covers_monitor
+        && matches!(
+            class,
+            "XamlExplorerHostIslandWindow"
+                | "XamlExplorerHostIslandWindow_WASDK"
+                | "MultitaskingViewFrame"
+        )
+}
+
 /// Decides visibility and stacking for one tick.
 ///
 /// Legacy semantics (danmaku-4-overlay.cs):
@@ -212,6 +229,9 @@ pub fn decide(
     }
     if !player.window_uncloaked {
         return OverlayWindowDecision::hidden(HideReason::HiddenByCompositor);
+    }
+    if player.task_view {
+        return OverlayWindowDecision::hidden(HideReason::TaskView);
     }
     if !player.window_visible {
         return OverlayWindowDecision::hidden(HideReason::WindowMissing);

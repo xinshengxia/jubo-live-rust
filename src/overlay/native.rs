@@ -713,6 +713,58 @@ fn player_window(pid: u32) -> Hwnd {
     search.window
 }
 
+// Task View can composite unowned tool windows into every desktop thumbnail
+// while the player on the current desktop remains fully visible to DWM.
+fn task_view_active(foreground: Hwnd, pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetShellWindow, GetWindowRect,
+    };
+
+    let mut shell_pid = 0;
+    // SAFETY: All handles are borrowed. Window queries can fail during a
+    // foreground change or shell restart; then use the normal follow policy.
+    unsafe {
+        let shell = GetShellWindow();
+        if pid == 0
+            || shell.is_null()
+            || GetWindowThreadProcessId(shell, &mut shell_pid) == 0
+            || shell_pid != pid
+        {
+            return false;
+        }
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(foreground, name.as_mut_ptr(), name.len() as i32);
+        let mut rect = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
+        if len <= 0
+            || monitor.is_null()
+            || GetWindowRect(foreground, &mut rect) == 0
+            || GetMonitorInfoW(monitor, &mut info) == 0
+        {
+            return false;
+        }
+        let bounds = info.rcMonitor;
+        let covers = rect.left <= bounds.left
+            && rect.top <= bounds.top
+            && rect.right >= bounds.right
+            && rect.bottom >= bounds.bottom;
+        crate::window_policy::is_task_view(
+            shell_pid,
+            pid,
+            &String::from_utf16_lossy(&name[..len as usize]),
+            covers,
+        )
+    }
+}
+
 // The shell cloaks windows on an inactive virtual desktop without clearing
 // WS_VISIBLE. Query DWM independently of Win32 visibility and foreground.
 fn window_cloaked(window: Hwnd) -> Option<bool> {
@@ -889,9 +941,11 @@ pub fn follow(
             window_missing_since = None;
         }
         let mut foreground_pid = 0;
+        let foreground = unsafe { GetForegroundWindow() };
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
+            GetWindowThreadProcessId(foreground, &mut foreground_pid);
         }
+        let task_view = task_view_active(foreground, foreground_pid);
         // Pick up settings published by the egui app (hot reload / hotkeys).
         let (version, options) = {
             match shared.lock() {
@@ -983,6 +1037,7 @@ pub fn follow(
             window_exists: !target.is_null(),
             window_visible: !target.is_null() && unsafe { IsWindowVisible(target) } != 0,
             window_uncloaked,
+            task_view,
             minimized: !target.is_null() && unsafe { IsIconic(target) } != 0,
             foreground_player: foreground_pid == process.pid,
             foreground_overlay: diag_force_show || foreground_pid == std::process::id(),
@@ -1003,7 +1058,7 @@ pub fn follow(
             }
         }
         let previously_shown = shown;
-        let visible = window_uncloaked && (force_visible || decision.visible);
+        let visible = window_uncloaked && !task_view && (force_visible || decision.visible);
         if bitmap {
             layered::follow_sc_target(overlay, target, area.filter(|_| visible));
         }

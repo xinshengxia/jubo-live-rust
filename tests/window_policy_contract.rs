@@ -122,6 +122,45 @@ fn cloaked_player_hides_overlay_until_the_player_desktop_returns() {
 }
 
 #[test]
+fn task_view_hides_even_forced_overlays_without_losing_the_player() {
+    use live_hub_rust::window_policy::is_task_view;
+    let host = "XamlExplorerHostIslandWindow";
+    assert!(is_task_view(5, 5, host, true));
+    assert!(is_task_view(5, 5, "MultitaskingViewFrame", true));
+    assert!(is_task_view(
+        5,
+        5,
+        "XamlExplorerHostIslandWindow_WASDK",
+        true
+    ));
+    assert!(!is_task_view(5, 6, host, true));
+    assert!(!is_task_view(0, 0, host, true));
+    assert!(!is_task_view(5, 5, host, false));
+    assert!(!is_task_view(5, 5, "CabinetWClass", true));
+    let mut state = player();
+    state.foreground_overlay = true;
+    for always_on_top in [false, true] {
+        for hide_when_not_foreground in [false, true] {
+            let policy = WindowPolicy {
+                always_on_top,
+                hide_when_not_foreground,
+            };
+            state.task_view = true;
+            let hidden = decide(policy, &state, area());
+            assert_eq!(hidden.hide_reason, Some(HideReason::TaskView));
+            assert!(!hidden.visible);
+            assert_eq!(hidden.area, None);
+            assert_eq!(hidden.z_order, ZOrderAction::None);
+            state.task_view = false;
+            state.window_uncloaked = false;
+            assert!(!decide(policy, &state, area()).visible);
+            state.window_uncloaked = true;
+            assert!(decide(policy, &state, area()).visible);
+        }
+    }
+}
+
+#[test]
 fn hidden_reasons_cover_player_lifecycle() {
     let policy = policy_default();
 
