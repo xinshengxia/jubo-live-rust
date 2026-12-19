@@ -53,6 +53,113 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
     .1
 }
 
+/// Only the validated numeric quality selection is reused. Signed links,
+/// request parameters and player responses always belong to the new resolve.
+#[derive(Clone)]
+struct RateHint {
+    room: String,
+    quality: Quality,
+    rate: i64,
+    at: Instant,
+}
+
+static RATES: Mutex<Vec<RateHint>> = Mutex::new(Vec::new());
+
+fn select_play(
+    target: &Target,
+    hints: &Mutex<Vec<RateHint>>,
+    fetch: impl Fn(i64) -> Result<Value>,
+) -> Result<(Value, Option<u32>)> {
+    let same = |h: &RateHint| h.room == target.room && h.quality == target.quality;
+    let saved = if target.quality == Quality::Best {
+        None
+    } else {
+        let mut entries = hints.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|h| h.at.elapsed() < Duration::from_secs(60));
+        entries.iter().find(|h| same(h)).map(|h| h.rate)
+    };
+    if let Some(rate) = saved {
+        match fetch(rate) {
+            Ok(play)
+                if int_field(&play, "rate") == Some(rate)
+                    && pick_douyu_rate(&play["multirates"], &target.quality) == rate
+                    && !str_field(&play, "rtmp_url").is_empty()
+                    && !str_field(&play, "rtmp_live").is_empty() =>
+            {
+                let kbps = douyu_selected_bitrate(&play["multirates"], &target.quality);
+                return Ok((play, kbps));
+            }
+            Err(error) => {
+                hints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|h| !same(h));
+                return Err(error);
+            }
+            Ok(_) => hints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|h| !same(h)),
+        }
+    }
+    let mut play = fetch(0)?;
+    let selected = pick_douyu_rate(&play["multirates"], &target.quality);
+    let kbps = douyu_selected_bitrate(&play["multirates"], &target.quality);
+    if selected > 0 {
+        play = fetch(selected)?;
+        if int_field(&play, "rate") == Some(selected)
+            && pick_douyu_rate(&play["multirates"], &target.quality) == selected
+            && !str_field(&play, "rtmp_url").is_empty()
+            && !str_field(&play, "rtmp_live").is_empty()
+        {
+            let mut entries = hints.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|h| !same(h) && h.at.elapsed() < Duration::from_secs(60));
+            if entries.len() >= 32 {
+                entries.remove(0);
+            }
+            entries.push(RateHint {
+                room: target.room.clone(),
+                quality: target.quality,
+                rate: selected,
+                at: Instant::now(),
+            });
+        }
+    }
+    Ok((play, kbps))
+}
+
+#[test]
+fn repeat_launch_rechecks_quality_and_refreshes_stale_or_expired_rate_hints() {
+    let mut target = Target::parse("douyu:123").unwrap();
+    target.quality = Quality::Low;
+    let cache = Mutex::new(Vec::new());
+    let calls = std::cell::RefCell::new(Vec::new());
+    let try_rate = |rate: i64, selected: i64| {
+        calls.borrow_mut().push(rate);
+        Ok(
+            serde_json::json!({"rate":rate, "multirates":[{"rate":selected,"bit":1200}],
+           "rtmp_url":"https://media.example.test","rtmp_live":"sample.flv"}),
+        )
+    };
+    for selected in [2, 2, 3] {
+        let (play, kbps) = select_play(&target, &cache, |rate| try_rate(rate, selected)).unwrap();
+        assert_eq!(int_field(&play, "rate"), Some(selected));
+        assert_eq!(kbps, Some(1200));
+    }
+    assert_eq!(*calls.borrow(), [0, 2, 2, 2, 0, 3]);
+    cache.lock().unwrap()[0].at = Instant::now() - Duration::from_secs(61);
+    calls.borrow_mut().clear();
+    select_play(&target, &cache, |rate| try_rate(rate, 3)).unwrap();
+    assert_eq!(*calls.borrow(), [0, 3]);
+    calls.borrow_mut().clear();
+    let result = select_play(&target, &cache, |rate| {
+        calls.borrow_mut().push(rate);
+        Err(AdapterError::Offline.into())
+    });
+    assert!(result.is_err());
+    assert_eq!(*calls.borrow(), [3]);
+}
+
 fn douyu_unavailable(state: crate::room_state::RoomState) -> AdapterError {
     use crate::room_state::RoomState;
     match state {
@@ -153,15 +260,7 @@ pub(super) fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHi
             _ => Err(AdapterError::InvalidResponse("斗鱼取流失败，可能需要登录或网页验证").into()),
         }
     };
-    let mut play = fetch(0)?;
-    // The rate-0 response carries the full multirates table: the selected rate is
-    // used for the second request, while its nominal kbps becomes the bitrate hint
-    // (Douyu FLV metadata has no videodatarate, exactly like the legacy launcher).
-    let selected = pick_douyu_rate(&play["multirates"], &target.quality);
-    let bitrate_kbps = douyu_selected_bitrate(&play["multirates"], &target.quality);
-    if selected > 0 {
-        play = fetch(selected)?;
-    }
+    let (play, bitrate_kbps) = select_play(target, &RATES, fetch)?;
     let base = str_field(&play, "rtmp_url");
     let path = str_field(&play, "rtmp_live");
     if base.is_empty() || path.is_empty() {

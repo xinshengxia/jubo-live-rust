@@ -308,6 +308,38 @@ fn douyin_shared_page_merges_concurrent_requests_and_reuses_until_expiry() {
 }
 
 #[test]
+fn playback_only_joins_a_fresh_request_for_the_same_room_and_identity() {
+    let _guard = lock_douyin_tests();
+    let transport = Arc::new(FakeDouyinTransport::new(
+        Duration::from_millis(120),
+        |_, _| Ok(response(200, &room_page(2))),
+    ));
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let run = || {
+        let t = transport.clone();
+        let barrier = gate.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            douyin_playback_page_with(t.as_ref(), "fresh-room", Some("synthetic=first"))
+        })
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(
+        first.join().unwrap().unwrap(),
+        second.join().unwrap().unwrap()
+    );
+    assert_eq!(transport.calls(), 1);
+    douyin_playback_page_with(transport.as_ref(), "fresh-room", Some("synthetic=first")).unwrap();
+    assert_eq!(transport.calls(), 2);
+    douyin_room_page_shared_with(transport.as_ref(), "fresh-room", Some("synthetic=first"))
+        .unwrap();
+    assert_eq!(transport.calls(), 2);
+    douyin_playback_page_with(transport.as_ref(), "fresh-room", Some("synthetic=other")).unwrap();
+    assert_eq!(transport.calls(), 3);
+}
+
+#[test]
 fn douyin_shared_page_cache_expires_and_follows_credential_changes() {
     let _guard = lock_douyin_tests();
     let transport =

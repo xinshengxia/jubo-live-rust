@@ -9,7 +9,7 @@ use crate::playback::{
     RelayTelemetry,
 };
 use crate::playback_health::{Alert, Monitor, View};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -302,6 +302,29 @@ impl SessionManager {
         };
         pid.map(|p| control.player_metrics(p, force, player))
             .unwrap_or_else(|| "等待播放器采样".into())
+    }
+
+    /// Only a fresh, launcher-owned mpv session can receive this request.
+    /// The player checks its PID, playlist generation and seekable range again.
+    pub fn jump_live(&self, id: &str) -> Result<()> {
+        let (control, pid) = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state.entries.get(id).context("未找到这场直播")?;
+            let s = &entry.snapshot;
+            ensure!(
+                s.phase == SessionPhase::Playing
+                    && s.player == Player::Mpv
+                    && s.relay
+                        .as_ref()
+                        .is_some_and(|r| r.active_streams == 1 && r.state == "streaming"),
+                "仅支持正在中转播放的 mpv 会话"
+            );
+            (
+                entry.control.clone(),
+                s.player_pid.context("播放器正在准备")?,
+            )
+        };
+        control.jump_live(pid)
     }
 
     pub fn health(&self, id: &str) -> Option<View> {

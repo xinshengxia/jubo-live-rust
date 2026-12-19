@@ -332,6 +332,28 @@ pub enum BufferMode {
     #[default]
     LowLatency,
     Stable,
+    /// Opt-in only. Direct inputs and PotPlayer never change playback speed.
+    FollowLive,
+}
+
+impl BufferMode {
+    pub const ALL: [Self; 3] = [Self::LowLatency, Self::Stable, Self::FollowLive];
+    pub const HELP: &'static str = "日常观看选「延迟更低」，网络波动时选「播放更稳定」。\n「跟紧直播」仅本次运行有效，适用于 mpv 中转。起播时可能跳过几秒旧画面，播放时会短暂轻微加速。暂停、回看或手动调速后停止追赶。";
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LowLatency => "延迟更低",
+            Self::Stable => "播放更稳定",
+            Self::FollowLive => "跟紧直播",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|&mode| mode == self)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +495,9 @@ pub struct PlaybackPreferences {
     pub economical_render: bool,
     #[serde(skip)]
     pub pot_resume: bool,
+    /// Fallback for this launch only. Never persisted or sent to the relay.
+    #[serde(skip)]
+    pub favorite_title: Option<String>,
     pub wait_for_live: bool,
     pub monitor_room_state: bool,
     pub relay_bili: bool,
@@ -490,6 +515,7 @@ impl Default for PlaybackPreferences {
             enhancement: Enhancement::Off,
             economical_render: false,
             pot_resume: false,
+            favorite_title: None,
             wait_for_live: true,
             monitor_room_state: true,
             relay_bili: true,

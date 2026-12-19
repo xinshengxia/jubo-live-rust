@@ -60,6 +60,10 @@ pub fn is_initialized() -> bool {
     LOG_DIR.get().is_some()
 }
 
+pub(crate) fn directory() -> Option<&'static Path> {
+    LOG_DIR.get().map(PathBuf::as_path)
+}
+
 /// Appends one line to the configured directory. No-op before init().
 pub fn log(component: &str, level: Level, message: &str) {
     if let Some(dir) = LOG_DIR.get() {

@@ -232,7 +232,15 @@ impl Launcher {
     /// still respects single-flight per room.
     pub(super) fn request_room_badge(&mut self, target: &Target) {
         let key = room_key(target);
-        if self.badge_pending.contains(&key) {
+        // A click already starts a fresh playback resolve. Do not race it
+        // with a redundant background query for a recently refreshed badge.
+        if !self.badge_networking
+            || self.badge_pending.contains(&key)
+            || self
+                .badge_times
+                .get(&key)
+                .is_some_and(|at| health_now().saturating_sub(*at) < 5)
+        {
             return;
         }
         self.spawn_badge_check(key, target.clone());

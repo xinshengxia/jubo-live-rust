@@ -86,6 +86,9 @@ enum Action {
         player: Player,
         #[arg(long)]
         with_overlay: bool,
+        /// Follow the live edge for this mpv relay session only.
+        #[arg(long)]
+        follow_live: bool,
         #[arg(long, hide = true)]
         credential_dir: Option<PathBuf>,
     },
@@ -1002,6 +1005,24 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                 .ok()
                 .map(|s| serde_json::from_str::<live_hub_rust::core::ResolvedStream>(&s))
                 .transpose()?;
+            // A standalone relay stays lazy. Only an explicit launcher play
+            // with a resolved stream may start an upstream before the GET.
+            let prefetch = if watch_player && initial.is_some() {
+                match std::env::var("LIVE_HUB_PREFETCH").as_deref() {
+                    Ok("mpv") => Some(relay::PrefetchMode::Mpv),
+                    Ok("potplayer") => Some(relay::PrefetchMode::PotPlayer),
+                    Ok("edge")
+                        if settings.playback.buffer_mode
+                            == live_hub_rust::core::BufferMode::FollowLive
+                            && matches!(target.platform, Platform::Bili | Platform::Douyu) =>
+                    {
+                        Some(relay::PrefetchMode::FollowLive)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let resolver = Arc::new(live_hub_rust::broadcast::BroadcastResolver::new(
                 target, settings, vault, initial,
             ));
@@ -1011,6 +1032,7 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                     token,
                     idle_timeout: Duration::from_secs(180),
                     require_player_registration: watch_player,
+                    prefetch,
                     ..Default::default()
                 },
                 resolver,
@@ -1077,6 +1099,7 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             quality,
             player,
             with_overlay,
+            follow_live,
             credential_dir,
         } => {
             let mut target = Target::parse(&target)?;
@@ -1085,8 +1108,13 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             let mut store = Store::open(root.clone())?;
             let vault =
                 CookieVault::open(credential_dir.unwrap_or_else(|| root.join("credentials")))?;
-            let outcome =
-                playback::launch_authenticated(&target, player, store.settings(), &vault)?;
+            live_hub_rust::diag::init(root.join("logs"));
+            let mut settings = store.settings().clone();
+            if follow_live {
+                anyhow::ensure!(player == Player::Mpv, "跟紧直播仅适用于 mpv");
+                settings.playback.buffer_mode = live_hub_rust::core::BufferMode::FollowLive;
+            }
+            let outcome = playback::launch_authenticated(&target, player, &settings, &vault)?;
             let mut output = serde_json::to_value(&outcome)?;
             if with_overlay {
                 let mut command = std::process::Command::new(std::env::current_exe()?);

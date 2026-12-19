@@ -117,6 +117,64 @@ fn response(mut stream: TcpStream) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn warm_launch_does_not_consume_an_extra_resolution_or_let_a_probe_steal_it() {
+    let body = fixture(&[(9, 20, &[0x17, 1, 0, 0, 0, 1]), (8, 25, &[0xaf, 1, 2])]);
+    let (url, worker) = upstream(vec![body.clone()]);
+    let (addr, relay, calls) = start(
+        RelayConfig {
+            prefetch: Some(live_hub_rust::relay::PrefetchMode::Mpv),
+            max_reconnects: 0,
+            idle_timeout: Duration::from_millis(550),
+            ..config()
+        },
+        url,
+    );
+    let start = Instant::now();
+    while calls.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_millis(450) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (bad, _) = response(player(addr, "unrelated"));
+    assert!(bad.starts_with("HTTP/1.1 403"));
+    let (_, received) = response(player(addr, "synthetic-session"));
+    assert_eq!(received, body);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    worker.join().unwrap();
+    relay.join().unwrap().unwrap();
+}
+
+#[test]
+fn warm_connection_does_not_splice_a_truncated_previous_response_into_a_retry() {
+    let mut body = fixture(&[(9, 0, &[0x17, 1, 0, 0, 0, 4])]);
+    body.extend_from_slice(&[9, 0, 1]);
+    let next = fixture(&[(9, 40, &[0x27, 1, 0, 0, 0, 5])]);
+    let (url, up) = upstream(vec![body, next]);
+    let (addr, server, calls) = start(
+        RelayConfig {
+            prefetch: Some(live_hub_rust::relay::PrefetchMode::FollowLive),
+            max_reconnects: 1,
+            ..config()
+        },
+        url,
+    );
+    let (_, got) = response(player(addr, "synthetic-session"));
+    let mut bytes = got.as_slice();
+    assert_eq!(flv::read_header(&mut bytes).unwrap(), HEADER);
+    assert_eq!(
+        flv::read_tag(&mut bytes).unwrap().unwrap().payload().last(),
+        Some(&4)
+    );
+    assert_eq!(
+        flv::read_tag(&mut bytes).unwrap().unwrap().payload().last(),
+        Some(&5)
+    );
+    assert!(bytes.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    up.join().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn potplayer_chunked_response_preserves_flv_and_auth_and_http10() {
     let media = fixture(&[
         (9, 0, &[0x17, 1, 0, 0, 0, 0x22]),

@@ -49,7 +49,36 @@ impl PlayerMetrics {
 }
 
 pub(crate) fn latest_mpv_sample(path: &Path, pid: u32) -> Option<String> {
-    mpv_sample(path, pid).map(|(_, text, _, _)| text)
+    let (_, mut text, _, activity) = mpv_sample(path, pid)?;
+    if let Some(sample) = activity
+        && sample.mode == Mode::Running
+        && let Some(gap) = local_gap(path, pid, sample.generation)
+    {
+        text.push_str(&format!("  ·  本机积压约 {:.1} 秒", gap as f64 / 1000.0));
+    }
+    Some(text)
+}
+
+fn local_gap(path: &Path, pid: u32, generation: u64) -> Option<u32> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lag");
+    let mut line = String::new();
+    File::open(name)
+        .ok()?
+        .take(128)
+        .read_to_string(&mut line)
+        .ok()?;
+    let mut words = line.strip_suffix('\n')?.split_whitespace();
+    let now = Timestamp::now().as_second();
+    if words.next()? != "v1"
+        || !(now - 3..=now).contains(&words.next()?.parse().ok()?)
+        || words.next()?.parse::<u32>().ok()? != pid
+        || words.next()?.parse::<u64>().ok()? != generation
+    {
+        return None;
+    }
+    let ms = words.next()?.parse::<u32>().ok()?;
+    (ms <= 120_000 && words.next().is_none()).then_some(ms)
 }
 
 pub(crate) fn mpv_playback_started(path: &Path, pid: u32) -> bool {

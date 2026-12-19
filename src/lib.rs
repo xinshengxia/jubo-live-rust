@@ -34,4 +34,5 @@ pub mod relay;
 pub mod room_state;
 pub mod search;
 pub mod sessions;
+mod startup;
 pub mod window_policy;

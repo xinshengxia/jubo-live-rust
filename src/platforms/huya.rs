@@ -10,10 +10,66 @@ const HUYA_PROBE_CANDIDATES: usize = 4;
 /// are unreachable, so one relay reconnect cannot stall on dead lines forever.
 const HUYA_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
+// Remember only one verified host for this room. Never keep a signed link,
+// skip validation or move a slower rendition ahead of a chosen quality.
+static LAST_ROUTE: Mutex<Option<(String, Quality, String, Instant)>> = Mutex::new(None);
+
+fn hostname(stream: &ResolvedStream) -> Option<String> {
+    Url::parse(&stream.url).ok()?.host_str().map(str::to_owned)
+}
+
+fn prefer_verified(
+    target: &Target,
+    candidates: &mut [ResolvedStream],
+    previous: Option<&(String, Quality, String, Instant)>,
+) {
+    if let Some((room, quality, host, at)) = previous
+        && room == &target.room
+        && quality == &target.quality
+        && at.elapsed() < Duration::from_secs(90)
+        && let Some(index) = candidates
+            .iter()
+            .take(HUYA_PROBE_CANDIDATES)
+            .position(|line| hostname(line).as_deref() == Some(host))
+    {
+        candidates[..=index].rotate_right(1);
+    }
+}
+
+#[test]
+fn preferred_route_only_reorders_current_candidates_for_same_quality() {
+    let target = Target::parse("huya:example").unwrap();
+    let preferred = (
+        "example".into(),
+        Quality::Best,
+        "b.example.test".into(),
+        Instant::now(),
+    );
+    let mut lines = ["a", "b", "c"].map(|name| ResolvedStream {
+        url: format!("https://{name}.example.test/live.flv"),
+        headers: Default::default(),
+        title: String::new(),
+    });
+    let original = lines.clone();
+    let mut low = target.clone();
+    low.quality = Quality::Low;
+    prefer_verified(&low, &mut lines, Some(&preferred));
+    assert_eq!(lines, original);
+    prefer_verified(&target, &mut lines, Some(&preferred));
+    assert_eq!(
+        lines,
+        [
+            original[1].clone(),
+            original[0].clone(),
+            original[2].clone()
+        ]
+    );
+}
+
 pub(super) fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHints)> {
     let url = Url::parse(&format!("https://www.huya.com/{}", target.room))?;
     let page = get(url, "https://www.huya.com/", None)?;
-    let (candidates, hints) = match parse_huya_candidates_with_hints(
+    let (mut candidates, hints) = match parse_huya_candidates_with_hints(
         &page,
         &target.quality,
         epoch_millis(),
@@ -33,6 +89,14 @@ pub(super) fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHin
     // validated media request. This mirrors the legacy launcher's candidate
     // probing: one broken CDN no longer makes the room unplayable, and every
     // rejected line leaves a redacted host and reason for diagnostics.
+    prefer_verified(
+        target,
+        &mut candidates,
+        LAST_ROUTE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref(),
+    );
     let mut failures: Vec<String> = Vec::new();
     let mut chosen: Option<ResolvedStream> = None;
     let probe_deadline = Instant::now() + HUYA_PROBE_DEADLINE;
@@ -44,6 +108,10 @@ pub(super) fn resolve_huya(target: &Target) -> Result<(ResolvedStream, StreamHin
         let budget = probe_deadline.saturating_duration_since(Instant::now());
         match crate::relay::probe_media_stream_with_timeout(candidate, budget) {
             Ok(()) => {
+                if let Some(host) = hostname(candidate) {
+                    *LAST_ROUTE.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((target.room.clone(), target.quality, host, Instant::now()));
+                }
                 chosen = Some(candidate.clone());
                 break;
             }

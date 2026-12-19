@@ -8,7 +8,7 @@ pub(super) fn resolve_douyin(
     // room verification (shell retry, request gate, cooldown, route failover),
     // but it always reads a fresh page: a cached page could carry a stale media
     // URL, and a fresh media address is the whole point of a new resolve.
-    let page = douyin_room_page_fresh(&target.room, cookie)?;
+    let page = douyin_playback_page_with(&HTTP_DOUYIN_PAGE_TRANSPORT, &target.room, cookie)?;
     parse_douyin_page_with_hints(&page, &target.quality)
 }
 

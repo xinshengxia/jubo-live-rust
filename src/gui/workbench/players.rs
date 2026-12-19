@@ -648,21 +648,30 @@ impl Launcher {
                         }
                     }
                     1 => {
-                        let mut value =
-                            usize::from(self.playback_draft.buffer_mode == BufferMode::Stable);
+                        let mut value = if self.launch_buffer == Some(BufferMode::FollowLive) {
+                            BufferMode::FollowLive.index()
+                        } else {
+                            self.playback_draft.buffer_mode.index()
+                        };
                         if dropdown(
                             ui,
                             rect,
                             "players-buffer",
                             &mut value,
-                            &["延迟更低", "播放更稳定"],
+                            &BufferMode::ALL.map(BufferMode::label),
                             pal,
                         )
+                        .on_hover_text(BufferMode::HELP)
                         .changed()
                         {
-                            self.playback_draft.buffer_mode =
-                                [BufferMode::LowLatency, BufferMode::Stable][value];
-                            self.launch_buffer = None;
+                            // The experimental mode is a launch override. An
+                            // older rollback build can still read the profile.
+                            if BufferMode::ALL[value] == BufferMode::FollowLive {
+                                self.launch_buffer = Some(BufferMode::FollowLive);
+                            } else {
+                                self.playback_draft.buffer_mode = BufferMode::ALL[value];
+                                self.launch_buffer = None;
+                            }
                         }
                     }
                     2 => {

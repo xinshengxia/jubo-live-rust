@@ -1,5 +1,11 @@
 # 验证范围
 
+## 1.1.20
+
+[本版说明](release-notes-1.1.20.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
+
+离线回归覆盖并行标题查询、首次媒体连接、无效或截断的 FLV、关键帧筛选和配置变化。用 Lua 夹具检查暂停、回看、手动调速、时钟切换和缓存不足。实播起播测试分别观察 mpv 首次呈现反馈与 PotPlayer 首次播放活动。长时稳定性使用本地合成音视频、真实播放器和断流注入，不能据此推断各平台连续在线的表现。未测直播现场至屏幕的总延迟或倍速听感。
+
 ## 1.1.19
 
 [本版说明](release-notes-1.1.19.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

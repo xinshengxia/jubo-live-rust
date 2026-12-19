@@ -37,10 +37,7 @@ impl Launcher {
                     session.target,
                     player,
                     quality_label(session.target.quality),
-                    match buffer {
-                        BufferMode::LowLatency => "延迟更低",
-                        BufferMode::Stable => "播放更稳定",
-                    },
+                    buffer.label(),
                     session.room_state.label(),
                     session
                         .started_at

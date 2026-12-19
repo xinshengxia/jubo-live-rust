@@ -29,6 +29,7 @@ use url::Url;
 
 #[path = "potplayer_reload.rs"]
 pub mod potplayer_reload;
+mod title_lookup;
 
 /// Upper bound for the relay's one-line READY handshake.
 const RELAY_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,10 +114,20 @@ pub enum PlaybackEvent {
 
 pub type PlaybackObserver = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEdge {
+    pub connection: u64,
+    pub attempt: u64,
+    pub epoch: u64,
+    pub pts_ms: u32,
+}
+
 /// A bounded, public-safe view of relay counters. Never carries the private
 /// loopback URL, its session token, platform headers or upstream media URL.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_edge: Option<VideoEdge>,
     pub active_streams: usize,
     pub total_streams: u64,
     pub reconnects: u64,
@@ -197,6 +208,23 @@ impl RelayTelemetry {
     pub fn from_statistics(statistics: &crate::relay::RelayStatistics) -> Self {
         use crate::relay::RelayConnectionState as State;
         let selected = Self::selected(statistics);
+        let video_edge = selected
+            .filter(|c| {
+                statistics.active_streams == 1
+                    && c.state == State::Streaming
+                    && !c.timeline_exhausted
+                    && c.flow.video_age_ms.is_some_and(|ms| ms <= 700)
+                    && c.flow.write_age_ms.is_some_and(|ms| ms <= 700)
+                    && c.flow.writing_ms.is_none_or(|ms| ms < 250)
+            })
+            .and_then(|c| {
+                Some(VideoEdge {
+                    connection: c.id,
+                    attempt: c.upstream_attempts,
+                    epoch: c.flow.video_epoch,
+                    pts_ms: c.flow.video_pts_ms?,
+                })
+            });
         let state = selected
             .map(|connection| match connection.state {
                 State::Connecting => "connecting",
@@ -216,6 +244,7 @@ impl RelayTelemetry {
             .filter(|state| matches!(*state, "offline" | "replay_unavailable" | "verification"))
             .map(str::to_owned);
         Self {
+            video_edge,
             active_streams: statistics.active_streams,
             total_streams: statistics.total_streams,
             reconnects: statistics.reconnects,
@@ -271,6 +300,7 @@ impl RelayTelemetry {
 
 #[derive(Default)]
 struct ControlState {
+    startup: crate::startup::Trace,
     metrics: Mutex<crate::player_metrics::PlayerMetrics>,
     // Starting -> Running or Cancelled. Cancellation cannot cross the atomic
     // transition to Running and accidentally stop an already playing session.
@@ -282,6 +312,36 @@ struct ControlState {
 pub struct PlaybackControl(Arc<ControlState>);
 
 impl PlaybackControl {
+    pub(crate) fn jump_live(&self, pid: u32) -> Result<()> {
+        ensure!(self.is_running() && !self.is_stop_requested(), "本场已结束");
+        let path = self
+            .0
+            .metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state_file
+            .clone()
+            .context("当前播放器不支持追到直播")?;
+        let sample = crate::player_metrics::activity(Player::Mpv, Some(&path), pid)
+            .context("播放器正在准备，请稍后再试")?;
+        ensure!(
+            sample.mode == crate::playback_health::Mode::Running && sample.generation > 0,
+            "请先恢复正常播放，再追到直播"
+        );
+        let mut request = path.as_os_str().to_os_string();
+        request.push(".jump");
+        write_hint(
+            Path::new(&request),
+            &format!(
+                "v1 {} {} {}\n",
+                jiff::Timestamp::now().as_second(),
+                pid,
+                sample.generation
+            ),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn player_metrics(&self, pid: u32, force: bool, player: Player) -> String {
         self.0
             .metrics
@@ -718,7 +778,7 @@ pub fn plan_with_preferences(
                 args.push(format!("--config-dir={}", directory.display()).into());
             }
             match preferences.buffer_mode {
-                BufferMode::LowLatency => args.extend(
+                BufferMode::LowLatency | BufferMode::FollowLive => args.extend(
                     ["--cache-secs=3", "--demuxer-readahead-secs=2"]
                         .iter()
                         .map(OsString::from),
@@ -1111,6 +1171,7 @@ fn await_relay_ready_controlled(
 
 fn start_relay_controlled(
     target: &Target,
+    player: Player,
     settings: &Settings,
     initial: &ResolvedStream,
     credential_root: Option<&Path>,
@@ -1127,6 +1188,20 @@ fn start_relay_controlled(
         initial,
         credential_root,
     )?;
+    control.0.startup.attach(&mut relay);
+    relay.env(
+        "LIVE_HUB_PREFETCH",
+        match player {
+            Player::PotPlayer => "potplayer",
+            Player::Mpv
+                if follow_live(&settings.playback)
+                    && matches!(target.platform, Platform::Bili | Platform::Douyu) =>
+            {
+                "edge"
+            }
+            Player::Mpv => "mpv",
+        },
+    );
     let child = relay.spawn().context("无法启动 Rust 中转进程")?;
     await_relay_ready_controlled(child, &token, RELAY_READY_TIMEOUT, control)
 }
@@ -1183,12 +1258,11 @@ fn supervise_controlled(
                     }
                     let mut sample = None;
                     if let Some(stats) = statistics {
-                        notify(
-                            &observer,
-                            PlaybackEvent::RelayStatistics {
-                                telemetry: RelayTelemetry::from_statistics(&stats),
-                            },
-                        );
+                        let mut telemetry = RelayTelemetry::from_statistics(&stats);
+                        if requested.elapsed() > Duration::from_millis(500) {
+                            telemetry.video_edge = None;
+                        }
+                        notify(&observer, PlaybackEvent::RelayStatistics { telemetry });
                         // Concurrent probe connections cannot identify the player's input.
                         if stats.active_streams <= 1
                             && let Some(connection) = RelayTelemetry::selected(&stats)
@@ -1244,6 +1318,7 @@ fn supervise_controlled(
             };
             if playing {
                 playback_reported = true;
+                control.0.startup.mark("playing_confirmed");
                 notify(
                     &observer,
                     PlaybackEvent::Playing {
@@ -1782,6 +1857,25 @@ impl SessionHints {
         } else {
             false
         };
+        // Sample the already mapped video PTS on the existing telemetry
+        // cadence. A simultaneous probe cannot identify the playing stream.
+        let mut edge = self.0.paths.state.as_os_str().to_os_string();
+        edge.push(".edge");
+        if let Some(v) = telemetry.video_edge.filter(|_| progress) {
+            let _ = write_hint(
+                Path::new(&edge),
+                &format!(
+                    "v1 {} {} {} {} {}\n",
+                    jiff::Timestamp::now().as_millisecond(),
+                    v.connection,
+                    v.attempt,
+                    v.epoch,
+                    v.pts_ms
+                ),
+            );
+        } else {
+            let _ = fs::remove_file(edge);
+        }
         if progress {
             let resumed = {
                 self.0
@@ -1906,6 +2000,9 @@ impl SessionHints {
     }
 
     fn relay_unavailable(&self) {
+        let mut edge = self.0.paths.state.as_os_str().to_os_string();
+        edge.push(".edge");
+        let _ = fs::remove_file(edge);
         let mut previous = self
             .0
             .last_relay_hint
@@ -2020,8 +2117,39 @@ fn default_wait_for_live() -> bool {
     true
 }
 
+fn track_presentation(path: &Path, pid: u32, trace: crate::startup::Trace) {
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(".startup");
+    while !trace.expired() && path.exists() {
+        if let Ok(file) = fs::File::open(&marker) {
+            let mut line = String::new();
+            if file.take(128).read_to_string(&mut line).is_ok() && line.ends_with('\n') {
+                let mut words = line.split_whitespace();
+                if words.next() == Some("v1")
+                    && words.next().and_then(|s| s.parse().ok()) == Some(pid)
+                {
+                    let mut values = words.map(str::parse::<u64>);
+                    if let (Some(Ok(loaded)), Some(Ok(playing)), Some(Ok(shown)), None) =
+                        (values.next(), values.next(), values.next(), values.next())
+                        && loaded <= playing
+                        && playing <= shown
+                        && shown < 46_000
+                    {
+                        trace.measure("mpv_loaded_since_script", loaded);
+                        trace.measure("mpv_playing_since_script", playing);
+                        trace.measure("mpv_presentation", shown);
+                    }
+                }
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 impl HintFollower {
     fn follow(self) -> Result<()> {
+        let timing = crate::startup::Trace::inherit();
         self.target.validate()?;
         let player = crate::relay::WatchedProcess::open(self.player_pid)?;
         // The launcher writes all hints while it is alive. Wait on its exact
@@ -2041,6 +2169,15 @@ impl HintFollower {
         // A late start can therefore never attach to a reused PID.
         std::io::stdout().lock().write_all(b"READY\n")?;
         std::io::stdout().flush()?;
+        if let Some(trace) = timing {
+            let path = paths.state.clone();
+            let pid = self.player_pid;
+            let _ = thread::Builder::new()
+                .name("mpv-first-frame".into())
+                .spawn(move || {
+                    track_presentation(&path, pid, trace);
+                });
+        }
         while owner.is_running() && player.is_running() {
             thread::sleep(ROOM_STATE_STOP_CHECK);
         }
@@ -2080,9 +2217,15 @@ impl HintFollower {
         }
         while player.is_running() {
             if let Some(url) = &self.relay {
+                let requested = Instant::now();
                 match crate::relay::query_statistics(url) {
-                    Ok(stats) => hints
-                        .observe_relay(&RelayTelemetry::from_statistics(&stats), Instant::now()),
+                    Ok(stats) => {
+                        let mut telemetry = RelayTelemetry::from_statistics(&stats);
+                        if requested.elapsed() > Duration::from_millis(500) {
+                            telemetry.video_edge = None;
+                        }
+                        hints.observe_relay(&telemetry, Instant::now());
+                    }
                     Err(_) => hints.relay_unavailable(),
                 }
             }
@@ -2103,6 +2246,7 @@ impl HintFollower {
         watch: &RoomWatch,
         player_pid: u32,
         relay: Option<String>,
+        trace: &crate::startup::Trace,
     ) -> Result<()> {
         let name = hints
             .paths()
@@ -2121,7 +2265,9 @@ impl HintFollower {
             vault: watch.vault.as_ref().map(|v| v.root().to_owned()),
         };
         let bytes = serde_json::to_vec(&request)?;
-        let mut child = command(&std::env::current_exe()?)
+        let mut helper = command(&std::env::current_exe()?);
+        trace.attach(&mut helper);
+        let mut child = helper
             .arg("mpv-helper")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2388,6 +2534,17 @@ fn compose_potplayer_title(base: &str, bitrate_kbps: Option<u32>) -> String {
     }
 }
 
+fn follow_live(preferences: &PlaybackPreferences) -> bool {
+    preferences.buffer_mode == BufferMode::FollowLive
+        && !preferences.mpv_extra_args.iter().any(|arg| {
+            let name = arg.split('=').next().unwrap_or("");
+            matches!(
+                name,
+                "--speed" | "--start" | "--pause" | "--no-audio-pitch-correction"
+            ) || arg == "--audio-pitch-correction=no"
+        })
+}
+
 fn launch_resolved_controlled<F, B>(
     target: &Target,
     player: Player,
@@ -2412,6 +2569,7 @@ where
     let mut playable = if relayed {
         notify(&observer, PlaybackEvent::WaitingRelay);
         let (child, mut url) = start_relay(resolved)?;
+        control.0.startup.mark("relay_ready");
         if player == Player::PotPlayer {
             url.push_str("&player=potplayer");
         }
@@ -2471,9 +2629,24 @@ where
             })
             .map(|hints| {
                 hints.apply_to(&mut plan, &scripts.title, scripts.resync.as_deref());
+                if relayed && scripts.resync.is_some() {
+                    let mode = if follow_live(preferences) {
+                        "follow"
+                    } else {
+                        "manual"
+                    };
+                    plan.arguments.insert(
+                        0,
+                        format!("--script-opts-append=live_resync_edge={mode}").into(),
+                    );
+                }
                 let metrics = scripts.title.with_file_name("session-metrics.lua");
                 if let Some(path) = mpv_option_path(&metrics) {
                     plan.arguments.insert(0, format!("--script={path}").into());
+                    if crate::diag::is_initialized() {
+                        plan.arguments
+                            .insert(0, "--script-opts-append=live_title_timing=yes".into());
+                    }
                     control
                         .0
                         .metrics
@@ -2525,6 +2698,7 @@ where
         }
     };
     let player_pid = player_child.id();
+    control.0.startup.mark("player_spawned");
     #[cfg(windows)]
     if player == Player::Mpv
         && let Some(hints) = &title_hints
@@ -2561,6 +2735,7 @@ where
         && let Err(error) = potplayer_reload::start(
             &player_child,
             (preferences.pot_resume && relay.is_some()).then_some(playable.url.as_str()),
+            &control.0.startup,
         )
     {
         crate::diag::log(
@@ -2573,7 +2748,13 @@ where
     let telemetry_url = relay.is_some().then(|| playable.url.clone());
     if let (Some(hints), Some(watch)) = (&title_hints, &room_watch)
         && (telemetry_url.is_some() || watch.monitor)
-        && let Err(error) = HintFollower::start(hints, watch, player_pid, telemetry_url.clone())
+        && let Err(error) = HintFollower::start(
+            hints,
+            watch,
+            player_pid,
+            telemetry_url.clone(),
+            &control.0.startup,
+        )
     {
         crate::diag::log(
             "playback",
@@ -2711,6 +2892,10 @@ pub fn launch_controlled(
     observer: PlaybackObserver,
 ) -> Result<LaunchOutcome> {
     notify(&observer, PlaybackEvent::CheckingPlayer);
+    control.0.startup.mark(match player {
+        Player::Mpv => "launch_mpv",
+        Player::PotPlayer => "launch_potplayer",
+    });
     control.check_start()?;
     target.validate()?;
     let executable = find_player(player, settings)?;
@@ -2756,7 +2941,25 @@ pub fn launch_controlled(
     let observed: Arc<Mutex<Option<RoomObservation>>> = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     let forwarding = observer.clone();
+    let auto_title = player == Player::PotPlayer
+        && !settings
+            .playback
+            .potplayer_extra_args
+            .iter()
+            .any(|v| v.to_ascii_lowercase().starts_with("/title="));
+    let pending = Arc::new(Mutex::new(None));
+    let pending_worker = pending.clone();
+    let title_target = target.clone();
+    let title_vault = vault.cloned();
+    let timing = control.clone();
     let capturing: PlaybackObserver = Arc::new(move |event: PlaybackEvent| {
+        if matches!(event, PlaybackEvent::Resolving) {
+            timing.0.startup.attempt();
+            if auto_title && title_target.platform != Platform::Huya {
+                *pending_worker.lock().unwrap_or_else(|e| e.into_inner()) =
+                    title_lookup::Pending::start(&title_target, title_vault.as_ref());
+            }
+        }
         if let PlaybackEvent::RoomObserved { state, title, note } = &event {
             *capture.lock().unwrap_or_else(|error| error.into_inner()) = Some(RoomObservation {
                 state: *state,
@@ -2774,29 +2977,29 @@ pub fn launch_controlled(
         room,
         Duration::from_secs(20),
     )?;
-    if player == Player::PotPlayer
-        && !settings
-            .playback
-            .potplayer_extra_args
-            .iter()
-            .any(|v| v.to_ascii_lowercase().starts_with("/title="))
-    {
-        // room_init commonly contains only IDs. Unlike mpv, PotPlayer cannot
-        // pick up a later Lua title hint. Read metadata once, never a second stream.
-        let extra = if target.platform != Platform::Douyin
+    control.0.startup.mark("resolved");
+    let mut late_title = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if auto_title {
+        let start = Instant::now();
+        // Huya normally supplies both names in the signed candidate page.
+        // Avoid loading an alias page twice for an unnecessary decoration.
+        if target.platform == Platform::Huya
             && (stream_hints.anchor.is_none() || stream_hints.room_title.is_none())
         {
-            let target = target.clone();
-            let vault = vault.cloned();
-            cancellable_request(control, move || {
-                Ok(platforms::playback_title_hints(&target, vault.as_ref()))
-            })
-            .unwrap_or_default()
-        } else {
-            platforms::StreamHints::default()
-        };
+            late_title = title_lookup::Pending::start(target, vault);
+        }
+        let extra = title_lookup::Pending::finish(
+            &mut late_title,
+            &stream_hints,
+            settings.playback.favorite_title.as_deref(),
+            control,
+        )?;
         control.check_start()?;
         resolved.title = potplayer_base_title(&resolved.title, &stream_hints, &extra);
+        control
+            .0
+            .startup
+            .measure("title_ready", start.elapsed().as_millis() as u64);
     }
     let initial_room = observed
         .lock()
@@ -2810,7 +3013,7 @@ pub fn launch_controlled(
         monitor: settings.playback.monitor_room_state,
     });
     let credential_root = vault.map(|vault| vault.root().to_owned());
-    launch_resolved_controlled(
+    let outcome = launch_resolved_controlled(
         target,
         player,
         executable,
@@ -2821,6 +3024,7 @@ pub fn launch_controlled(
         move |initial| {
             start_relay_controlled(
                 target,
+                player,
                 settings,
                 initial,
                 credential_root.as_deref(),
@@ -2830,8 +3034,12 @@ pub fn launch_controlled(
         crate::relay::register_player,
         &settings.playback,
         control,
-        observer,
-    )
+        observer.clone(),
+    )?;
+    if let Some(late) = late_title {
+        late.publish_late(stream_hints, resolved.title, control.clone(), observer);
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -2960,6 +3168,26 @@ mod tests {
                 headers: Default::default(),
             };
             assert!(plan(Player::Mpv, "mpv.exe".into(), &stream).is_err());
+        }
+    }
+
+    #[test]
+    fn following_is_opt_in_and_never_overrides_manual_player_controls() {
+        let mut prefs = PlaybackPreferences::default();
+        assert!(!follow_live(&prefs));
+        prefs.buffer_mode = BufferMode::Stable;
+        assert!(!follow_live(&prefs));
+        prefs.buffer_mode = BufferMode::FollowLive;
+        assert!(follow_live(&prefs));
+        for flag in [
+            "--speed=1.25",
+            "--pause",
+            "--start=0",
+            "--no-audio-pitch-correction",
+            "--audio-pitch-correction=no",
+        ] {
+            prefs.mpv_extra_args = vec![flag.to_owned()];
+            assert!(!follow_live(&prefs), "{flag}");
         }
     }
 

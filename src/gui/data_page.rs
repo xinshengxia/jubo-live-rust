@@ -401,10 +401,7 @@ pub fn config_rows(settings: &Settings) -> Vec<Vec<String>> {
         vec!["yt-dlp 程序路径".into(), path_or(&settings.yt_dlp)],
         vec![
             "缓冲模式".into(),
-            match settings.playback.buffer_mode {
-                BufferMode::LowLatency => "延迟更低".into(),
-                BufferMode::Stable => "播放更稳定".into(),
-            },
+            settings.playback.buffer_mode.label().into(),
         ],
         vec![
             "画质增强".into(),

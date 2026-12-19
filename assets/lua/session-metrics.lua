@@ -5,6 +5,27 @@ local state = (mp.get_property_native("options/script-opts") or {}).live_title_s
 if not state or state == "" then return end
 local pid = mp.get_property_number("pid")
 if not pid then return end
+-- A one-shot, session-local marker. VO feedback is not a measurement of
+-- physical screen output. Stop polling even if this is an audio-only stream.
+if (mp.get_property_native("options/script-opts") or {}).live_title_timing == "yes" then
+    local boot = mp.get_time()
+    local file_ms, playing_ms, timer
+    local function elapsed() return math.floor((mp.get_time() - boot) * 1000 + 0.5) end
+    mp.register_event("file-loaded", function() file_ms = file_ms or elapsed() end)
+    mp.register_event("playback-restart", function() playing_ms = playing_ms or elapsed() end)
+    timer = mp.add_periodic_timer(0.02, function()
+        if elapsed() > 45000 then timer:kill(); return end
+        if not playing_ms or not mp.get_property_number("time-pos") or
+                not mp.get_property_native("vo-configured") or
+                not mp.get_property_number("vo-presentation-delay") then return end
+        local f = io.open(state .. ".startup", "wb")
+        if f then
+            f:write(string.format("v1 %d %d %d %d\n", pid, file_ms or 0, playing_ms, elapsed()))
+            f:close()
+            timer:kill()
+        end
+    end)
+end
 local loaded = false
 local started = false
 local generation = 0

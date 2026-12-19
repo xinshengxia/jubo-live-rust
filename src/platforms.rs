@@ -1758,6 +1758,7 @@ const DOUYIN_ROOM_CACHE_CAPACITY: usize = 32;
 #[derive(Debug, Clone)]
 struct DouyinRoomCacheEntry {
     page: String,
+    completed: Instant,
     cached_at_ms: u64,
     credential: u64,
 }
@@ -1818,6 +1819,7 @@ fn douyin_store_page(room: &str, page: &str, credential: u64, now_ms: u64) {
         room.to_owned(),
         DouyinRoomCacheEntry {
             page: page.to_owned(),
+            completed: Instant::now(),
             cached_at_ms: now_ms,
             credential,
         },
@@ -1997,8 +1999,37 @@ fn douyin_read_routes(
     None
 }
 
-/// Playback resolution: never reuse a cached page, because the media URL must be
-/// the one the platform returns right now.
+/// A new playback never consumes a page completed before its request. If a
+/// same-room lookup is already running, only join its fresh result for the
+/// same credentials. Sequential refreshes still go to the platform.
+fn douyin_playback_page_with(
+    transport: &dyn DouyinPageTransport,
+    room: &str,
+    cookie: Option<&str>,
+) -> Result<String> {
+    let since = Instant::now();
+    let identity = douyin_credential_fingerprint(cookie);
+    let lock = douyin_room_lock(room);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(page) = DOUYIN_ROOM_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(key, entry)| {
+            key == room
+                && entry.credential == identity
+                && entry.completed > since
+                && entry.completed.elapsed() < Duration::from_secs(1)
+        })
+        .map(|(_, entry)| entry.page.clone())
+    {
+        return Ok(page);
+    }
+    let page = douyin_room_page_fresh_with(transport, room, cookie)?;
+    douyin_store_page(room, &page, identity, epoch_millis());
+    Ok(page)
+}
+
 fn douyin_room_page_fresh(room: &str, cookie: Option<&str>) -> Result<String> {
     douyin_room_page_fresh_with(&HTTP_DOUYIN_PAGE_TRANSPORT, room, cookie)
 }

@@ -18,6 +18,10 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod keyframe;
+mod prefetch;
+pub use prefetch::PrefetchMode;
+
 pub trait StreamResolver: Send + Sync {
     /// Implementations must bound their own network operations.
     fn resolve(&self) -> Result<ResolvedStream>;
@@ -62,6 +66,8 @@ pub struct RelayConfig {
     /// The registered process handle lives in the relay, independently of the GUI.
     pub require_player_registration: bool,
     pub player_registration_timeout: Duration,
+    /// Explicit opt-in from a launcher with a freshly resolved initial stream.
+    pub prefetch: Option<PrefetchMode>,
     /// Component log directory for the bounded, redacted relay diagnostics.
     /// Tests pass an explicit tempdir; the launcher initialises the global diag
     /// directory in the relay child process, so None then falls back to diag::log.
@@ -87,6 +93,7 @@ impl Default for RelayConfig {
             allow_loopback_fixture: false,
             require_player_registration: false,
             player_registration_timeout: Duration::from_secs(15),
+            prefetch: None,
             log_dir: None,
         }
     }
@@ -232,6 +239,11 @@ pub struct PolicyRejectDiagnostics {
 #[serde(default)]
 pub struct FlowTiming {
     pub video_tags: u64,
+    /// Latest accepted AVC presentation timestamp on the outgoing FLV clock.
+    pub video_pts_ms: Option<u32>,
+    pub video_epoch: u64,
+    pub first_keyframe_ms: Option<u64>,
+    pub first_media_write_ms: Option<u64>,
     pub video_age_ms: Option<u64>,
     pub write_age_ms: Option<u64>,
     pub writing_ms: Option<u64>,
@@ -409,6 +421,8 @@ fn snapshot_with_timing(store: &Mutex<RelayStatistics>) -> RelayStatistics {
 
 struct StreamStatistics {
     chunked: bool,
+    opened: Instant,
+    trace: Option<Arc<crate::startup::Trace>>,
     store: Arc<Mutex<RelayStatistics>>,
     id: u64,
     log_dir: Option<PathBuf>,
@@ -468,6 +482,8 @@ impl StreamStatistics {
             id,
             log_dir,
             chunked: false,
+            opened: Instant::now(),
+            trace: None,
         };
         statistics.log(diag::Level::Info, format!("connection #{id} opened"));
         statistics
@@ -503,6 +519,7 @@ impl StreamStatistics {
             }
             record.state = RelayConnectionState::Connecting;
             record.waiting_state = None;
+            record.flow.video_pts_ms = None;
         });
         if reconnect {
             self.log(
@@ -512,11 +529,26 @@ impl StreamStatistics {
         }
     }
 
-    fn video_arrived(&self, now: Instant) {
+    fn video_arrived(&self, now: Instant, pts: Option<u32>, epoch: u64, keyframe: bool) {
+        let mut first = None;
         self.update(|_, r| {
             r.flow.video_at = Some(now);
             r.flow.video_tags = r.flow.video_tags.saturating_add(1);
+            r.flow.video_pts_ms = match (r.flow.video_pts_ms, pts) {
+                (Some(last), Some(current)) if r.flow.video_epoch == epoch => {
+                    Some(last.max(current))
+                }
+                _ => pts,
+            };
+            r.flow.video_epoch = epoch;
+            if keyframe && r.flow.first_keyframe_ms.is_none() {
+                first = Some(now.saturating_duration_since(self.opened).as_millis() as u64);
+                r.flow.first_keyframe_ms = first;
+            }
         });
+        if let (Some(trace), Some(ms)) = (&self.trace, first) {
+            trace.measure("first_avc_keyframe", ms);
+        }
     }
 
     fn write_to_player(&self, writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -553,16 +585,24 @@ impl StreamStatistics {
     }
 
     fn forwarded_batch(&self, bytes: usize, media_tags: u64) {
+        let mut first = None;
         self.update(|stats, record| {
             record.flow.end_write(Instant::now(), true);
             stats.forwarded_bytes = stats.forwarded_bytes.saturating_add(bytes as u64);
             record.forwarded_bytes = record.forwarded_bytes.saturating_add(bytes as u64);
             if media_tags > 0 {
+                if record.flow.first_media_write_ms.is_none() {
+                    first = Some(self.opened.elapsed().as_millis() as u64);
+                    record.flow.first_media_write_ms = first;
+                }
                 stats.forwarded_tags = stats.forwarded_tags.saturating_add(media_tags);
                 record.forwarded_tags = record.forwarded_tags.saturating_add(media_tags);
                 record.state = RelayConnectionState::Streaming;
             }
         });
+        if let (Some(trace), Some(ms)) = (&self.trace, first) {
+            trace.measure("first_media_write", ms);
+        }
     }
 
     fn stable(&self) {
@@ -1001,11 +1041,16 @@ impl RelayServer {
     }
 
     pub fn run(self) -> Result<()> {
+        let warmup = prefetch::Warmup::start(&self.config, self.resolver.clone());
+        let mut expired = false;
         let active = Arc::new(AtomicUsize::new(0));
         let resolver_workers = Arc::new(AtomicUsize::new(0));
         let confirmed_offline = Arc::new(AtomicBool::new(false));
         let last_client = Arc::new(Mutex::new(Instant::now()));
         loop {
+            if !expired {
+                expired = warmup.expire();
+            }
             if self.player_lifetime.should_exit() {
                 relay_log(
                     self.config.log_dir.as_deref(),
@@ -1044,6 +1089,7 @@ impl RelayServer {
                     let player_lifetime = Arc::clone(&self.player_lifetime);
                     let statistics = Arc::clone(&self.statistics);
                     let confirmed_offline = Arc::clone(&confirmed_offline);
+                    let warmup = warmup.clone();
                     thread::Builder::new()
                         .name("flv-relay-client".into())
                         .spawn(move || {
@@ -1057,6 +1103,7 @@ impl RelayServer {
                                 statistics,
                                 &confirmed_offline,
                                 &resolver_workers,
+                                &warmup,
                             ) {
                                 relay_log(
                                     config.log_dir.as_deref(),
@@ -2290,6 +2337,7 @@ fn pump(
     statistics: Arc<Mutex<RelayStatistics>>,
     confirmed_offline: &AtomicBool,
     resolver_workers: &Arc<AtomicUsize>,
+    warmup: &Arc<prefetch::Warmup>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(config.write_timeout))?;
@@ -2371,6 +2419,10 @@ fn pump(
         return Ok(());
     }
     let mut statistics = StreamStatistics::begin(statistics, config.log_dir.clone());
+    statistics.trace = warmup.trace.clone();
+    if let Some(trace) = &statistics.trace {
+        trace.mark("media_request");
+    }
     // Some PotPlayer builds stop consuming an unframed, open-ended HTTP
     // response at a 4 GiB boundary. Keep legacy framing for all other clients.
     statistics.chunked = request
@@ -2399,6 +2451,7 @@ fn pump(
         confirmed_offline,
         resolver_workers,
         &statistics,
+        warmup,
     );
     if result.is_ok() && statistics.chunked && !client_gone(stream) {
         stream.write_all(b"0\r\n\r\n")?;
@@ -2413,7 +2466,9 @@ fn pump_response(
     confirmed_offline: &AtomicBool,
     resolver_workers: &Arc<AtomicUsize>,
     statistics: &StreamStatistics,
+    warmup: &Arc<prefetch::Warmup>,
 ) -> Result<()> {
+    let mut initial = true;
     let mut timeline = ReconnectTimeline::default();
     let mut header_sent = false;
     let mut reconnect = false;
@@ -2458,8 +2513,13 @@ fn pump_response(
         reconnect = true;
         let mut progress = MediaProgress::default();
         let segment_failure = 'segment: {
+            let mut prepared = None;
+            let first = std::mem::take(&mut initial);
             let attempt = if confirmed_offline.load(Ordering::Acquire) {
                 ResolveAttempt::Failed(ResolveUnavailable("offline").into())
+            } else if first && let Some(warm) = warmup.take(stream, statistics) {
+                prepared = Some(warm.body);
+                ResolveAttempt::Resolved(warm.stream)
             } else {
                 resolve_while_player_connected(Arc::clone(resolver), stream, resolver_workers)
             };
@@ -2522,7 +2582,10 @@ fn pump_response(
                 );
                 return Ok(());
             }
-            let response = match open_upstream(&resolved, config) {
+            let response = match prepared.unwrap_or_else(|| {
+                open_upstream(&resolved, config)
+                    .map(|response| Box::new(response) as prefetch::Body)
+            }) {
                 Ok(response) => response,
                 Err(error) if error.downcast_ref::<UpstreamPolicy>().is_some() => {
                     resolver.discard_failed_stream(&resolved);
@@ -2620,11 +2683,19 @@ fn pump_response(
                     }
                 };
                 let arrival = Instant::now();
-                if tag.kind() == 9 && !tag.is_codec_header() {
-                    statistics.video_arrived(arrival);
-                }
+                let video = tag.kind() == 9 && !tag.is_codec_header();
                 let raw_timestamp = tag.timestamp();
-                if timeline.accept(&mut tag) {
+                let accepted = timeline.accept(&mut tag);
+                if video {
+                    let pts = accepted.then(|| keyframe::video_pts(&tag)).flatten();
+                    statistics.video_arrived(
+                        arrival,
+                        pts,
+                        timeline.epochs(),
+                        pts.is_some() && tag.payload().first() == Some(&0x17),
+                    );
+                }
+                if accepted {
                     if timeline.jumps() != reported_jumps {
                         reported_jumps = timeline.jumps();
                         statistics.timeline_jump(timeline.last_jump_ms());
@@ -2761,6 +2832,38 @@ mod tests {
     }
 
     #[test]
+    fn edge_hint_requires_fresh_unambiguous_video_and_tracks_epochs() {
+        use crate::playback::RelayTelemetry;
+        let store = Arc::new(Mutex::new(RelayStatistics::default()));
+        let stats = StreamStatistics::begin(store.clone(), None);
+        let edge = || RelayTelemetry::from_statistics(&snapshot_with_timing(&store)).video_edge;
+        stats.attempt(false);
+        stats.forwarded(100, true);
+        assert!(edge().is_none());
+        stats.video_arrived(Instant::now(), Some(9100), 0, true);
+        stats.video_arrived(Instant::now(), Some(9010), 0, false);
+        assert_eq!(edge().unwrap().pts_ms, 9100);
+        let other = StreamStatistics::begin(store.clone(), None);
+        assert!(edge().is_none());
+        drop(other);
+        stats.video_arrived(
+            Instant::now() - Duration::from_secs(2),
+            Some(9800),
+            0,
+            false,
+        );
+        assert!(edge().is_none());
+        stats.attempt(true);
+        stats.forwarded(100, true);
+        assert!(edge().is_none());
+        stats.video_arrived(Instant::now(), Some(1000), 1, true);
+        let after = edge().unwrap();
+        assert_eq!((after.pts_ms, after.epoch, after.attempt), (1000, 1, 2));
+        stats.video_arrived(Instant::now(), None, 1, false);
+        assert!(edge().is_none());
+    }
+
+    #[test]
     fn write_wait_is_visible_and_timeouts_do_not_advance_progress() {
         struct Timeout(Arc<Mutex<RelayStatistics>>);
         impl Write for Timeout {
@@ -2777,7 +2880,7 @@ mod tests {
         }
         let store = Arc::new(Mutex::new(RelayStatistics::default()));
         let stats = StreamStatistics::begin(store.clone(), None);
-        stats.video_arrived(Instant::now() - Duration::from_secs(5));
+        stats.video_arrived(Instant::now() - Duration::from_secs(5), None, 0, false);
         assert!(
             stats
                 .write_to_player(&mut Timeout(store.clone()), b"video")

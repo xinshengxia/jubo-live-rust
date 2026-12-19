@@ -11,8 +11,28 @@ a real player window, contacts a live platform or reads real user data.
 - Writes exactly one stdout protocol line, `READY <actual_port>`, after binding
   and flushes it before any upstream resolution.
 - Requires the URL-safe session token (`/live.flv?t=<token>`), compared in
-  constant time. Wrong/missing/duplicate tokens get `403` before any upstream
-  work; malformed requests get `400`; excess connections get `503`.
+  constant time. Wrong, missing or duplicate tokens get `403`. They cannot
+  start or claim an upstream. Malformed requests get `400` and excess
+  connections get `503`.
+- A standalone relay stays lazy. A launcher-owned FLV relay with an initial
+  resolution may open one upstream after READY. It uses the same media
+  validation, DNS binding and redirect rules as a normal request. The first
+  authorized media GET claims it. If an HTTP/1.1 PotPlayer probe disconnects
+  within 2 seconds and 4 MiB, one subsequent request can replay the exact
+  prefix and continue the same response. Concurrent clients never wait on a
+  probe. Unclaimed responses expire after 4 seconds.
+- Follow Live is opt-in for mpv. On selected AVC/AAC inputs a startup buffer
+  of at most 2 MiB and 150 ms permits entry at a later verified IDR. Both
+  tracks must retain at least 1.5 seconds of playable media. Unsupported
+  formats, changed headers or discontinuities leave the prefix intact.
+  The normal relay timeline still validates every forwarded tag. Reconnects
+  never reuse the startup buffer.
+- The launch log correlates an independent random number, attempt counter,
+  monotonic elapsed times and numeric stage durations. It excludes room and
+  account names, titles, request data, media URLs and authorization tokens.
+  mpv presentation feedback and PotPlayer activity are separate observations.
+  The local video gap compares mapped PTS with the matching mpv clock and
+  excludes encoder and platform delay.
 - Connection budget: `max_connections` in `1..=8` (default 8). The budget is
   checked after accepting and before spawning a worker, so a ninth socket is
   rejected immediately with `503 Service Unavailable` even while eight idle

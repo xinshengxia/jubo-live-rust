@@ -58,6 +58,12 @@ impl Launcher {
                     && let Some(session) = &selected {
                     match self.sessions.stop(&session.id) { Ok(()) => self.set_status("正在停止所选会话。", false), Err(e) => self.set_status(e.to_string(), true) }
                 }
+                if let Some(session) = &selected
+                    && session.player == Player::Mpv && session.phase == SessionPhase::Playing
+                    && session.relay.as_ref().is_some_and(|s| s.state == "streaming" && s.active_streams == 1)
+                    && ui.button("追到直播").on_hover_text("Ctrl+L · 只在当前缓存内快进，保留约 1 秒余量，不重开播放器。").clicked() {
+                    if let Err(e) = self.sessions.jump_live(&session.id) { self.set_status(e.to_string(), true); }
+                }
                 if ui.add_enabled(selected.as_ref().is_some_and(|s| s.phase.can_stop()), egui::Button::new("一次重新同步")).on_hover_text("仅重置所选会话，可能短暂停顿或跳过内容；不是永久防复发保证。").clicked()
                     && let Some(session) = &selected {
                     match self.sessions.resync(&session.id) { Ok(()) => self.set_status("已请求所选会话重新同步，可能短暂停顿。", false), Err(e) => self.set_status(e.to_string(), true) }
@@ -240,9 +246,10 @@ impl Launcher {
                 let buffer = launch
                     .map(|launch| launch.settings.playback.buffer_mode)
                     .unwrap_or(self.snapshot.settings.playback.buffer_mode);
-                let buffer_label = match buffer {
-                    crate::core::BufferMode::LowLatency => "延迟更低",
-                    crate::core::BufferMode::Stable => "播放更稳定",
+                let buffer_label = if player == Player::PotPlayer {
+                    "播放器默认"
+                } else {
+                    buffer.label()
                 };
                 let cells = [
                     (

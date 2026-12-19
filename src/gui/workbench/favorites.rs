@@ -17,7 +17,6 @@ const CARD_RADIUS: f32 = 11.0;
 const CARD_INNER: f32 = 12.0;
 
 const QUALITY_ITEMS: [&str; 3] = ["原画优先", "高画质", "流畅"];
-const BUFFER_ITEMS: [&str; 2] = ["延迟更低", "播放更稳定"];
 const DANMAKU_ITEMS: [&str; 3] = ["跟随设置", "开启", "关闭"];
 const SC_ITEMS: [&str; 4] = ["完整卡片", "紧凑模式", "角标模式", "关闭"];
 const ENHANCE_ITEMS: [&str; 4] = ["无", "轻度", "高质量", "多开省资源"];
@@ -421,24 +420,22 @@ impl Launcher {
         {
             self.quality = [Quality::Best, Quality::High, Quality::Low][quality];
         }
-        let mut buffer = match self
+        let mut buffer = self
             .launch_buffer
             .unwrap_or(self.playback_draft.buffer_mode)
-        {
-            BufferMode::LowLatency => 0,
-            BufferMode::Stable => 1,
-        };
+            .index();
         if dropdown(
             ui,
             combos[1].1,
             "launch-buffer",
             &mut buffer,
-            &BUFFER_ITEMS,
+            &BufferMode::ALL.map(BufferMode::label),
             pal,
         )
+        .on_hover_text(BufferMode::HELP)
         .changed()
         {
-            self.launch_buffer = Some([BufferMode::LowLatency, BufferMode::Stable][buffer]);
+            self.launch_buffer = Some(BufferMode::ALL[buffer]);
         }
         let launch_danmaku_text = ["跟随设置", "开启", "关闭"];
         let mut danmaku = self.launch_danmaku as usize;
@@ -527,7 +524,9 @@ impl Launcher {
             hint(
                 ui,
                 hint_rect,
-                if self.launch_economical {
+                if self.launch_buffer == Some(BufferMode::FollowLive) {
+                    "跟紧直播仅本次运行有效，mpv 中转会跳过旧画面或短暂轻微加速。"
+                } else if self.launch_economical {
                     "mpv 多开省资源仅本次运行有效，原画质偏好已保留。"
                 } else {
                     "画质、缓冲、弹幕用于本次播放；SC 与画质增强保存为偏好。"

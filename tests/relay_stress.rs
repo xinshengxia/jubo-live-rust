@@ -683,6 +683,12 @@ fn run_relay_fixture() -> ! {
         allow_loopback_fixture: true,
         require_player_registration: env_flag("STRESS_REQUIRE_PLAYER"),
         player_registration_timeout: env_ms("STRESS_PLAYER_DEADLINE_MS", 15_000),
+        prefetch: match std::env::var("STRESS_PREFETCH").as_deref() {
+            Ok("mpv") => Some(relay::PrefetchMode::Mpv),
+            Ok("potplayer") => Some(relay::PrefetchMode::PotPlayer),
+            Ok("edge") => Some(relay::PrefetchMode::FollowLive),
+            _ => None,
+        },
         // Synthetic fixture processes do not write component diagnostics.
         log_dir: None,
     };

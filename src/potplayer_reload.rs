@@ -59,8 +59,13 @@ mod native {
     }
 
     const RESUME_RELAY: &str = "LIVE_HUB_POT_RESUME_RELAY";
-    pub(in crate::playback) fn start(player: &Child, relay: Option<&str>) -> Result<()> {
+    pub(in crate::playback) fn start(
+        player: &Child,
+        relay: Option<&str>,
+        trace: &crate::startup::Trace,
+    ) -> Result<()> {
         let mut command = super::super::command(&std::env::current_exe()?);
+        trace.attach(&mut command);
         command.env_remove(RESUME_RELAY);
         if let Some(url) = relay {
             command.env(RESUME_RELAY, url);
@@ -199,6 +204,22 @@ mod native {
         );
 
         let process = std::sync::Arc::new(process);
+        if let Some(trace) = crate::startup::Trace::inherit() {
+            let watched = process.clone();
+            let _ = std::thread::Builder::new()
+                .name("pot-first-activity".into())
+                .spawn(move || {
+                    while !trace.expired()
+                        && unsafe { WaitForSingleObject(watched.as_raw_handle(), 50) }
+                            == WAIT_TIMEOUT
+                    {
+                        if crate::player_metrics::pot_playback_started(pid) {
+                            trace.mark("pot_activity");
+                            break;
+                        }
+                    }
+                });
+        }
         if let Ok(url) = std::env::var(RESUME_RELAY) {
             let bound = process.clone();
             let _ = std::thread::Builder::new()

@@ -1106,6 +1106,7 @@ struct Launcher {
     session_effects: SessionEffects,
     session_overlay: BTreeMap<String, bool>,
     session_launch: BTreeMap<String, SessionLaunch>,
+    recent_start: Option<(std::time::Instant, String)>,
     playback_draft: PlaybackPreferences,
     mpv_args_text: String,
     potplayer_args_text: String,
@@ -1301,6 +1302,7 @@ impl Launcher {
             session_effects: SessionEffects::default(),
             session_overlay: BTreeMap::new(),
             session_launch: BTreeMap::new(),
+            recent_start: None,
             login_generation: 0,
             login_cancel: None,
             login_capture: Arc::new(AtomicBool::new(false)),
@@ -2439,7 +2441,7 @@ impl Launcher {
     }
 
     fn start_playback(&mut self, target: Target, context: &egui::Context) {
-        self.start_playback_with(target, self.player, self.snapshot.settings.clone(), context);
+        self.start_playback_with(target, self.player, self.launch_settings(), context);
     }
 
     /// Shared launch path for the current preferences and for "重新打开", which
@@ -2464,7 +2466,27 @@ impl Launcher {
         context.request_repaint();
     }
 
-    fn start_ready_playback(&mut self, target: Target, launch: SessionLaunch) {
+    fn start_ready_playback(&mut self, target: Target, mut launch: SessionLaunch) {
+        launch.settings.playback.favorite_title = self
+            .snapshot
+            .favorites
+            .iter()
+            .find(|favorite| crate::core::same_room(&favorite.target, &target))
+            .map(|favorite| favorite.name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        // Swallow only a duplicate gesture while the original launch is
+        // still pending. Other players, qualities and explicit reopens work.
+        if let Some((at, id)) = &self.recent_start
+            && at.elapsed() < Duration::from_millis(450)
+            && let Some(first) = self.session_launch.get(id)
+            && first.player == launch.player
+            && first.settings == launch.settings
+            && let Some(snapshot) = self.sessions.snapshot(id)
+            && snapshot.target == target
+            && (snapshot.phase.can_cancel() || snapshot.phase == SessionPhase::AwaitingMedia)
+        {
+            return;
+        }
         self.request_room_badge(&target);
         let overlay_enabled = launch.settings.overlay.enabled && launch.settings.auto_start;
         let result = CookieVault::open(self.snapshot.root.join("credentials")).and_then(|vault| {
@@ -2477,6 +2499,7 @@ impl Launcher {
         });
         match result {
             Ok(id) => {
+                self.recent_start = Some((std::time::Instant::now(), id.clone()));
                 self.session_overlay.insert(id.clone(), overlay_enabled);
                 self.session_launch.insert(id.clone(), launch);
                 self.set_status(
@@ -5237,6 +5260,38 @@ mod tests {
         assert_eq!(saved.settings().overlay.sc_mode, ScMode::Badge);
         assert_eq!(saved.settings().playback.enhancement, Enhancement::High);
         assert_eq!(saved.settings().playback.buffer_mode, expected_buffer);
+    }
+
+    #[test]
+    fn follow_live_does_not_overwrite_saved_preferences_or_leak_the_favorite_name() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        app.launch_buffer = Some(BufferMode::FollowLive);
+        let mut launch = app.launch_settings();
+        assert_eq!(launch.playback.buffer_mode, BufferMode::FollowLive);
+        assert_eq!(
+            app.snapshot.settings.playback.buffer_mode,
+            BufferMode::LowLatency
+        );
+        assert_eq!(app.playback_draft.buffer_mode, BufferMode::LowLatency);
+        launch.playback.favorite_title = Some("local-only-title".into());
+        let sent = serde_json::to_string(&launch).unwrap();
+        assert!(!sent.contains("local-only-title"));
+        assert_eq!(
+            serde_json::from_str::<Settings>(&sent)
+                .unwrap()
+                .playback
+                .buffer_mode,
+            BufferMode::FollowLive
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaybackPreferences>("{}")
+                .unwrap()
+                .buffer_mode,
+            BufferMode::LowLatency
+        );
+        for (i, mode) in BufferMode::ALL.iter().enumerate() {
+            assert_eq!(mode.index(), i);
+        }
     }
 
     #[test]
