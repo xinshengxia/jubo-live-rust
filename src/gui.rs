@@ -3608,7 +3608,10 @@ fn spawn_store_worker(
 ) {
     thread::spawn(move || {
         while let Ok(action) = receiver.recv() {
-            let quiet = matches!(&action, StoreAction::RecordPlay(_, _));
+            let quiet = matches!(
+                &action,
+                StoreAction::RecordPlay(_, _) | StoreAction::SaveDarkMode(_)
+            );
             let resume_room = match &action {
                 StoreAction::SavePlayerPath(_, _, id) => *id,
                 _ => None,

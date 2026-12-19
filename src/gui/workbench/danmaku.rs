@@ -773,8 +773,9 @@ impl Launcher {
             self.send_store(StoreAction::SaveAutoStart(auto_start));
         }
         let theme_rect = check_slot(card, 1, 10);
-        if checkbox(ui, theme_rect, "启动器深色模式", &mut self.dark, pal).changed() {
-            self.send_store(StoreAction::SaveDarkMode(self.dark));
+        let mut dark = self.dark;
+        if checkbox(ui, theme_rect, "启动器深色模式", &mut dark, pal).changed() {
+            self.choose_theme(ui.ctx(), dark);
         }
 
         let draft = &mut self.overlay_draft;

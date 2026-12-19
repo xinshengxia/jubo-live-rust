@@ -31,6 +31,7 @@ mod lookup;
 mod players;
 mod recent;
 mod sessions;
+mod theme_switch;
 
 pub(super) const CHROME_H: f32 = 34.0;
 pub(super) const SIDEBAR_W: f32 = 164.0;
@@ -1287,6 +1288,8 @@ impl Launcher {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, rect: Rect, pal: &Pal) {
+        let compact = rect.height() < 600.0;
+        let brand_y = rect.top() + if compact { 11.0 } else { 16.0 };
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, pal.side);
         painter.vline(
@@ -1294,48 +1297,58 @@ impl Launcher {
             rect.y_range(),
             Stroke::new(1.0_f32, pal.border),
         );
-        let mark = Rect::from_min_size(
-            pos2(rect.left() + 12.0, rect.top() + 22.0),
-            Vec2::splat(30.0),
-        );
+        let mark = Rect::from_min_size(pos2(rect.left() + 12.0, brand_y), Vec2::splat(30.0));
         brand_mark(ui.painter(), mark, &self.brand_texture);
         text_in(
             painter,
-            Rect::from_min_size(
-                pos2(rect.left() + 50.0, rect.top() + 24.0),
-                vec2(106.0, 26.0),
-            ),
+            Rect::from_min_size(pos2(rect.left() + 50.0, brand_y + 2.0), vec2(106.0, 26.0)),
             "看直播",
             bold(19.0),
             pal.text,
             Align2::LEFT_CENTER,
         );
-        let compact = rect.height() < 565.0;
-        let offset = if compact { 16.0 } else { 0.0 };
+        let switch = Rect::from_min_size(
+            pos2(
+                rect.left() + NAV_INDENT,
+                brand_y + if compact { 40.0 } else { 44.0 },
+            ),
+            vec2(NAV_W, if compact { 34.0 } else { 38.0 }),
+        );
+        self.sidebar_theme(ui, switch, pal);
         let mut group_rect = Rect::from_min_size(
-            pos2(rect.left() + 12.0, rect.top() + 76.0 - offset),
+            pos2(
+                rect.left() + 12.0,
+                switch.bottom() + if compact { 7.0 } else { 14.0 },
+            ),
             vec2(140.0, 16.0),
         );
         group_label(ui, group_rect, "观看", pal);
-        // Reserve the bottom action even at the minimum supported window height.
-        let mut y = rect.top() + 100.0 - offset;
+        // Fit all eight pages above both update actions, including 760x520.
+        let mut y = group_rect.bottom() + if compact { 5.0 } else { 7.0 };
+        let gap = if compact { 3.0 } else { NAV_GAP };
+        let row_h = if compact {
+            ((rect.height() - 262.0) / 8.0).clamp(28.0, NAV_H)
+        } else {
+            NAV_H
+        };
         for (index, page) in Page::ALL
             .into_iter()
             .filter(|p| *p != Page::Updates)
             .enumerate()
         {
             if index == Page::SETTINGS_GROUP {
-                group_rect =
-                    Rect::from_min_size(pos2(rect.left() + 12.0, y + 10.0), vec2(140.0, 16.0));
+                group_rect = Rect::from_min_size(
+                    pos2(rect.left() + 12.0, y + if compact { 4.0 } else { 10.0 }),
+                    vec2(140.0, 16.0),
+                );
                 group_label(ui, group_rect, "设置与账号", pal);
-                y += 29.0;
+                y += if compact { 24.0 } else { 29.0 };
             }
-            let height = if page == Page::Data {
+            let height = if page == Page::Data && !compact {
                 NAV_H_TALL
             } else {
-                NAV_H
+                row_h
             };
-            let height = if compact { height - 8.0 } else { height };
             let item = Rect::from_min_size(pos2(rect.left() + NAV_INDENT, y), vec2(NAV_W, height));
             let selected = self.page == page;
             let response = ui.interact(item, Id::new(("nav", page.key())), Sense::click());
@@ -1386,13 +1399,14 @@ impl Launcher {
                 // shared switch closes them instead of leaving hidden state.
                 self.show_page(page);
             }
-            y += height + NAV_GAP;
+            y += height + gap;
         }
         let update = Rect::from_min_size(
             pos2(rect.left() + NAV_INDENT, rect.bottom() - 48.0),
             vec2(rect.width() - 2.0 * NAV_INDENT, 36.0),
         );
         let mpv = update.translate(vec2(0.0, -42.0));
+        debug_assert!(rect.height() < MIN_SIZE[1] - CHROME_H || y - gap <= mpv.top() - 6.0);
         let busy =
             self.tool_setup_busy && self.tool_feedback_kind == Some(file_dialog::ToolKind::Mpv);
         if button_with_icon(
