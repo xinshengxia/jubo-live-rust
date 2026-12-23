@@ -46,6 +46,7 @@ $requiredEntries = @(
     'assets/updater/Install.ps1', 'assets/updater/ManagedInstall.ps1', 'assets/updater/channel-key.xml',
     'assets/updater/channel-next-key.xml',
     'assets/player-styles/mpv/mpv.conf',
+    'assets/player-styles/mpv/scripts/stats.lua',
     'assets/player-styles/mpv/script-opts/modernz.conf',
     'assets/player-styles/mpv/script-opts/thumbfast.conf',
     'docs/player-styles.md',

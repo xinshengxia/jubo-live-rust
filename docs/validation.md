@@ -1,5 +1,11 @@
 # 验证范围
 
+## 1.1.21
+
+[本版说明](release-notes-1.1.21.md)
+
+离线测试覆盖隐藏期间新留言、到期、重复、撤回、关闭和恢复时的补查。mpv 统计页只使用播放器实际报告的呈现反馈。
+
 ## 1.1.20
 
 [本版说明](release-notes-1.1.20.md) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)

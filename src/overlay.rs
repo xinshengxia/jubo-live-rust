@@ -794,7 +794,11 @@ pub fn reserved_bands_from_areas(areas: &[PercentRect], height_points: f32) -> V
 /// F10 (runtime) and the persisted mode combine here.
 pub fn effective_sc_mode(super_chat_visible: bool, mode: ScMode) -> ScMode {
     if super_chat_visible {
-        mode
+        if mode == ScMode::Off {
+            ScMode::Full
+        } else {
+            mode
+        }
     } else {
         ScMode::Off
     }
@@ -1688,6 +1692,7 @@ pub fn sc_card_width_points(scale: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub struct ScCardStack {
     cards: Vec<ScCard>,
+    seen: std::collections::VecDeque<String>,
     capacity: usize,
 }
 
@@ -1705,6 +1710,7 @@ impl ScCardStack {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             cards: Vec::new(),
+            seen: Default::default(),
             capacity: capacity.max(1),
         }
     }
@@ -1738,7 +1744,9 @@ impl ScCardStack {
         }
         self.prune(now);
         let id = truncate_chars(&super_chat.id, SC_ID_MAX_CHARS);
-        if !id.is_empty() && self.cards.iter().any(|card| card.id == id) {
+        if !id.is_empty()
+            && (self.seen.contains(&id) || self.cards.iter().any(|card| card.id == id))
+        {
             return None;
         }
         while self.cards.len() >= self.capacity {
@@ -1775,8 +1783,39 @@ impl ScCardStack {
             message_font_color: super_chat.message_font_color,
             name_color: super_chat.name_color,
         };
+        self.remember(&card.id);
         self.cards.push(card.clone());
         Some(card)
+    }
+
+    // Bound replay protection even in long-running rooms. Remember removals
+    // as well, including deletes received before a delayed HTTP response.
+    fn remember(&mut self, id: &str) {
+        if !id.is_empty() && !self.seen.iter().any(|old| old == id) {
+            if self.seen.len() >= 1024 {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id.to_owned());
+        }
+    }
+
+    fn restore(&mut self, now: f64, unix: u64, rows: Vec<(SuperChat, u64)>) {
+        for (card, end) in rows {
+            let remaining = end.saturating_sub(unix);
+            if remaining == 0
+                || remaining > u64::from(card.duration_secs)
+                || self.seen.contains(&card.id)
+                || self.cards.len() >= self.capacity
+            {
+                continue;
+            }
+            if self.push(now, &card).is_some() {
+                let last = self.cards.last_mut().unwrap();
+                last.expires = now + remaining as f64;
+                last.created = last.expires - f64::from(card.duration_secs);
+            }
+        }
+        self.cards.sort_by(|a, b| a.created.total_cmp(&b.created));
     }
 
     /// Delete messages only address real platform ids; an empty id never matches.
@@ -1784,6 +1823,7 @@ impl ScCardStack {
         if id.is_empty() {
             return false;
         }
+        self.remember(id);
         let before = self.cards.len();
         self.cards.retain(|card| card.id != id);
         self.cards.len() != before
@@ -1801,6 +1841,7 @@ impl ScCardStack {
 
     pub fn clear(&mut self) {
         self.cards.clear();
+        self.seen.clear();
     }
 }
 
@@ -2242,6 +2283,8 @@ struct Overlay {
     settings: DisplaySettings,
     options: OverlaySettings,
     super_chats: ScCardStack,
+    sc_refresh: Option<Receiver<Vec<(SuperChat, u64)>>>,
+    last_sc_refresh: Option<Instant>,
     scheduler: LaneScheduler,
     metrics: SchedulerMetrics,
     start: Instant,
@@ -2356,7 +2399,7 @@ impl Overlay {
         let settings = DisplaySettings {
             font_size: f32::from(options.font_size),
             danmaku_visible,
-            super_chat_visible: options.superchat_enabled,
+            super_chat_visible: options.superchat_enabled && options.sc_mode != ScMode::Off,
         };
         let mut scheduler = LaneScheduler::new(
             640.0,
@@ -2416,6 +2459,8 @@ impl Overlay {
             emoticons_version: 0,
             live_events: Default::default(),
             super_chats: ScCardStack::new(),
+            sc_refresh: None,
+            last_sc_refresh: None,
             scheduler,
             metrics: SchedulerMetrics::default(),
             start: Instant::now(),
@@ -2483,7 +2528,12 @@ impl Overlay {
     /// Applies a new settings snapshot to the running overlay.
     fn apply_options(&mut self, options: OverlaySettings) {
         self.settings.font_size = f32::from(options.font_size);
-        self.settings.super_chat_visible = options.superchat_enabled;
+        if options.superchat_enabled != self.options.superchat_enabled
+            || options.sc_mode != self.options.sc_mode
+        {
+            self.settings.super_chat_visible =
+                options.superchat_enabled && options.sc_mode != ScMode::Off;
+        }
         self.pipeline = ChatPipeline::new_for_display(
             options.behavior.clone(),
             options.max_visible,
@@ -2555,7 +2605,6 @@ impl Overlay {
             OverlayHotkey::ToggleOverlay => {
                 self.user_hidden = !self.user_hidden;
                 if self.user_hidden {
-                    self.super_chats.clear();
                     self.pending.clear();
                     clear_sc_hits();
                 }
@@ -2679,6 +2728,18 @@ impl Overlay {
                 | OverlayHotkey::ToggleDanmaku
                 | OverlayHotkey::ToggleSuperChat => {
                     let message = self.settings.apply(hotkey);
+                    if hotkey == OverlayHotkey::ToggleSuperChat && self.settings.super_chat_visible
+                    {
+                        self.sc_scroll = 0.0;
+                        if self.sc_refresh.is_none()
+                            && self
+                                .last_sc_refresh
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            self.sc_refresh = self.receiver.refresh_sc();
+                            self.last_sc_refresh = Some(Instant::now());
+                        }
+                    }
                     if !message.is_empty() {
                         self.feedback = message;
                         self.feedback_at = Instant::now();
@@ -2754,6 +2815,20 @@ impl Overlay {
             }
         }
         self.super_chats.prune(now);
+        if let Some(rx) = &self.sc_refresh {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.sc_refresh = None;
+                    if let Ok(time) =
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    {
+                        self.super_chats.restore(now, time.as_secs(), rows);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.sc_refresh = None,
+            }
+        }
         self.live_events.retain(|row| row.expires > now);
         self.live_status.retain(|_, (_, until)| *until > now);
     }

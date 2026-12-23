@@ -21,7 +21,7 @@ use std::{
     net::{IpAddr, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, TrySendError},
     },
     thread,
@@ -211,6 +211,7 @@ struct EventQueueState {
     dropped: u64,
 }
 struct EventQueue {
+    bili_room: AtomicU64,
     state: Mutex<EventQueueState>,
     wake: Condvar,
     emoticons: Mutex<(u64, rich::EmoticonDictionary)>,
@@ -318,6 +319,31 @@ impl EventSender {
     }
 }
 impl EventReceiver {
+    /// Only the Bilibili worker publishes a resolved room. Fixtures and other
+    /// platforms never start a request. Dropping the receiver discards the reply.
+    pub(crate) fn refresh_sc(&self) -> Option<mpsc::Receiver<Vec<(SuperChat, u64)>>> {
+        let room = self.0.bili_room.load(Ordering::Acquire);
+        if room == 0 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("bili-active-sc".into())
+            .spawn(move || {
+                let url = format!(
+                    "https://api.live.bilibili.com/av/v1/SuperChat/getMessageList?room_id={room}"
+                );
+                if let Ok(url) = url.parse()
+                    && let Ok(body) =
+                        crate::platforms::public_json_get(url, "https://live.bilibili.com/")
+                {
+                    let _ = tx.send(active_super_chats(body));
+                }
+            })
+            .ok()?;
+        Some(rx)
+    }
+
     /// Clone the snapshot only after a new nonempty dictionary is published.
     pub fn emoticons_after(&self, version: u64) -> Option<(u64, rich::EmoticonDictionary)> {
         let current = self.0.emoticons.lock().ok()?;
@@ -379,6 +405,7 @@ impl EventReceiver {
 }
 pub fn bounded_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let shared = Arc::new(EventQueue {
+        bili_room: AtomicU64::new(0),
         emoticons: Mutex::default(),
         state: Mutex::new(EventQueueState {
             queue: VecDeque::new(),
@@ -454,7 +481,39 @@ fn first_text(primary: &Value, fallback: &Value) -> String {
 }
 
 fn decode_bili_json(bytes: &[u8], output: &mut Vec<DanmakuEvent>) -> Result<()> {
-    let value: Value = serde_json::from_slice(bytes)?;
+    decode_bili_value(serde_json::from_slice(bytes)?, output)
+}
+
+fn active_super_chats(mut body: Value) -> Vec<(SuperChat, u64)> {
+    if body["code"].as_i64() != Some(0) {
+        return Vec::new();
+    }
+    let Some(rows) = body.pointer_mut("/data/list").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut cards = Vec::new();
+    for row in rows.iter_mut().take(200) {
+        let end = number(&row["end_time"]);
+        let start = number(&row["start_time"]);
+        if number(&row["id"]) == 0 || end <= start || start == 0 || end - start > 3600 {
+            continue;
+        }
+        let mut events = Vec::new();
+        let value = serde_json::json!({"cmd":"SUPER_CHAT_MESSAGE","data":row.take()});
+        if decode_bili_value(value, &mut events).is_ok()
+            && let Some(DanmakuEvent::SuperChat(mut card)) = events.pop()
+            && !card.text.trim().is_empty()
+        {
+            // In this response time is the *remaining* interval, unlike a live push.
+            card.duration_secs = (end - start) as u32;
+            cards.push((card, end));
+        }
+    }
+    cards.sort_by_key(|(card, end)| end - u64::from(card.duration_secs));
+    cards
+}
+
+fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()> {
     let cmd = value["cmd"]
         .as_str()
         .unwrap_or("")
@@ -1661,6 +1720,7 @@ fn bili_once(
         .as_str()
         .unwrap_or(&target.room)
         .parse::<u64>()?;
+    sender.0.bili_room.store(room, Ordering::Release);
     let token = info["token"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing Bilibili danmaku token"))?;
@@ -2637,6 +2697,22 @@ impl LaneScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_sc_requires_real_ids_and_valid_intervals() {
+        let body = serde_json::json!({"code":0,"data":{"list":[
+            {"id":"42","message":"active","time":20,"start_time":100,"end_time":160},
+            {"id":12,"start_time":2,"end_time":1},
+            {"message":"missing id","start_time":100,"end_time":160},
+            {"id":13,"message":"bad","start_time":1,"end_time":99999}
+        ]}});
+        let rows = super::active_super_chats(body);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.id, "42");
+        assert_eq!((rows[0].0.duration_secs, rows[0].1), (60, 160));
+        assert!(super::active_super_chats(serde_json::json!({"code":-1})).is_empty());
+        assert!(super::bounded_channel(2).1.refresh_sc().is_none());
+    }
+
     use super::*;
 
     #[test]

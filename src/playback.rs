@@ -838,6 +838,25 @@ pub fn plan_with_preferences(
                 }
             }
             preferences.validate()?;
+            // Keep explicit stats choices (including an external stats.lua) intact.
+            if !preferences.mpv_extra_args.iter().any(|arg| {
+                arg.starts_with("--load-stats-overlay")
+                    || arg == "--no-load-stats-overlay"
+                    || (arg.starts_with("--script") && arg.ends_with("stats.lua"))
+            }) && let Some(stats) = style_resources()
+                .ok()
+                .map(|base| base.join("mpv/scripts/stats.lua"))
+                .filter(|p| p.is_file())
+            {
+                args.push("--load-stats-overlay=no".into());
+                args.push(
+                    format!(
+                        "--script={}",
+                        stats.display().to_string().replace('\\', "/")
+                    )
+                    .into(),
+                );
+            }
             args.extend(preferences.mpv_extra_args.iter().map(OsString::from));
             args.push("--".into());
             args.push(stream.url.clone().into());

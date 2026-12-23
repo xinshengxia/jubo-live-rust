@@ -277,6 +277,39 @@ fn super_chat_stack_keeps_every_card_up_to_the_hard_cap() {
 }
 
 #[test]
+fn f10_restores_only_active_cards_without_restarting_clocks() {
+    let mut stack = ScCardStack::new();
+    let mut settings = DisplaySettings::default();
+    let card = |id| super_chat(id, "user", "message", 3000, 60);
+    stack.push(0.0, &card("before"));
+    settings.apply(OverlayHotkey::ToggleSuperChat);
+    stack.push(10.0, &card("hidden"));
+    stack.push(11.0, &card("closed"));
+    stack.remove("closed");
+    stack.remove("deleted");
+    settings.apply(OverlayHotkey::ToggleSuperChat);
+    assert!(settings.super_chat_visible);
+    let rows = || {
+        vec![
+            (card("hidden"), 180),
+            (card("missed"), 175),
+            (card("closed"), 175),
+            (card("deleted"), 175),
+            (card("expired"), 130),
+            (card("future"), 200),
+        ]
+    };
+    stack.restore(30.0, 130, rows());
+    stack.restore(35.0, 135, rows());
+    assert_eq!(stack.len(), 3);
+    assert_eq!(stack.cards()[1].expires, 70.0);
+    assert_eq!(stack.cards()[2].expires, 75.0);
+    assert_eq!(stack.prune(60.0), 1);
+    assert_eq!(stack.prune(70.0), 1);
+    assert_eq!(stack.prune(75.0), 1);
+}
+
+#[test]
 fn super_chat_cards_expire_after_the_platform_duration() {
     // The legacy widget showed a card for exactly the server duration
     // (2 yuan -> 5 s, 30 yuan -> 60 s, 2000 yuan -> 300 s); no 8 s cap.
