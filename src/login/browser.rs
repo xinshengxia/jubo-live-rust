@@ -524,7 +524,12 @@ fn capture_verified(
             ));
         }
         cancellation.check()?;
-        vault.import_captured(platform, &cookies)?;
+        ensure!(
+            vault.import_captured_unless_cancelled(platform, &cookies, || {
+                cancellation.is_cancelled()
+            })?,
+            "登录操作已取消"
+        );
         ensure!(
             matches!(vault.local_login_state(platform)?, LocalLoginState::Ready),
             "登录保存后无法回读，请检查当前 Windows 用户和凭据目录"

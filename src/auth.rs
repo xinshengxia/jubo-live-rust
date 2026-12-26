@@ -173,7 +173,20 @@ impl CookieVault {
     /// started login session. Scope is validated before the existing file is
     /// replaced. This does not discover or read any browser profile.
     pub fn import_captured(&self, platform: Platform, cookies: &[CapturedCookie]) -> Result<()> {
-        self.store_records(platform, Self::captured_records(platform, cookies)?)
+        self.import_captured_unless_cancelled(platform, cookies, || false)
+            .map(|_| ())
+    }
+
+    /// A verified login can still be cancelled while waiting for the write lock.
+    /// Sample the token after acquiring it, before replacing the old account.
+    pub(crate) fn import_captured_unless_cancelled(
+        &self,
+        platform: Platform,
+        cookies: &[CapturedCookie],
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let records = Self::captured_records(platform, cookies)?;
+        self.store_records_if(platform, records, |_| Ok(!cancelled()))
     }
 
     fn captured_records(
@@ -1495,6 +1508,47 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("unrelated.txt")).unwrap(),
             "synthetic marker"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_capture_checks_under_the_login_lock_before_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = CookieVault::open(directory.path().join("credentials")).unwrap();
+        let platform = Platform::Bili;
+        vault.import(platform, "SESSDATA=SYNTHETIC_OLD").unwrap();
+        let old = fs::read(vault.path(platform)).unwrap();
+        let candidate = [CapturedCookie {
+            name: "SESSDATA".into(),
+            value: "SYNTHETIC_NEW".into(),
+            domain: "bilibili.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires_at: None,
+        }];
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(vault.root().join(".bili-login-epoch.lock"))
+            .unwrap();
+        let login = vault.for_login(platform).unwrap();
+        let saved = login
+            .import_captured_unless_cancelled(platform, &candidate, || {
+                // A second handle must see ERROR_LOCK_VIOLATION at the final check.
+                let busy = FileExt::try_lock_exclusive(&probe).unwrap_err();
+                assert_eq!(busy.raw_os_error(), Some(33));
+                true
+            })
+            .unwrap();
+        assert!(!saved);
+        assert_eq!(fs::read(vault.path(platform)).unwrap(), old);
+        login.import_captured(platform, &candidate).unwrap();
+        assert_eq!(
+            vault.header_for(platform).unwrap().as_deref(),
+            Some("SESSDATA=SYNTHETIC_NEW")
         );
     }
 

@@ -873,7 +873,11 @@ impl BiliQrLogin {
         if !checked.is_valid() {
             return Ok(QrStatus::VerificationPending(checked));
         }
-        vault.import_captured(Platform::Bili, &self.cookies)?;
+        if !vault.import_captured_unless_cancelled(Platform::Bili, &self.cookies, || {
+            cancellation.is_cancelled()
+        })? {
+            return Ok(QrStatus::Cancelled);
+        }
         self.finished = true;
         Ok(QrStatus::LoggedIn(checked))
     }

@@ -460,13 +460,19 @@ pub(crate) trait VerificationBrowser {
     fn close(&mut self);
 }
 
-fn import_verified_cookies(vault: &CookieVault, cookies: &[CapturedCookie]) -> Result<()> {
+fn import_verified_cookies(
+    vault: &CookieVault,
+    cookies: &[CapturedCookie],
+    cancel: &CancelProbe<'_>,
+) -> Result<bool> {
     ensure!(!cookies.is_empty(), "验证结果没有可保存的Cookie");
-    vault.import_captured(Platform::Douyin, cookies)?;
+    if !vault.import_captured_unless_cancelled(Platform::Douyin, cookies, cancel)? {
+        return Ok(false);
+    }
     // Writing verified credentials is a reset event: the next automatic attempt
     // must not inherit a failure backoff from the session that just recovered.
     reset_cross_process_cooldown(vault, now_ms());
-    Ok(())
+    Ok(true)
 }
 
 /// Clears the shared failure backoff (and restarts the base delay from now)
@@ -594,7 +600,9 @@ where
     if cancel() {
         return Ok(false);
     }
-    import_verified_cookies(vault, &snapshot.cookies)?;
+    if !import_verified_cookies(vault, &snapshot.cookies, cancel)? {
+        return Ok(false);
+    }
     note_verification_success();
     crate::diag::log(
         "login",
@@ -1292,6 +1300,39 @@ mod tests {
             !vault.has_credentials(Platform::Douyin).unwrap(),
             "a refused attempt must not touch the vault"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visible_capture_cancelled_at_commit_keeps_account_and_cooldown() {
+        let (directory, vault) = temporary_vault();
+        vault
+            .import(Platform::Douyin, "sessionid=SYNTHETIC_OLD")
+            .unwrap();
+        let original = vault.credential_stamp(Platform::Douyin).unwrap();
+        let stamp = directory.path().join(VERIFY_COOLDOWN_FILE);
+        fs::write(&stamp, "1 3").unwrap();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(vault.root().join(".douyin-login-epoch.lock"))
+            .unwrap();
+        // Report cancellation only once the credential store holds the lock.
+        let cancel = || match FileExt::try_lock_exclusive(&probe) {
+            Ok(()) => {
+                FileExt::unlock(&probe).unwrap();
+                false
+            }
+            Err(error) => {
+                assert!(lock_is_busy(&error));
+                true
+            }
+        };
+        let mut verified =
+            FakeBrowser::new(vec![("合成直播间标题".into(), vec![ttwid(), sessionid()])]);
+        assert!(!capture_visible(&mut verified, &vault, &cancel).unwrap());
+        assert_eq!(vault.credential_stamp(Platform::Douyin).unwrap(), original);
+        assert_eq!(fs::read_to_string(stamp).unwrap(), "1 3");
     }
 
     #[cfg(windows)]
