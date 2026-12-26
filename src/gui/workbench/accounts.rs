@@ -10,6 +10,31 @@ const CARD_GAP: f32 = 12.0;
 const TAG_W: f32 = 84.0;
 const TAG_H: f32 = 24.0;
 
+fn account_action_rects(card: Rect, pad: f32, label_width: f32) -> [Rect; 4] {
+    let inner = card.width() - 2.0 * pad;
+    let columns = if inner / 4.0 - 6.0 >= label_width + 1.0 {
+        4
+    } else {
+        2
+    };
+    let step = inner / columns as f32;
+    let (top, height) = if columns == 4 {
+        (94.0, 24.0)
+    } else {
+        (90.0, 23.0)
+    };
+    std::array::from_fn(|i| {
+        Rect::from_min_size(
+            card.min
+                + vec2(
+                    pad + (i % columns) as f32 * step,
+                    top + (i / columns) as f32 * 25.0,
+                ),
+            vec2(step - 6.0, height),
+        )
+    })
+}
+
 impl Launcher {
     pub(super) fn accounts_workbench_page(
         &mut self,
@@ -155,15 +180,14 @@ impl Launcher {
                 "状态详情",
                 "退出登录",
             ];
-            let action_width = (card_width - pad * 2.0) / 4.0;
+            let action_font = font(12.0);
+            let label_width = actions
+                .iter()
+                .map(|label| measure(ui.painter(), label, &action_font))
+                .fold(0.0, f32::max);
+            let slots = account_action_rects(card, pad, label_width);
             for (action_index, &label) in actions.iter().enumerate() {
-                let rect = Rect::from_min_size(
-                    pos2(
-                        card.left() + pad + action_index as f32 * action_width,
-                        card.top() + 94.0,
-                    ),
-                    vec2(action_width - 6.0, 24.0),
-                );
+                let rect = slots[action_index];
                 let id = ui
                     .id()
                     .with(("account-action", platform.to_string(), action_index));
@@ -197,7 +221,7 @@ impl Launcher {
                     ui.painter(),
                     rect,
                     label,
-                    font(12.0),
+                    action_font.clone(),
                     color,
                     Align2::CENTER_CENTER,
                 );
@@ -239,16 +263,14 @@ impl Launcher {
         }
         // ---- bottom note --------------------------------------------------
         let note_top = grid_top + CARD_H * 2.0 + CARD_GAP + 12.0;
-        text_in(
-            ui.painter(),
-            Rect::from_min_size(host.min + vec2(0.0, note_top), vec2(width, 19.0)),
-            "无需预先登录四平台；本地收藏、历史独立保存。网页完成后仍需应用核验并保存；登录不改变平台权限限制。",
-            font(11.0),
-            pal.text_secondary,
-            Align2::LEFT_CENTER,
+        let note = ui.painter().layout(
+            "无需预先登录四平台。本地收藏、历史独立保存。网页完成后仍需应用核验并保存，登录不改变平台权限限制。".to_owned(),
+            font(11.0), pal.text_secondary, width,
         );
+        let mut y = note_top + note.size().y.max(19.0) + 7.0;
+        ui.painter()
+            .galley(host.min + vec2(0.0, note_top), note, pal.text_secondary);
         // ---- logout confirmation (when requested) -------------------------
-        let mut y = note_top + 26.0;
         if let Some(platform) = self.logout_confirm {
             let warning = ui.painter().layout(
                 format!(
@@ -425,6 +447,27 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_actions_fit_at_the_minimum_window_and_largest_font() {
+        let ctx = egui::Context::default();
+        theme::install_preview_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let width = (MIN_SIZE[0] - SIDEBAR_W - 2.0 * CONTENT_PAD - CARD_GAP) / 2.0;
+            let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, CARD_H));
+            for percent in theme::UI_FONT_PERCENT_STEPS {
+                let font = FontId::proportional(theme::scale_font_size(12.0, percent as f32));
+                let label = measure(ui.painter(), "退出登录", &font);
+                let slots = account_action_rects(card, 14.0, label);
+                for (i, slot) in slots.iter().enumerate() {
+                    assert!(
+                        card.contains_rect(*slot) && slot.width() >= label && slot.top() > 88.5
+                    );
+                    assert!(slots[..i].iter().all(|other| !slot.intersects(*other)));
+                }
+            }
+        });
+    }
 
     #[test]
     fn only_a_polling_login_offers_manual_capture() {

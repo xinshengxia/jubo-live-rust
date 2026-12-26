@@ -27,6 +27,14 @@ const TAB_H: f32 = 34.0;
 const TAB_GAP: f32 = 6.0;
 const TAB_PAD: f32 = 30.0;
 const TAB_MIN_W: f32 = 80.0;
+
+fn tab_widths(host_width: f32, labels: [f32; 5]) -> [f32; 5] {
+    let count = labels.len() as f32;
+    let space = host_width - 2.0 * TAB_LEFT - (count - 1.0) * TAB_GAP;
+    let pad = ((space - labels.iter().sum::<f32>()) / count).clamp(0.0, TAB_PAD);
+    labels.map(|width| (width + pad).max(TAB_MIN_W))
+}
+
 const CARD_RADIUS: f32 = 10.0;
 const CARD_PAD: f32 = 16.0;
 const CARD_HEAD_TOP: f32 = 12.0;
@@ -257,9 +265,14 @@ impl Launcher {
     fn danmaku_tab_strip(&mut self, ui: &mut Ui, host: Rect, pal: &Pal) {
         let mut x = host.left() + TAB_LEFT;
         let y = host.top() + TAB_TOP;
+        let text_font = font(12.0);
+        let widths = tab_widths(
+            host.width(),
+            TAB_TITLES.map(|title| measure(ui.painter(), title, &text_font)),
+        );
         for (index, title) in TAB_TITLES.iter().enumerate() {
             let title: &str = title;
-            let width = (measure(ui.painter(), title, &font(12.0)) + TAB_PAD).max(TAB_MIN_W);
+            let width = widths[index];
             let rect = Rect::from_min_size(pos2(x, y), vec2(width, TAB_H));
             if pill(ui, rect, title, self.danmaku_tab == index, pal, true).clicked() {
                 self.danmaku_tab = index;
@@ -286,7 +299,7 @@ impl Launcher {
             ("有未保存的更改。".to_owned(), pal.accent)
         } else {
             (
-                "保存后，已打开的覆盖层会自动更新字号、过滤规则和 SC 显示。".to_owned(),
+                "保存后自动更新字号、过滤和 SC 显示。".to_owned(),
                 pal.text_secondary,
             )
         };
@@ -1756,6 +1769,22 @@ fn more_check(ui: &mut Ui, x: f32, top: f32, width: f32, text: &str, value: &mut
 #[cfg(test)]
 mod responsive_tests {
     use super::*;
+
+    #[test]
+    fn all_danmaku_tabs_fit_at_the_minimum_window_and_largest_font() {
+        let ctx = egui::Context::default();
+        theme::install_preview_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let host = MIN_SIZE[0] - SIDEBAR_W - 2.0 * CONTENT_PAD;
+            for percent in theme::UI_FONT_PERCENT_STEPS {
+                let font = FontId::proportional(theme::scale_font_size(12.0, percent as f32));
+                let labels = TAB_TITLES.map(|title| measure(ui.painter(), title, &font));
+                let widths = tab_widths(host, labels);
+                assert!(widths.iter().zip(labels).all(|(&row, text)| row > text));
+                assert!(TAB_LEFT + widths.iter().sum::<f32>() + 4.0 * TAB_GAP <= host);
+            }
+        });
+    }
 
     #[test]
     fn display_controls_fit_without_overlap_at_small_and_large_widths() {

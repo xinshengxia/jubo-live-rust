@@ -40,7 +40,7 @@ end
 os.remove=function() end
 os.time=function() return now end
 local function emit(name,reason)
-    for _,f in ipairs(events[name]) do f({reason=reason}) end
+    for _,f in ipairs(events[name]) do f({reason=reason,playlist_entry_id=props.entry_id}) end
 end
 local function check(mode,generation)
     timers[1]()
@@ -192,6 +192,36 @@ assert(#loads==2,"a rejected request may not load over a newer request")
 loaded("another-file")
 requests[5](true,{status=0,stdout=next_url})
 assert(#loads==2,"a late address must not replace a different playlist entry")
+
+-- The path can stay on the stream that mpv is unloading after its
+-- replacement has already been selected. Check both sides of async resolve.
+for _,case in ipairs({"replace","index","legacy","late","current","empty"}) do
+    events,timers,bindings={},{},{}
+    props={path="original",entry_id=7,["options/script-opts"]=options,
+        ["playlist-current-pos"]=0,["playlist/0/id"]=7,["playlist/0/filename"]="original",
+        ["playlist/1/id"]=8,["playlist/1/filename"]="original"}
+    requests,loads={},{}
+    reload();loaded("original")
+    local queued_reload=assert(bindings.reload)
+    if case=="late" then queued_reload() end
+    if case=="replace" or case=="late" then
+        props["playlist/0/id"],props["playlist/0/filename"]=8,"movie"
+    elseif case=="index" then
+        props["playlist-current-pos"]=1
+    elseif case=="legacy" then
+        props["playlist/0/id"],props["playlist/0/filename"]=nil,"movie"
+    elseif case=="empty" then
+        props.path,props["playlist-current-pos"]=nil,-1
+        emit("end-file","error")
+    end
+    if case~="late" then queued_reload() end
+    if requests[1] then requests[1](true,{status=0,stdout=next_url}) end
+    if case=="current" or case=="empty" then
+        assert(#loads==1 and bindings.reload,"preserve current playback or transient failure: "..case)
+    else
+        assert(#loads==0 and not bindings.reload,"a pending playlist switch takes priority: "..case)
+    end
+end
 
 -- Exercise the real ownership message between resync and the title script.
 local title = assert(loadfile("assets/lua/live-title.lua"))

@@ -12,6 +12,40 @@ const CARD_H: f32 = 640.0;
 const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 52.0;
 
+fn data_columns(
+    painter: &Painter,
+    width: f32,
+    snapshot: &data_page::DataSnapshot,
+    body: &FontId,
+    action: &FontId,
+) -> [f32; 5] {
+    let measured = |text: &str, font: &FontId| measure(painter, text, font).ceil();
+    let category = (measured("↺  播放历史", action) + 16.0).max(width * 0.19);
+    let modified = (measured("88-88 88:88", body) + 16.0).max(width * 0.21);
+    let button = (measured("查看明细", action) + 18.0).max(76.0) + 16.0;
+    let remaining = width - category - modified - button;
+    let bytes = snapshot
+        .categories
+        .iter()
+        .map(|entry| measured(&size_text(entry.bytes), body) + 16.0)
+        .fold(width * 0.12, f32::max)
+        .min(remaining - measured("相对位置", body) - 16.0);
+    [category, remaining - bytes, bytes, modified, button]
+}
+
+fn data_cell(ui: &mut Ui, rect: Rect, text: String, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let id = control_id(ui, "data-tooltip");
+    if galley.elided {
+        ui.interact(rect, id, Sense::hover())
+            .on_hover_text(galley.text());
+    }
+    let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+}
+
 impl Launcher {
     pub(super) fn open_log_details(&mut self) {
         self.show_page(Page::Data);
@@ -121,20 +155,20 @@ impl Launcher {
             card.top() + 10.0
         };
         let view = Rect::from_min_size(
-            pos2(card.right() - pad - 96.0, header_button_top),
-            vec2(96.0, 36.0),
+            pos2(card.right() - pad - 108.0, header_button_top),
+            vec2(108.0, 36.0),
         );
         let refresh = Rect::from_min_size(
-            pos2(view.left() - 8.0 - 72.0, header_button_top),
-            vec2(72.0, 36.0),
+            pos2(view.left() - 8.0 - 80.0, header_button_top),
+            vec2(80.0, 36.0),
         );
         let import_legacy = Rect::from_min_size(
-            pos2(refresh.left() - 8.0 - 110.0, header_button_top),
-            vec2(110.0, 36.0),
+            pos2(refresh.left() - 8.0 - 122.0, header_button_top),
+            vec2(122.0, 36.0),
         );
         let import_export = Rect::from_min_size(
-            pos2(import_legacy.left() - 8.0 - 110.0, header_button_top),
-            vec2(110.0, 36.0),
+            pos2(import_legacy.left() - 8.0 - 122.0, header_button_top),
+            vec2(122.0, 36.0),
         );
         if button(
             ui,
@@ -175,33 +209,29 @@ impl Launcher {
         let table_x = card.left() + 17.0;
         let table_width = width - 34.0;
         let table_top = card.top() + if narrow { 121.0 } else { 81.0 };
-        let columns = [
-            ("数据类别", 0.19_f32),
-            ("相对位置", 0.31),
-            ("占用", 0.12),
-            ("最近更新", 0.21),
-            ("操作", 0.17),
-        ];
+        let snapshot = self.data_snapshot.clone().unwrap_or_default();
+        let body = font(11.0);
+        let columns = data_columns(ui.painter(), table_width, &snapshot, &body, &font(12.0));
+        let labels = ["数据类别", "相对位置", "占用", "最近更新", "操作"];
         let header = Rect::from_min_size(pos2(table_x, table_top), vec2(table_width, HEADER_H));
         rounded(ui.painter(), header, 4.0, pal.hover);
         let mut column_x = [0.0_f32; 5];
         let mut x = table_x;
-        for (index, (label, fraction)) in columns.into_iter().enumerate() {
+        for (index, label) in labels.into_iter().enumerate() {
             column_x[index] = x;
             text_in(
                 ui.painter(),
                 Rect::from_min_size(
                     pos2(x + 8.0, table_top),
-                    vec2(table_width * fraction - 12.0, HEADER_H),
+                    vec2(columns[index] - 12.0, HEADER_H),
                 ),
                 label,
                 font(11.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
             );
-            x += table_width * fraction;
+            x += columns[index];
         }
-        let snapshot = self.data_snapshot.clone().unwrap_or_default();
         let mut clicked_detail =
             std::mem::take(&mut self.reveal_data_detail).then_some(self.data_category);
         for (index, category) in DataCategory::ALL.into_iter().enumerate() {
@@ -227,68 +257,47 @@ impl Launcher {
             };
             let icons = ["★", "↺", "≡", "▤", "⌘"];
             let icon = icons.get(index).copied().unwrap_or("");
-            text_in(
-                ui.painter(),
+            data_cell(
+                ui,
                 Rect::from_min_size(
                     pos2(column_x[0] + 8.0, row.top() + 8.0),
-                    vec2(table_width * 0.19 - 12.0, 22.0),
+                    vec2(columns[0] - 12.0, 22.0),
                 ),
                 format!("{icon}  {}", category.title()),
                 font(12.0),
                 pal.text,
-                Align2::LEFT_CENTER,
             );
-            text_in(
-                ui.painter(),
+            data_cell(
+                ui,
                 Rect::from_min_size(
                     pos2(column_x[0] + 8.0, row.top() + 27.0),
-                    vec2(table_width * 0.19 - 12.0, 20.0),
+                    vec2(columns[0] - 12.0, 20.0),
                 ),
-                &count_text,
-                font(11.0),
+                count_text,
+                body.clone(),
                 pal.text_secondary,
-                Align2::LEFT_CENTER,
             );
-            text_in(
-                ui.painter(),
-                Rect::from_min_size(
-                    pos2(column_x[1] + 8.0, row.top()),
-                    vec2(table_width * 0.31 - 12.0, ROW_H),
+            for (col, text) in [
+                (1, location),
+                (
+                    2,
+                    if bytes == 0 {
+                        "—".to_owned()
+                    } else {
+                        size_text(bytes)
+                    },
                 ),
-                &location,
-                font(11.0),
-                pal.text_secondary,
-                Align2::LEFT_CENTER,
-            );
-            text_in(
-                ui.painter(),
-                Rect::from_min_size(
-                    pos2(column_x[2] + 8.0, row.top()),
-                    vec2(table_width * 0.12 - 12.0, ROW_H),
-                ),
-                if bytes == 0 {
-                    "—".to_owned()
-                } else {
-                    size_text(bytes)
-                },
-                font(11.0),
-                pal.text_secondary,
-                Align2::LEFT_CENTER,
-            );
-            text_in(
-                ui.painter(),
-                Rect::from_min_size(
-                    pos2(column_x[3] + 8.0, row.top()),
-                    vec2(table_width * 0.21 - 12.0, ROW_H),
-                ),
-                data_page::modified_text(modified),
-                font(11.0),
-                pal.text_secondary,
-                Align2::LEFT_CENTER,
-            );
+                (3, data_page::modified_text(modified)),
+            ] {
+                let rect = Rect::from_min_size(
+                    pos2(column_x[col] + 8.0, row.top()),
+                    vec2(columns[col] - 12.0, ROW_H),
+                );
+                data_cell(ui, rect, text, body.clone(), pal.text_secondary);
+            }
             let detail_button = Rect::from_min_size(
                 pos2(column_x[4] + 8.0, row.top() + (ROW_H - 30.0) / 2.0),
-                vec2(92.0, 30.0),
+                vec2(columns[4] - 16.0, 30.0),
             );
             if button(ui, detail_button, "查看明细", Btn::Secondary, pal, true).clicked() {
                 clicked_detail = Some(category);
@@ -300,17 +309,16 @@ impl Launcher {
             None if self.data_snapshot.is_none() => "文件任务繁忙，稍后自动重试。".to_owned(),
             None => "就绪 · 本地数据只读预览，未修改任何文件。".to_owned(),
         };
-        text_in(
-            ui.painter(),
-            Rect::from_min_size(card.min + vec2(17.0, 425.0), vec2(width - 34.0, 19.0)),
-            &note,
+        data_cell(
+            ui,
+            Rect::from_min_size(card.min + vec2(17.0, 425.0), vec2(width - 34.0, 24.0)),
+            note,
             font(11.0),
             if snapshot.warning.is_some() {
                 pal.warning
             } else {
                 pal.text_secondary
             },
-            Align2::LEFT_CENTER,
         );
         // Maintenance strip.
         if clicked_detail.is_some() {
@@ -334,7 +342,7 @@ impl Launcher {
             if self.cleanup_confirm {
                 "清理缓存和日志？Esc 取消。"
             } else {
-                "清理运行缓存和日志，保留收藏、历史、配置和登录资料。"
+                "仅清理缓存和日志，保留个人数据和配置。"
             },
             font(11.0),
             pal.text_secondary,
@@ -736,6 +744,35 @@ mod tests {
                     .then_some(pos)
             })
             .unwrap_or_else(|| panic!("missing visible label {label}"))
+    }
+
+    #[test]
+    fn data_columns_fit_the_minimum_and_design_windows_at_maximum_font() {
+        let ctx = egui::Context::default();
+        theme::install_preview_fonts(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot = data_page::build_snapshot(dir.path(), &[], &[], &Settings::default());
+        let sizes = [3011, 1_048_575, 1_073_741_824, 10485760000, 0];
+        for (entry, bytes) in snapshot.categories.iter_mut().zip(sizes) {
+            entry.bytes = bytes;
+        }
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for viewport in [MIN_SIZE, DESIGN_SIZE] {
+                let width = viewport[0] - SIDEBAR_W - 2.0 * CONTENT_PAD - 8.0 - 17.0 - 34.0;
+                for percent in theme::UI_FONT_PERCENT_STEPS {
+                    let body = FontId::proportional(theme::scale_font_size(11.0, percent as f32));
+                    let action = FontId::proportional(theme::scale_font_size(12.0, percent as f32));
+                    let slots = data_columns(ui.painter(), width, &snapshot, &body, &action);
+                    assert!((slots.iter().sum::<f32>() - width).abs() < 0.1);
+                    assert!(slots[1] - 12.0 >= measure(ui.painter(), "相对位置", &body));
+                    for bytes in sizes {
+                        assert!(slots[2] - 12.0 >= measure(ui.painter(), &size_text(bytes), &body));
+                    }
+                    assert!(slots[3] - 12.0 >= measure(ui.painter(), "12-26 23:35", &body));
+                    assert!(slots[4] - 16.0 >= measure(ui.painter(), "查看明细", &action));
+                }
+            }
+        });
     }
 
     #[test]

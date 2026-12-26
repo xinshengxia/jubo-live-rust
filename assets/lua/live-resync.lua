@@ -69,6 +69,21 @@ local function install_recovery(resolve_source)
             or relay == "VERIFICATION"
     end
 
+    -- While mpv unloads the old file, path can still point at the live
+    -- stream after loadfile has selected its replacement. Check the
+    -- selected entry before resolving and before submitting a refresh.
+    local entry_id
+    local function selection_changed()
+        if not enabled or not origin then return false end
+        local pos = mp.get_property_number("playlist-current-pos") or mp.get_property_number("playlist-pos")
+        if not pos or pos < 0 then return false end
+        local item = string.format("playlist/%d/", pos)
+        local selected = mp.get_property_number(item .. "id")
+        if entry_id and selected then return selected ~= entry_id end
+        local name = mp.get_property(item .. "filename")
+        return name and name ~= "" and name ~= origin
+    end
+
     local function reload(manual, lost_clock)
         local current = mp.get_property("path")
         -- A queued refresh can arrive on either side of a playlist switch.
@@ -76,6 +91,7 @@ local function install_recovery(resolve_source)
         if enabled and (stopped or (origin and current and current ~= origin)) then return end
         local path = current or (enabled and not stopped and origin)
         if not path or path == "" or busy then return end
+        if selection_changed() then cancel(); return end
         if not manual and (stopped or blocked() or mp.get_property_native("pause")) then return end
         if manual then
             attempts, due = 0, nil
@@ -106,6 +122,7 @@ local function install_recovery(resolve_source)
         end
         resolve_source(path, function(new_path)
             if not accept_result() then return end
+            if selection_changed() then cancel(); return end
             next_path = new_path
             if mp.commandv("loadfile", new_path, "replace") then
                 failed = false
@@ -123,7 +140,8 @@ local function install_recovery(resolve_source)
         end)
     end
 
-    mp.register_event("start-file", function()
+    mp.register_event("start-file", function(event)
+        entry_id = event and event.playlist_entry_id
         armed, missing, previous_pos, last_tick = false, nil, nil, nil
         local path = mp.get_property("path")
         if next_path and path == next_path then

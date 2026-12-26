@@ -457,6 +457,22 @@ fn clicked_in_place(response: &Response) -> bool {
                 .is_some_and(|pos| response.interact_rect.contains(pos)))
 }
 
+fn sidebar_label(page: Page, painter: &Painter, font: &FontId, width: f32) -> &'static str {
+    if page == Page::Data && measure(painter, page.title(), font) > width {
+        "数据与状态"
+    } else {
+        page.title()
+    }
+}
+
+fn page_subtitle(page: Page, painter: &Painter, font: &FontId, width: f32) -> &'static str {
+    if page == Page::Data && measure(painter, page.subtitle(), font) > width {
+        "查看数据和运行记录。"
+    } else {
+        page.subtitle()
+    }
+}
+
 fn focus_outline(ui: &Ui, response: &Response, radius: f32, palette: &Pal) {
     if response.has_focus() && response.enabled() {
         rounded_stroke(
@@ -1445,14 +1461,20 @@ impl Launcher {
                 Vec2::splat(15.0),
             );
             draw_glyph(ui.painter(), glyph_rect, Glyph::for_page(page), fore, 1.25);
+            let label_rect = Rect::from_min_max(
+                pos2(item.left() + 31.0, item.top() + 2.0),
+                pos2(item.right() - 6.0, item.bottom() - 2.0),
+            );
+            let label_font = if selected { bold(10.5) } else { font(10.5) };
+            let label = sidebar_label(page, ui.painter(), &label_font, label_rect.width());
+            if label != page.title() {
+                response.clone().on_hover_text(page.title());
+            }
             text_in(
                 ui.painter(),
-                Rect::from_min_max(
-                    pos2(item.left() + 31.0, item.top() + 2.0),
-                    pos2(item.right() - 6.0, item.bottom() - 2.0),
-                ),
-                page.title(),
-                if selected { bold(10.5) } else { font(10.5) },
+                label_rect,
+                label,
+                label_font,
                 fore,
                 Align2::LEFT_CENTER,
             );
@@ -1533,11 +1555,22 @@ impl Launcher {
                 18.0,
             ),
         );
+        let subtitle_font = font(12.0);
+        let subtitle = page_subtitle(
+            self.page,
+            ui.painter(),
+            &subtitle_font,
+            subtitle_rect.width(),
+        );
+        if subtitle != self.page.subtitle() {
+            ui.interact(subtitle_rect, ui.id().with("page-subtitle"), Sense::hover())
+                .on_hover_text(self.page.subtitle());
+        }
         text_in(
             ui.painter(),
             subtitle_rect,
-            self.page.subtitle(),
-            font(12.0),
+            subtitle,
+            subtitle_font,
             pal.text_secondary,
             Align2::LEFT_CENTER,
         );
@@ -1847,4 +1880,34 @@ impl Launcher {
         }
         None
     }
+}
+
+#[test]
+fn data_sidebar_shortens_only_when_the_full_title_does_not_fit() {
+    let ctx = egui::Context::default();
+    theme::install_preview_fonts(&ctx);
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        let width = NAV_W - 31.0 - 6.0;
+        let normal = FontId::proportional(10.5);
+        let large = FontId::proportional(theme::scale_font_size(10.5, 130.0));
+        assert_eq!(
+            sidebar_label(Page::Data, ui.painter(), &normal, width),
+            Page::Data.title()
+        );
+        let subtitle_font = FontId::proportional(theme::scale_font_size(12.0, 130.0));
+        let compact = page_subtitle(Page::Data, ui.painter(), &subtitle_font, 220.0);
+        assert_ne!(compact, Page::Data.subtitle());
+        assert!(measure(ui.painter(), compact, &subtitle_font) <= 220.0);
+        assert_eq!(
+            page_subtitle(Page::Data, ui.painter(), &normal, 600.0),
+            Page::Data.subtitle()
+        );
+        let short = sidebar_label(Page::Data, ui.painter(), &large, width);
+        assert_eq!(short, "数据与状态");
+        assert!(measure(ui.painter(), short, &large) <= width);
+        assert_eq!(
+            sidebar_label(Page::Data, ui.painter(), &large, width * 2.0),
+            Page::Data.title()
+        );
+    });
 }

@@ -20,6 +20,14 @@ const HOME_STACK_HEIGHT: f32 = 190.0;
 
 const SC_ITEMS: [&str; 4] = ["完整卡片", "紧凑模式", "角标模式", "关闭"];
 
+fn favorites_heading(platform: Platform, count: usize, tight: bool) -> String {
+    if tight {
+        format!("{} · {count} 个收藏", platform.label())
+    } else {
+        format!("{} 收藏 {count} 个 · 本地收藏", platform.label())
+    }
+}
+
 impl Launcher {
     pub(super) fn change_quick_sc(&mut self, mode: ScMode) {
         if mode != self.overlay_draft.sc_mode && self.send_store(StoreAction::SaveScMode(mode)) {
@@ -573,11 +581,6 @@ impl Launcher {
             };
             (rank, entry.name.as_str())
         });
-        let heading = format!(
-            "{} 收藏 {} 个 · 本地收藏",
-            self.platform.label(),
-            platform_favorites.len()
-        );
         // Four toolbar buttons need a compact row on the narrow window, so the
         // action row geometry is computed before the heading is drawn.
         let tight = width < 760.0;
@@ -588,10 +591,10 @@ impl Launcher {
         section_header(
             ui,
             Rect::from_min_size(
-                host.min + vec2(0.0, y + 5.0),
-                vec2((first_action - 10.0).max(80.0), 20.0),
+                host.min + vec2(0.0, y),
+                vec2((first_action - 10.0).max(80.0), 30.0),
             ),
-            &heading,
+            &favorites_heading(self.platform, platform_favorites.len(), tight),
             pal,
         );
         // Import / export sit next to the favourite actions like the original
@@ -1751,6 +1754,28 @@ mod tests {
             });
         }
         (app, dir, context)
+    }
+
+    #[test]
+    fn favorites_heading_fits_the_minimum_and_design_windows_at_maximum_font() {
+        let ctx = egui::Context::default();
+        theme::install_preview_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let largest = FontId::proportional(theme::scale_font_size(14.0, 130.0));
+            for size in [MIN_SIZE, DESIGN_SIZE] {
+                let width = size[0] - SIDEBAR_W - CONTENT_PAD * 2.0 - 8.0;
+                let tight = width < 760.0;
+                let available = width - 4.0 * if tight { 80.0 } else { 104.0 } - 3.0 * 6.0 - 10.0;
+                for platform in Platform::ALL {
+                    let title = favorites_heading(platform, 10_000, tight);
+                    assert!(
+                        measure(ui.painter(), &title, &largest) <= available,
+                        "{title}"
+                    );
+                    assert_eq!(title.contains("本地收藏"), !tight);
+                }
+            }
+        });
     }
 
     #[test]
