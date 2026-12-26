@@ -876,15 +876,23 @@ fn av_delta_ms(timestamps: [Option<u32>; 2]) -> Option<i64> {
 struct TrackWatchdog {
     elapsed: Duration,
     last_advance: [Option<Duration>; 2],
+    declared_single: Option<usize>,
 }
 
 impl TrackWatchdog {
-    fn start(flags: u8, previous: [Option<u32>; 2]) -> Self {
-        let mut watch = Self::default();
+    fn start(flags: u8, high_water: [Option<u32>; 2]) -> Self {
+        let mut watch = Self {
+            declared_single: match flags {
+                4 => Some(0),
+                1 => Some(1),
+                _ => None,
+            },
+            ..Self::default()
+        };
         // On a reconnect keep guarding previously seen tracks that the new
         // stream still declares, with a fresh grace period for interleaving.
         for (slot, bit) in [4, 1].into_iter().enumerate() {
-            if flags & bit != 0 && previous[slot].is_some() {
+            if flags & bit != 0 && high_water[slot].is_some() {
                 watch.advance(slot);
             }
         }
@@ -897,6 +905,20 @@ impl TrackWatchdog {
 
     fn advance(&mut self, slot: usize) {
         self.last_advance[slot] = Some(self.elapsed);
+    }
+
+    fn observe_media(&mut self, slot: usize, timestamp: u32, high_water: &mut [Option<u32>; 2]) {
+        if high_water[slot].is_some_and(|previous| timestamp <= previous) {
+            return;
+        }
+        // A header followed by EOF cannot establish a new track layout.
+        // Commit a single-track transition only on matching media progress.
+        // A contradicting first packet also cancels the tentative removal.
+        if self.declared_single.take() == Some(slot) {
+            high_water[1 - slot] = None;
+        }
+        self.advance(slot);
+        high_water[slot] = Some(timestamp);
     }
 
     fn stalled(&self) -> bool {
@@ -2853,11 +2875,7 @@ fn pump_response(
                     }
                     if media {
                         let slot = if tag.kind() == 8 { 0 } else { 1 };
-                        if media_high_water[slot].is_none_or(|previous| tag.timestamp() > previous)
-                        {
-                            watchdog.advance(slot);
-                            media_high_water[slot] = Some(tag.timestamp());
-                        }
+                        watchdog.observe_media(slot, tag.timestamp(), &mut media_high_water);
                         last_raw_ts[slot] = Some(raw_timestamp);
                         last_out_ts[slot] = Some(tag.timestamp());
                         pending_media_tags = pending_media_tags.saturating_add(1);
@@ -3074,6 +3092,68 @@ mod tests {
         assert_eq!(width(), Some(1280));
         primary.finish(RelayConnectionState::Ended, None);
         assert_eq!(width(), Some(1280));
+    }
+
+    #[test]
+    fn completed_probe_cannot_revive_stalled_media_or_reset_the_player_bitrate() {
+        use crate::core::Platform;
+        use crate::playback::{HintSpec, PlaybackEvent, RelayTelemetry, SessionHints};
+        use crate::room_state::{RoomObservation, RoomState};
+        let store = Arc::new(Mutex::new(RelayStatistics::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = HintSpec::new(Platform::Douyin, "123", "synthetic", "synthetic");
+        spec.relay = true;
+        let hints = SessionHints::prepare_in(dir.path(), spec).unwrap();
+        let start = Instant::now();
+        let sample = |seconds| {
+            let telemetry = RelayTelemetry::from_statistics(&snapshot_with_timing(&store));
+            hints.observe_at(
+                &PlaybackEvent::RelayStatistics { telemetry },
+                start + Duration::from_secs(seconds),
+            );
+        };
+        let state = || std::fs::read_to_string(&hints.paths().state).unwrap();
+        let bitrate = || std::fs::read_to_string(&hints.paths().bitrate).unwrap();
+        let primary = StreamStatistics::begin(store.clone(), None);
+        primary.attempt(false);
+        primary.forwarded_batch(512, 100);
+        sample(0);
+        primary.forwarded_batch(2_000_000, 100);
+        sample(2);
+        assert_eq!(bitrate(), "8000");
+        let offline = RoomObservation {
+            state: RoomState::Offline,
+            title: None,
+            note: String::new(),
+        };
+        hints.observe_room(&offline);
+        let probe = StreamStatistics::begin(store.clone(), None);
+        probe.attempt(false);
+        probe.forwarded(4096, true);
+        drop(probe);
+        sample(4);
+        assert_eq!(snapshot_with_timing(&store).forwarded_tags, 201);
+        assert_eq!(state(), "OFFLINE");
+        assert_eq!(bitrate(), "8000");
+        primary.forwarded_batch(2_000_000, 2);
+        sample(6);
+        assert_eq!(state(), "LIVE");
+        let overlapping = StreamStatistics::begin(store.clone(), None);
+        overlapping.attempt(false);
+        overlapping.forwarded(3_000_000, true);
+        sample(7);
+        drop(overlapping);
+        primary.forwarded_batch(2_000_000, 2);
+        sample(8);
+        assert_eq!(bitrate(), "8000");
+        drop(primary);
+        hints.observe_room(&offline);
+        let replacement = StreamStatistics::begin(store.clone(), None);
+        replacement.attempt(false);
+        replacement.forwarded(512, true);
+        sample(10);
+        assert_eq!(state(), "LIVE");
+        assert_eq!(bitrate(), "");
     }
 
     #[test]
@@ -3736,6 +3816,47 @@ mod tests {
             watch.read_for(MEDIA_PROGRESS_TIMEOUT);
             watch.advance(0);
             assert_eq!(watch.stalled(), stalled);
+        }
+    }
+
+    #[test]
+    fn empty_single_track_response_does_not_erase_previous_track_history() {
+        for (flags, moving) in [(4, 0), (1, 1)] {
+            for duplicate in [false, true] {
+                let mut high_water = [None, None];
+                let mut both = TrackWatchdog::start(5, high_water);
+                both.observe_media(0, 1200, &mut high_water);
+                both.observe_media(1, 1200, &mut high_water);
+                // This response ends without forwarding any new media.
+                let mut empty = TrackWatchdog::start(flags, high_water);
+                if duplicate {
+                    empty.observe_media(moving, 1200, &mut high_water);
+                }
+                assert_eq!(high_water, [Some(1200), Some(1200)]);
+                let mut resumed = TrackWatchdog::start(5, high_water);
+                resumed.read_for(MEDIA_PROGRESS_TIMEOUT);
+                resumed.observe_media(moving, 2000, &mut high_water);
+                assert!(resumed.stalled());
+            }
+        }
+    }
+
+    #[test]
+    fn generic_reconnect_header_does_not_rearm_a_removed_track() {
+        for (single_track_flags, moving) in [(4, 0), (1, 1)] {
+            let mut high_water = [Some(1234), Some(1230)];
+            let mut single = TrackWatchdog::start(single_track_flags, high_water);
+            single.observe_media(moving, 2000, &mut high_water);
+            assert_eq!(high_water[1 - moving], None);
+            let mut watch = TrackWatchdog::start(5, high_water);
+            watch.read_for(MEDIA_PROGRESS_TIMEOUT);
+            watch.observe_media(moving, 3000, &mut high_water);
+            assert!(!watch.stalled());
+            // A real packet from the missing peer enables protection again.
+            watch.observe_media(1 - moving, 3000, &mut high_water);
+            watch.read_for(MEDIA_PROGRESS_TIMEOUT);
+            watch.observe_media(moving, 4000, &mut high_water);
+            assert!(watch.stalled());
         }
     }
 

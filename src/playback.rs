@@ -129,10 +129,22 @@ pub struct VideoEdge {
     pub pts_ms: u32,
 }
 
+/// Counters for one player connection, distinct from process-wide totals
+/// that also include short-lived player probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStreamProgress {
+    pub connection: u64,
+    pub attempt: u64,
+    pub tags: u64,
+    pub bytes: u64,
+}
+
 /// A bounded, public-safe view of relay counters. Never carries the private
 /// loopback URL, its session token, platform headers or upstream media URL.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_progress: Option<RelayStreamProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_edge: Option<VideoEdge>,
     pub active_streams: usize,
@@ -251,6 +263,14 @@ impl RelayTelemetry {
             .filter(|state| matches!(*state, "offline" | "replay_unavailable" | "verification"))
             .map(str::to_owned);
         Self {
+            stream_progress: selected
+                .filter(|c| c.state == State::Streaming && statistics.active_streams == 1)
+                .map(|c| RelayStreamProgress {
+                    connection: c.id,
+                    attempt: c.upstream_attempts,
+                    tags: c.forwarded_tags,
+                    bytes: c.forwarded_bytes,
+                }),
             video_edge,
             active_streams: statistics.active_streams,
             total_streams: statistics.total_streams,
@@ -893,6 +913,16 @@ pub fn plan_with_preferences(
                 .any(|arg| arg.to_ascii_lowercase().starts_with("/title="))
             {
                 args.push(format!("/title={title}").into());
+            }
+            // PotPlayer does not infer the site origin from a bare CDN URL.
+            // Relays clear headers. Never forward arbitrary headers or cookies.
+            if stream.headers.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("referer") && value == "https://live.bilibili.com/"
+            }) && !preferences.potplayer_extra_args.iter().any(|arg| {
+                arg.split_once('=')
+                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case("/referer"))
+            }) {
+                args.push("/referer=https://live.bilibili.com/".into());
             }
             args.extend(preferences.potplayer_extra_args.iter().map(OsString::from));
         }
@@ -1754,12 +1784,12 @@ struct BitrateHint {
 }
 
 impl BitrateHint {
-    fn measure(&mut self, telemetry: &RelayTelemetry, at: Instant) -> Option<u32> {
-        let current = (telemetry.total_streams, telemetry.reconnects, at);
+    fn measure(&mut self, progress: RelayStreamProgress, at: Instant) -> Option<u32> {
+        let current = (progress.connection, progress.attempt, at);
         let elapsed = self
             .sample
             .replace(current)
-            .filter(|(count, retries, _)| (*count, *retries) == (current.0, current.1))
+            .filter(|(id, attempt, _)| (*id, *attempt) == (current.0, current.1))
             .map(|(_, _, previous)| at.saturating_duration_since(previous))
             .filter(|gap| *gap <= Duration::from_secs(6));
         if elapsed.is_none() {
@@ -1769,7 +1799,7 @@ impl BitrateHint {
         }
         let _ = self
             .estimator
-            .observe(telemetry.forwarded_bytes, elapsed.unwrap_or_default());
+            .observe(progress.bytes, elapsed.unwrap_or_default());
         self.estimator.shown.filter(|rate| *rate > 0)
     }
 }
@@ -1782,7 +1812,7 @@ struct HintState {
     state: Mutex<String>,
     wait_for_live: bool,
     /// Progress, not the mere existence of a stream, suppresses redundant room probes.
-    last_media: Mutex<Option<(u64, Instant)>>,
+    last_media: Mutex<Option<(u64, u64, Instant)>>,
     last_relay_hint: Mutex<Option<&'static str>>,
     nominal_bitrate: Option<u32>,
     bitrate: Mutex<BitrateHint>,
@@ -2016,21 +2046,27 @@ impl SessionHints {
                 }
             }
         }
-        // Metadata, headers and concurrent probes also increment the byte
-        // counter. Require unambiguous media before overriding a room poll.
-        let progress = if telemetry.state == "streaming"
-            && telemetry.active_streams == 1
-            && telemetry.forwarded_tags > 0
-        {
-            let mut last = self.0.last_media.lock().unwrap_or_else(|e| e.into_inner());
-            let advances = last.is_none_or(|(tags, _)| telemetry.forwarded_tags > tags);
-            if advances {
-                *last = Some((telemetry.forwarded_tags, at));
-            }
-            advances
-        } else {
-            false
-        };
+        // A probe can start and finish between samples. Only the selected
+        // connection's counters describe its progress. Fall back to the old
+        // aggregate representation for telemetry without a stream snapshot.
+        let stream = telemetry.stream_progress.unwrap_or(RelayStreamProgress {
+            connection: telemetry.total_streams,
+            attempt: telemetry.reconnects,
+            tags: telemetry.forwarded_tags,
+            bytes: telemetry.forwarded_bytes,
+        });
+        let progress =
+            if telemetry.state == "streaming" && telemetry.active_streams == 1 && stream.tags > 0 {
+                let mut last = self.0.last_media.lock().unwrap_or_else(|e| e.into_inner());
+                let advances =
+                    last.is_none_or(|(id, tags, _)| id != stream.connection || stream.tags > tags);
+                if advances {
+                    *last = Some((stream.connection, stream.tags, at));
+                }
+                advances
+            } else {
+                false
+            };
         // Sample the already mapped video PTS on the existing telemetry
         // cadence. A simultaneous probe cannot identify the playing stream.
         let mut edge = self.0.paths.state.as_os_str().to_os_string();
@@ -2063,8 +2099,13 @@ impl SessionHints {
                 self.write_state(&room_state_hint_text(self.0.platform, RoomState::Live));
             }
         }
+        if telemetry.active_streams > 1 {
+            // Skip the ambiguous sample. The next unambiguous measurement
+            // must still match the same connection, attempt and time window.
+            return;
+        }
         let mut bitrate = self.0.bitrate.lock().unwrap_or_else(|e| e.into_inner());
-        if telemetry.state != "streaming" || telemetry.active_streams > 1 {
+        if telemetry.state != "streaming" {
             bitrate.sample = None;
             return;
         }
@@ -2078,7 +2119,7 @@ impl SessionHints {
             bitrate.sample = None;
             declared
         } else {
-            bitrate.measure(telemetry, at)
+            bitrate.measure(stream, at)
         };
         if desired != bitrate.published {
             let text = desired.map(|kbps| kbps.to_string()).unwrap_or_default();
@@ -2093,14 +2134,14 @@ impl SessionHints {
             .last_media
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|(_, at)| now.saturating_duration_since(at) < ROOM_STATE_POLL)
+            .is_some_and(|(_, _, at)| now.saturating_duration_since(at) < ROOM_STATE_POLL)
     }
 
     fn finish_room_poll(&self, started: Instant, observation: &RoomObservation) {
         // Only serialize publication, never a platform request. A live media
         // sample arriving during a slow check takes precedence over its reply.
         let last = self.0.last_media.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|(_, at)| at < started) {
+        if last.is_none_or(|(_, _, at)| at < started) {
             self.observe_room(observation);
         }
     }
@@ -2487,6 +2528,12 @@ pub fn run_mpv_helper(refresh_request: Option<&str>) -> Result<()> {
     );
     let settings = Settings {
         yt_dlp: request.yt_dlp,
+        // The existing player is consuming a direct Bili stream. Use the
+        // same cross-format quality ranking on refresh as at launch.
+        playback: PlaybackPreferences {
+            relay_bili: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let resolved = if let Some(root) = request.vault {

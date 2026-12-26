@@ -2225,7 +2225,7 @@ pub fn resolve_with_hints(
     // Revalidate even when a Target was manually constructed instead of parsed.
     Target::parse(&format!("{}:{}", target.platform, target.room))?;
     match target.platform {
-        Platform::Bili => match resolve_bili(target, cookie) {
+        Platform::Bili => match resolve_bili(target, cookie, settings.playback.relay_bili) {
             Ok(result) => Ok(result),
             Err(error)
                 if matches!(

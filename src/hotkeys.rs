@@ -1119,7 +1119,12 @@ mod windows_impl {
                 .unwrap();
             let errors = manager.apply(&bindings);
             assert!(errors.is_empty(), "{errors:?}");
-            assert_eq!(manager.registered_count(), 10);
+            assert_eq!(manager.registered_count(), HotkeyAction::ALL.len());
+            // Disabling one action must release its registration immediately.
+            bindings.set_spec(HotkeyAction::SpeedDown, "").unwrap();
+            let errors = manager.apply(&bindings);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(manager.registered_count(), HotkeyAction::ALL.len() - 1);
             let _ = manager.poll();
             manager.clear();
             assert_eq!(manager.registered_count(), 0);

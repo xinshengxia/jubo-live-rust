@@ -131,7 +131,7 @@ pub struct BroadcastResolver {
 impl BroadcastResolver {
     pub fn new(
         target: Target,
-        settings: Settings,
+        mut settings: Settings,
         vault: CookieVault,
         initial: Option<ResolvedStream>,
     ) -> Self {
@@ -141,6 +141,9 @@ impl BroadcastResolver {
             Duration::ZERO
         };
         let wait = settings.playback.wait_for_live;
+        // A standalone relay may inherit a user's direct-player preference.
+        // Its own upstream must still prefer FLV on every resolution.
+        settings.playback.relay_bili = true;
         Self::with_backend(
             Arc::new(OfficialBackend {
                 target,

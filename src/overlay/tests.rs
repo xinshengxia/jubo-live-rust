@@ -483,16 +483,45 @@ fn stale_chat_after_suspension_does_not_absorb_a_fresh_repeat() {
     options.behavior.delay_ms = 5000;
     options.behavior.merge_window_ms = 15000;
     let (mut overlay, tx, _) = chat_overlay(options);
+    let frame = Instant::now();
     tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
-    overlay.drain_events(0.0);
+    overlay.drain_events_at(0.0, frame);
     let original = overlay.pending[0].message.id.clone();
     overlay.drain_events(10.0);
     assert_eq!(overlay.pending.len(), 1);
+    let frame = Instant::now();
     tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
-    overlay.drain_events(10.1);
+    overlay.drain_events_at(10.1, frame);
     assert_eq!(overlay.pending.len(), 1);
     assert_ne!(overlay.pending[0].message.id, original);
     assert_eq!(overlay.pending[0].release_at, 15.1);
+}
+
+#[test]
+fn unread_chat_consumes_only_the_remaining_display_delay() {
+    for (age, remaining) in [(6, Some(4.0)), (11, Some(0.0)), (16, None)] {
+        let mut options = OverlaySettings::default();
+        options.behavior.delay_ms = 10_000;
+        let (mut overlay, tx, _) = chat_overlay(options);
+        let before = Instant::now();
+        tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+        let after = Instant::now();
+        let frame = after + Duration::from_secs(age);
+        overlay.drain_events_at(20.0, frame);
+        match remaining {
+            Some(seconds) => {
+                assert_eq!(overlay.pending.len(), 1);
+                let wait = overlay.pending[0].release_at - 20.0;
+                let tolerance = after.duration_since(before).as_secs_f64() + 1e-8;
+                assert!((wait - seconds).abs() <= tolerance, "age={age} wait={wait}");
+                assert_eq!(overlay.receiver.dropped_count(), 0);
+            }
+            None => {
+                assert!(overlay.pending.is_empty());
+                assert_eq!(overlay.receiver.dropped_count(), 1);
+            }
+        }
+    }
 }
 
 #[test]
@@ -529,8 +558,9 @@ fn hidden_overlay_discards_waiting_chat_but_keeps_sc_and_deletes() {
         tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
         keys.send(toggle).unwrap();
         overlay.apply_hotkeys(&ctx);
+        let frame = Instant::now();
         tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
-        overlay.drain_events(0.2);
+        overlay.drain_events_at(0.2, frame);
         assert_eq!(overlay.pending.len(), 1);
         assert_eq!(overlay.pipeline.count(&overlay.pending[0].message.id), 1);
         assert_eq!(overlay.pending[0].release_at, 2.2);
@@ -672,6 +702,7 @@ fn chat_delay_changes_retime_the_fifo_and_preserve_merge_ids() {
     options.behavior.delay_ms = 5000;
     options.behavior.admission_per_second = 4;
     let (mut overlay, tx, _) = chat_overlay(options);
+    let frame = Instant::now();
     for text in ["first", "first", "second"] {
         tx.try_send(DanmakuEvent::Message(DanmakuMessage {
             text: text.to_owned(),
@@ -680,7 +711,7 @@ fn chat_delay_changes_retime_the_fifo_and_preserve_merge_ids() {
         .unwrap();
     }
     for _ in 0..4 {
-        overlay.drain_events(1.0);
+        overlay.drain_events_at(1.0, frame);
     }
     assert_eq!(overlay.pending.len(), 2);
     overlay.apply_extended_hotkey(OverlayHotkey::DelayLess);

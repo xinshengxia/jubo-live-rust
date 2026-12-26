@@ -6,6 +6,9 @@
 //!   LIVE_HUB_ACCEPTANCE_OVERLAY_SCRIPT  path to scripts/Acceptance-Overlay.ps1
 //!   LIVE_HUB_ACCEPTANCE_OVERLAY_EXE     path to the built live-hub-rust.exe
 //!   LIVE_HUB_ACCEPTANCE_OVERLAY_EVIDENCE directory for JSON/PNG evidence
+//!
+//! The harness captures only its own windows. Run the PowerShell script with
+//! -CaptureScreen separately to opt into a capture of the composited desktop.
 
 #[cfg(feature = "gui")]
 #[test]

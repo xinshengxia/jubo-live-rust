@@ -40,7 +40,7 @@ const LINE_HEIGHT_FACTOR: f32 = 1.35;
 pub const MAX_ACTIVE_DANMAKU: usize = 600;
 const MAX_PENDING_DANMAKU: usize = 128;
 // The configured display delay and reserved slot are already in release_at.
-const CHAT_FRESHNESS_GRACE_SECS: f64 = 5.0;
+const CHAT_FRESHNESS_GRACE: Duration = Duration::from_secs(5);
 const MAX_DANMAKU_PER_FRAME: usize = 32;
 /// Hard cap of retained paid-message cards. The legacy renderer kept up to 200
 /// cards and scrolled the overflow instead of dropping cards.
@@ -3089,13 +3089,17 @@ impl Overlay {
     }
 
     fn drain_events(&mut self, now: f64) {
+        self.drain_events_at(now, Instant::now());
+    }
+
+    fn drain_events_at(&mut self, now: f64, frame: Instant) {
         // A suspended window must not replay an old burst or merge fresh
         // messages into a group whose display deadline has long passed.
         let active = self.scheduler.active().len();
         self.scheduler.advance(now);
         let before = self.pending.len();
         self.pending
-            .retain(|entry| now - entry.release_at <= CHAT_FRESHNESS_GRACE_SECS);
+            .retain(|entry| now - entry.release_at <= CHAT_FRESHNESS_GRACE.as_secs_f64());
         if self.pending.len() != before || self.scheduler.active().len() != active {
             self.retain_live_chat();
         }
@@ -3105,13 +3109,18 @@ impl Overlay {
             self.reflow_pending = true;
         }
         // Both a count and a time budget prevent bursts from monopolizing a frame.
+        let delay = Duration::from_millis(u64::from(self.options.behavior.delay_ms));
+        let chat_cutoff = frame.checked_sub(delay + CHAT_FRESHNESS_GRACE);
         let deadline = Instant::now() + Duration::from_millis(2);
         for _ in 0..MAX_DANMAKU_PER_FRAME * 16 {
             if Instant::now() >= deadline {
                 break;
             }
-            match self.receiver.try_recv() {
-                Ok(DanmakuEvent::Message(mut message)) => {
+            let Ok((received, event)) = self.receiver.try_recv_since(chat_cutoff) else {
+                break;
+            };
+            match event {
+                DanmakuEvent::Message(mut message) => {
                     self.stats_received = self.stats_received.saturating_add(1);
                     if self.user_hidden || !self.settings.danmaku_visible {
                         self.stats_hidden = self.stats_hidden.saturating_add(1);
@@ -3137,9 +3146,12 @@ impl Overlay {
                     } else {
                         String::new()
                     };
+                    // Time already spent in the inbox counts towards the user's
+                    // delay. An overdue burst still goes through the rate gate.
+                    let elapsed = frame.saturating_duration_since(received).min(delay);
                     match self.pipeline.admit_for_display(
                         message,
-                        now,
+                        now - elapsed.as_secs_f64(),
                         prefix,
                         self.pending.len() < MAX_PENDING_DANMAKU,
                     ) {
@@ -3160,24 +3172,23 @@ impl Overlay {
                         }
                     }
                 }
-                Ok(DanmakuEvent::SuperChat(super_chat)) => {
+                DanmakuEvent::SuperChat(super_chat) => {
                     let _ = self.super_chats.push_with_scale(
                         now,
                         &super_chat,
                         self.options.sc_duration_scale_percent,
                     );
                 }
-                Ok(DanmakuEvent::DeleteSuperChat(id)) => {
+                DanmakuEvent::DeleteSuperChat(id) => {
                     let _ = self.super_chats.remove(&id);
                 }
-                Ok(DanmakuEvent::Status(status)) => {
+                DanmakuEvent::Status(status) => {
                     self.status = status;
                     self.status_at = Instant::now();
                 }
-                Ok(DanmakuEvent::Live(event)) => {
+                DanmakuEvent::Live(event) => {
                     self.admit_live_event(event, now);
                 }
-                Err(_) => break,
             }
         }
         self.super_chats.prune(now);

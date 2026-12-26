@@ -42,14 +42,13 @@ fn anonymous_douyin_room_resolve_and_danmaku_handshake() {
         .expect("anonymous Douyin room resolve must return a media address");
     assert!(
         resolved.url.starts_with("https://"),
-        "unexpected media scheme: {}",
-        resolved.url
+        "anonymous playback expected an HTTPS media address"
     );
     assert!(
         !resolved.title.is_empty(),
         "resolve should carry the real room title"
     );
-    eprintln!("resolved title: {}", resolved.title);
+    eprintln!("resolved a live address with a title");
 
     let (sender, receiver) = danmaku::bounded_channel(512);
     let cancellation = danmaku::Cancellation::new();
@@ -61,7 +60,7 @@ fn anonymous_douyin_room_resolve_and_danmaku_handshake() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut connected = false;
     let mut messages = 0_usize;
-    let mut statuses: Vec<String> = Vec::new();
+    let mut status_count = 0_usize;
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(DanmakuEvent::Message(_)) => messages += 1,
@@ -69,9 +68,7 @@ fn anonymous_douyin_room_resolve_and_danmaku_handshake() {
                 if status.contains("已连接") {
                     connected = true;
                 }
-                if !statuses.contains(&status) {
-                    statuses.push(status);
-                }
+                status_count += 1;
             }
             Ok(_) => {}
             Err(_) => {}
@@ -79,13 +76,10 @@ fn anonymous_douyin_room_resolve_and_danmaku_handshake() {
     }
     cancellation.cancel();
     let result = worker.join().expect("danmaku worker panicked");
-    eprintln!("statuses: {statuses:?}; chat messages observed: {messages}");
+    eprintln!("status events: {status_count}; chat messages observed: {messages}");
     assert!(
         connected,
-        "anonymous Webcast handshake never reported 已连接: {statuses:?}"
+        "anonymous Webcast handshake never reported 已连接"
     );
-    assert!(
-        result.is_ok(),
-        "danmaku worker failed after cancel: {result:?}"
-    );
+    assert!(result.is_ok(), "danmaku worker failed after cancel");
 }

@@ -220,19 +220,20 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// Room ids, user names and 32-hex session ids are deliberately preserved so
 /// operators can correlate events.
 pub fn redact(text: &str) -> String {
-    static INLINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"<>]*|bearer[ \t]+["']?[^\s,"'<>]+"#)
-            .expect("diagnostic URL and bearer pattern")
+    static BEARER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)bearer[ \t]+["']?[^\s,"'<>]+"#).expect("diagnostic bearer pattern")
     });
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"<>]*"#).expect("diagnostic URL pattern")
+    });
+    // A URL may contain an apostrophe. It can also absorb the word "Bearer"
+    // in an adjacent quoted list item, so protect the value before URLs.
+    let text = BEARER.replace_all(text, "Bearer ***");
     let mut out = String::with_capacity(text.len());
     let mut offset = 0;
-    for found in INLINE.find_iter(text) {
+    for found in URL.find_iter(&text) {
         out.push_str(&text[offset..found.start()]);
-        if found.as_str().starts_with(['b', 'B']) {
-            out.push_str("Bearer ***");
-        } else {
-            out.push_str(&redact_url(found.as_str()));
-        }
+        out.push_str(&redact_url(found.as_str()));
         offset = found.end();
     }
     out.push_str(&text[offset..]);
@@ -245,6 +246,16 @@ fn redact_url(url: &str) -> String {
     };
     let scheme = &url[..scheme_end + 3];
     let rest = &url[scheme_end + 3..];
+    // Adjacent URLs without whitespace can put the second address's userinfo
+    // in what looks like the first address's path. Omit ambiguous groups.
+    if rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .contains("://")
+    {
+        return "[URL]".to_owned();
+    }
     let authority_end = rest
         .find(|ch: char| matches!(ch, '/' | '?' | '#'))
         .unwrap_or(rest.len());
@@ -411,6 +422,20 @@ mod tests {
             redact("ws://user:pw@127.0.0.1:7777/ws?key=1"),
             "ws://127.0.0.1:7777/ws?<redacted>"
         );
+    }
+
+    #[test]
+    fn quoted_diagnostics_keep_adjacent_credentials_out_of_url_paths() {
+        for sample in [
+            "['https://example.invalid/one','https://SYNTH_USER@example.invalid/two']",
+            "['https://example.invalid/one','Bearer SYNTH_VALUE']",
+            "https://example.invalid/o'ne?trace=SYNTH_QUERY",
+            "https://example.invalid/one?trace=a'SYNTH_QUERY",
+        ] {
+            let output = redact(&format!("input={sample} room=123"));
+            assert!(!output.contains("SYNTH_"));
+            assert!(output.ends_with(" room=123"));
+        }
     }
 
     #[test]

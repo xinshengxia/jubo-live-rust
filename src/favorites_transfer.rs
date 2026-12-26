@@ -86,6 +86,7 @@ pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favori
             "state.json"
                 | ".store.lock"
                 | ".douyin-verify.lock"
+                | ".douyin-verify-last"
                 | "ai"
                 | "credentials"
                 | "browser-login"
@@ -124,16 +125,22 @@ fn exporting_cannot_replace_the_active_state_or_managed_data() {
     std::fs::create_dir(&nested).unwrap();
     let state = root.join("state.json");
     std::fs::write(&state, b"keep").unwrap();
+    let cooldown = root.join(".douyin-verify-last");
+    std::fs::write(&cooldown, b"123 2").unwrap();
     for path in [
         state.clone(),
         nested.join("../state.json"),
         root.join("STATE.JSON"),
         nested.join("test.json"),
         root.join(".store.lock"),
+        root.join(".douyin-verify.lock"),
+        cooldown.clone(),
+        root.join(".DOUYIN-VERIFY-LAST"),
     ] {
         assert!(write_favorites_export(root, &path, &[]).is_err());
     }
     assert_eq!(std::fs::read(state).unwrap(), b"keep");
+    assert_eq!(std::fs::read(cooldown).unwrap(), b"123 2");
     for folder in [
         "browser-login/douyin-0123456789abcdef0123456789abcdef",
         "douyin-verify-profile",

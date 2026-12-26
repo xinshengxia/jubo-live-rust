@@ -4,6 +4,8 @@
     [string]$Fixture = '',
     [string]$Target = 'bili:7734200',
     [switch]$PlayerOnly,
+    # Explicit only: a desktop capture can include unrelated windows behind the overlay.
+    [switch]$CaptureScreen,
     [int]$X = -6000,
     [int]$Y = 100,
     [int]$Width = 960,
@@ -44,6 +46,7 @@ public static class AccWin
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT point, uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -75,6 +78,12 @@ public static class AccWin
     public static RECT ClientRectangle(IntPtr h) { RECT r; GetClientRect(h, out r); return r; }
     public static POINT ClientOrigin(IntPtr h) { POINT p; p.X = 0; p.Y = 0; ClientToScreen(h, ref p); return p; }
     public static IntPtr HitTest(int x, int y) { POINT p; p.X = x; p.Y = y; return WindowFromPoint(p); }
+    public static IntPtr DesktopHit(int x, int y)
+    {
+        POINT p; p.X = x; p.Y = y;
+        // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+        return ChildWindowFromPointEx(GetDesktopWindow(), p, 7);
+    }
 
     public static void Pump(int milliseconds)
     {
@@ -396,7 +405,7 @@ try {
     $result.capture = $capture
     Add-Step 'printwindow_capture' ([pscustomobject]@{ printwindow_ok = $capture.printwindow_ok; stats = $capture.stats })
 
-    # Click-through acceptance: move an invisible (WS_EX_LAYERED, alpha 0)
+    # Click-through acceptance: move a nearly invisible (WS_EX_LAYERED, alpha 1)
     # synthetic player onto the screen centre, then A/B hit-test with a 1x1
     # reference window as positive control. No focus is taken, no input is sent.
     $screenWidth = [AccWin]::GetSystemMetrics(0)
@@ -409,7 +418,8 @@ try {
     $targetY = [int][math]::Max(0, [math]::Min($screenHeight - $playerHeight, $pointY - [int]($playerHeight / 2)))
     $playerEx = [int64][AccWin]::GetWindowLongPtrW($playerHandle, -20)
     [void][AccWin]::SetWindowLongPtrW($playerHandle, -20, [IntPtr]($playerEx -bor 0x80000))
-    $alphaSet = [AccWin]::SetLayeredWindowAttributes($playerHandle, 0, 0, 2)
+    # Alpha zero also makes the backing player invisible to a hit test.
+    $alphaSet = [AccWin]::SetLayeredWindowAttributes($playerHandle, 0, 1, 2)
     # Raise the player above other normal windows (without activation) so the
     # follow watcher places the overlay directly above it; otherwise Chrome would
     # cover both and WindowFromPoint could not observe the overlay at all.
@@ -418,26 +428,40 @@ try {
     $overlayRect = [AccWin]::WindowRectangle($overlayHandle)
     $centerX = [int](($overlayRect.Left + $overlayRect.Right) / 2)
     $centerY = [int](($overlayRect.Top + $overlayRect.Bottom) / 2)
-    $onscreenCapture = Save-ScreenCapture $overlayRect.Left $overlayRect.Top ($overlayRect.Right - $overlayRect.Left) ($overlayRect.Bottom - $overlayRect.Top) (Join-Path $EvidenceDir 'overlay_onscreen_capture.png')
+    # A non-input desktop has no readable screen DC. Capture the owned window
+    # directly by default and keep desktop pixels separate from that evidence.
+    $onscreenCapture = $null
+    $windowCapture = Save-WindowCapture $overlayHandle (Join-Path $EvidenceDir 'overlay_center_window.png') (Join-Path $EvidenceDir 'overlay_center_window_rgb.png')
+    if ($CaptureScreen) {
+        $onscreenCapture = Save-ScreenCapture $overlayRect.Left $overlayRect.Top ($overlayRect.Right - $overlayRect.Left) ($overlayRect.Bottom - $overlayRect.Top) (Join-Path $EvidenceDir 'overlay_onscreen_capture.png')
+    }
     $clickThrough = [ordered]@{
         point = @($centerX, $centerY)
         screen = @($screenWidth, $screenHeight)
         player_layer_alpha_set = $alphaSet
         followed_onscreen = $followed
+        window_capture = $windowCapture
         onscreen_capture = $onscreenCapture
+        hit_test_api = 'WindowFromPoint'
         positive_control = $null
         hit = $null
         note = $null
         offscreen_again = $null
     }
-    # Positive control: a 1x1 normal window raised to the top proves the point is
+    # WindowFromPoint can skip static text; use a non-activating button instead.
+    # Positive control: a 1x1 window raised to the top proves the point is
     # hit-testable and that WindowFromPoint really inspects this screen area.
-    $referenceHandle = [AccWin]::CreateWindowExW(0x80, 'STATIC', 'LiveHubHitReference', ([uint32]2415919104), $centerX, $centerY, 1, 1, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+    $referenceHandle = [AccWin]::CreateWindowExW(0x08000080, 'BUTTON', 'LiveHubHitReference', ([uint32]2415919104), $centerX, $centerY, 1, 1, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
     if ($referenceHandle -ne [IntPtr]::Zero) {
-        [void][AccWin]::SetWindowPos($referenceHandle, [IntPtr]::Zero, $centerX, $centerY, 1, 1, 0x0010)
-        [void][AccWin]::ShowWindowAsync($referenceHandle, 4)
-        Start-Sleep -Milliseconds 300
+        [void][AccWin]::SetWindowPos($referenceHandle, [IntPtr](-1), $centerX, $centerY, 1, 1, 0x0050)
+        [AccWin]::Pump(300)
         $controlHit = [AccWin]::HitTest($centerX, $centerY)
+        if ($controlHit -eq [IntPtr]::Zero) {
+            # WindowFromPoint is unavailable on some non-input desktops. Use
+            # the same alternate API for the positive control and the overlay.
+            $clickThrough.hit_test_api = 'ChildWindowFromPointEx'
+            $controlHit = [AccWin]::DesktopHit($centerX, $centerY)
+        }
         $clickThrough.reference_window = ('0x' + ([int64]$referenceHandle).ToString('X'))
         $clickThrough.positive_control = [pscustomobject]@{ hwnd = ('0x' + ([int64]$controlHit).ToString('X')); class = [AccWin]::ClassName($controlHit); is_reference = ($controlHit -eq $referenceHandle) }
         [void][AccWin]::DestroyWindow($referenceHandle)
@@ -445,7 +469,9 @@ try {
     } else {
         $clickThrough.note = '1x1 reference window could not be created'
     }
-    $hit = [AccWin]::HitTest($centerX, $centerY)
+    $hit = if ($clickThrough.hit_test_api -eq 'ChildWindowFromPointEx') {
+        [AccWin]::DesktopHit($centerX, $centerY)
+    } else { [AccWin]::HitTest($centerX, $centerY) }
     $clickThrough.hit = [pscustomobject]@{
         hwnd = ('0x' + ([int64]$hit).ToString('X'))
         class = if ($hit -eq [IntPtr]::Zero) { '' } else { [AccWin]::ClassName($hit) }
@@ -459,9 +485,14 @@ try {
     Add-Step 'click_through' $clickThrough
 
     $aboveHandle = [AccWin]::GetWindow($playerHandle, 3)
+    # The card interaction window can sit between the player and the renderer.
+    $candidate = $aboveHandle
+    for ($i = 0; $i -lt 256 -and $candidate -ne [IntPtr]::Zero -and $candidate -ne $overlayHandle; $i++) {
+        $candidate = [AccWin]::GetWindow($candidate, 3)
+    }
     $overlayZ = [ordered]@{
         window_above_player = ('0x' + ([int64]$aboveHandle).ToString('X'))
-        overlay_is_above_player = ($aboveHandle -eq $overlayHandle)
+        overlay_is_above_player = ($candidate -eq $overlayHandle)
         overlay_topmost = (([int64][AccWin]::GetWindowLongPtrW($overlayHandle, -20) -band 0x8) -ne 0)
     }
     $result.z_order = $overlayZ
@@ -484,6 +515,24 @@ try {
     }
     Add-Step 'close_player' $result.close
     $result.foreground.final = Get-ForegroundInfo
+    if (!$capture.printwindow_ok -or $capture.stats -notmatch 'rgb_nonzero=[1-9]' -or
+        !$windowCapture.printwindow_ok -or $windowCapture.stats -notmatch 'rgb_nonzero=[1-9]') {
+        throw 'Overlay window capture was empty or unavailable'
+    }
+    if (@($result.geometry | Where-Object { !$_.data.matched }).Count -or !$followed -or !$clickThrough.offscreen_again.matched) {
+        throw 'Overlay did not follow the player client area'
+    }
+    if (!$iconic -or !$overlayHidden -or !$restored -or !$playerHidden -or !$hideOverlayHidden -or !$reshown) {
+        throw 'Overlay visibility did not follow the player'
+    }
+    if (!$overlayZ.overlay_is_above_player) { throw 'Overlay was below the player' }
+    if (!$alphaSet -or !$clickThrough.positive_control.is_reference -or !$clickThrough.hit.is_player -or
+        (([Convert]::ToInt64($windowInfo.exstyle,16) -band 0x08000020) -ne 0x08000020)) {
+        throw 'Hit test did not confirm click-through'
+    }
+    if (!$playerExit -or !$overlayExited -or $overlayProcess.ExitCode -ne 0 -or $result.close.remaining_overlay_windows.Count) {
+        throw 'Player or overlay did not shut down cleanly'
+    }
 }
 catch {
     $result.error = ($_.Exception.Message -replace '\s+', ' ')

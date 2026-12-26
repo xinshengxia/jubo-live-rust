@@ -207,7 +207,7 @@ impl Cancellation {
 // Preserve arrival order while making room for paid-message/delete/control
 // events under a chat flood. Capacity is hard-bounded and producers never wait.
 struct EventQueueState {
-    queue: VecDeque<DanmakuEvent>,
+    queue: VecDeque<(Instant, DanmakuEvent)>,
     latest_status: Option<String>,
     capacity: usize,
     senders: usize,
@@ -216,6 +216,7 @@ struct EventQueueState {
 }
 struct EventQueue {
     bili_room: AtomicU64,
+    emoticon_request: AtomicU64,
     state: Mutex<EventQueueState>,
     wake: Condvar,
     emoticons: Mutex<(u64, rich::EmoticonDictionary)>,
@@ -278,11 +279,24 @@ impl EventSender {
 
     /// Publish the current room's dictionary to its own receiver.
     pub fn cache_emoticons(&self, dictionary: rich::EmoticonDictionary) {
-        if dictionary.is_empty() {
-            return;
+        if !dictionary.is_empty() {
+            self.publish_emoticons(self.begin_emoticon_request(), dictionary);
         }
-        if let Ok(mut current) = self.0.emoticons.lock() {
-            *current = (current.0.wrapping_add(1), dictionary);
+    }
+
+    // A reconnect can start a second fetch before the first one completes.
+    // Compare successful requests by issue order, not response arrival time.
+    fn begin_emoticon_request(&self) -> u64 {
+        self.0.emoticon_request.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn publish_emoticons(&self, request: u64, dictionary: rich::EmoticonDictionary) {
+        if !dictionary.is_empty()
+            && !self.receiver_closed()
+            && let Ok(mut current) = self.0.emoticons.lock()
+            && request > current.0
+        {
+            *current = (request, dictionary);
         }
     }
 
@@ -310,22 +324,21 @@ impl EventSender {
             // the first lower-priority event can discard an SC for a delete
             // while ordinary chat still occupies a later slot.
             let replace_same = matches!(&event, DanmakuEvent::Message(_));
-            let eviction = if state
-                .queue
-                .front()
-                .is_some_and(|old| event_priority(old) == 0 && (priority > 0 || replace_same))
-            {
-                Some(0)
-            } else {
-                state
-                    .queue
-                    .iter()
-                    .map(event_priority)
-                    .enumerate()
-                    .filter(|(_, old)| *old < priority || (replace_same && *old == priority))
-                    .min_by_key(|(_, old)| *old)
-                    .map(|(index, _)| index)
-            };
+            let eviction =
+                if state.queue.front().is_some_and(|(_, old)| {
+                    event_priority(old) == 0 && (priority > 0 || replace_same)
+                }) {
+                    Some(0)
+                } else {
+                    state
+                        .queue
+                        .iter()
+                        .map(|(_, old)| event_priority(old))
+                        .enumerate()
+                        .filter(|(_, old)| *old < priority || (replace_same && *old == priority))
+                        .min_by_key(|(_, old)| *old)
+                        .map(|(index, _)| index)
+                };
             if let Some(index) = eviction {
                 state.queue.remove(index);
                 state.dropped = state.dropped.saturating_add(1);
@@ -334,7 +347,7 @@ impl EventSender {
                 return Err(mpsc::TrySendError::Full(event));
             }
         }
-        state.queue.push_back(event);
+        state.queue.push_back((Instant::now(), event));
         drop(state);
         self.0.wake.notify_one();
         Ok(())
@@ -347,7 +360,7 @@ impl EventReceiver {
         if let Ok(mut state) = self.0.state.lock() {
             state
                 .queue
-                .retain(|event| !matches!(event, DanmakuEvent::Message(_)));
+                .retain(|(_, event)| !matches!(event, DanmakuEvent::Message(_)));
         }
     }
 
@@ -383,16 +396,31 @@ impl EventReceiver {
     }
 
     pub fn try_recv(&self) -> std::result::Result<DanmakuEvent, mpsc::TryRecvError> {
+        self.try_recv_since(None).map(|(_, event)| event)
+    }
+
+    /// A suspended overlay can have old chat waiting in the socket inbox
+    /// before the display scheduler has seen it. Never age out SC or deletes.
+    pub(crate) fn try_recv_since(
+        &self,
+        chat_cutoff: Option<Instant>,
+    ) -> std::result::Result<(Instant, DanmakuEvent), mpsc::TryRecvError> {
         let mut state = self
             .0
             .state
             .lock()
             .map_err(|_| mpsc::TryRecvError::Disconnected)?;
         if let Some(status) = state.latest_status.take() {
-            return Ok(DanmakuEvent::Status(status));
+            return Ok((Instant::now(), DanmakuEvent::Status(status)));
         }
-        if let Some(event) = state.queue.pop_front() {
-            return Ok(event);
+        while let Some((received, event)) = state.queue.pop_front() {
+            if matches!(event, DanmakuEvent::Message(_))
+                && chat_cutoff.is_some_and(|cutoff| received < cutoff)
+            {
+                state.dropped = state.dropped.saturating_add(1);
+                continue;
+            }
+            return Ok((received, event));
         }
         Err(if state.senders == 0 {
             mpsc::TryRecvError::Disconnected
@@ -414,7 +442,7 @@ impl EventReceiver {
             if let Some(status) = state.latest_status.take() {
                 return Ok(DanmakuEvent::Status(status));
             }
-            if let Some(event) = state.queue.pop_front() {
+            if let Some((_, event)) = state.queue.pop_front() {
                 return Ok(event);
             }
             if state.senders == 0 {
@@ -438,6 +466,7 @@ impl EventReceiver {
 pub fn bounded_channel(capacity: usize) -> (EventSender, EventReceiver) {
     let shared = Arc::new(EventQueue {
         bili_room: AtomicU64::new(0),
+        emoticon_request: AtomicU64::new(0),
         emoticons: Mutex::default(),
         state: Mutex::new(EventQueueState {
             queue: VecDeque::new(),
@@ -1819,6 +1848,7 @@ fn bili_once(
     let emoticon_source = active_source.clone();
     let emoticon_cancel = cancel.clone();
     let emoticon_sender = sender.clone();
+    let request = sender.begin_emoticon_request();
     let _ = thread::Builder::new()
         .name("bili-emoticons".into())
         .spawn(move || {
@@ -1827,7 +1857,7 @@ fn bili_once(
             }
             if let Some(dictionary) = fetch_bili_emoticons(emoticon_source.as_deref(), room) {
                 if !emoticon_cancel.is_cancelled() {
-                    emoticon_sender.cache_emoticons(dictionary);
+                    emoticon_sender.publish_emoticons(request, dictionary);
                 }
             }
         });
@@ -2943,6 +2973,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reconnect_emoticons_cannot_be_replaced_by_a_late_previous_response() {
+        let (sender, receiver) = bounded_channel(4);
+        let make = |url| {
+            let mut dictionary = rich::EmoticonDictionary::new();
+            assert!(dictionary.add("[微笑]", url));
+            dictionary
+        };
+        let first = sender.begin_emoticon_request();
+        let second = sender.begin_emoticon_request();
+        let newest = make("https://p9.douyinpic.com/b.webp");
+        sender.publish_emoticons(second, newest.clone());
+        sender.publish_emoticons(first, make("https://p3.douyinpic.com/a.webp"));
+        assert_eq!(receiver.emoticons_after(0), Some((second, newest)));
+        assert!(receiver.emoticons_after(second).is_none());
+    }
+
     fn chat(text: &str) -> DanmakuEvent {
         DanmakuEvent::Message(DanmakuMessage {
             image_url: None,
@@ -2989,6 +3036,34 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn display_cutoff_skips_only_expired_ordinary_chat() {
+        let (sender, receiver) = bounded_channel(6);
+        let paid: DanmakuEvent = serde_json::from_value(serde_json::json!({
+            "SuperChat": {
+                "id":"sc-keep", "user":"synthetic", "text":"paid",
+                "price_cents":100, "duration_secs":60
+            }
+        }))
+        .unwrap();
+        let delete = DanmakuEvent::DeleteSuperChat("sc-old".into());
+        for event in [chat("old"), paid.clone(), delete.clone(), chat("fresh")] {
+            sender.try_send(event).unwrap();
+        }
+        let cutoff = Instant::now() + Duration::from_secs(1);
+        sender.0.state.lock().unwrap().queue.back_mut().unwrap().0 = cutoff;
+        for expected in [paid, delete, chat("fresh")] {
+            let (arrived, event) = receiver.try_recv_since(Some(cutoff)).unwrap();
+            assert_eq!(event, expected);
+            if matches!(event, DanmakuEvent::Message(_)) {
+                assert_eq!(arrived, cutoff);
+            }
+        }
+        assert_eq!(receiver.dropped_count(), 1);
+        sender.try_send(chat("raw")).unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), chat("raw"));
     }
 
     #[test]

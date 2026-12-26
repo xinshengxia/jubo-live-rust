@@ -121,6 +121,44 @@ fn potplayer_plan_passes_url_title_and_new_window_as_separate_arguments() {
 }
 
 #[test]
+fn potplayer_uses_only_the_public_bili_origin_and_respects_custom_values() {
+    let mut stream = synthetic_stream();
+    stream
+        .headers
+        .insert("rEfErEr".into(), "https://live.bilibili.com/".into());
+    stream.headers.insert("Cookie".into(), "fixture".into());
+    let arguments = |stream: &ResolvedStream, options: Vec<String>| {
+        let prefs = PlaybackPreferences {
+            potplayer_extra_args: options,
+            ..Default::default()
+        };
+        argument_text(
+            &playback::plan_with_preferences(
+                Player::PotPlayer,
+                "PotPlayerMini64.exe".into(),
+                stream,
+                &prefs,
+            )
+            .unwrap(),
+        )
+    };
+    let direct = arguments(&stream, vec![]);
+    assert_eq!(direct.len(), 4);
+    assert_eq!(direct[1], stream.url);
+    assert_eq!(direct[3], "/referer=https://live.bilibili.com/");
+    let custom = arguments(&stream, vec!["/Referer=https://example.invalid/".into()]);
+    assert_eq!(custom.len(), 4);
+    assert_eq!(custom[3], "/Referer=https://example.invalid/");
+    stream.headers.insert(
+        "rEfErEr".into(),
+        "https://live.bilibili.com/?room=fixture".into(),
+    );
+    assert_eq!(arguments(&stream, vec![]).len(), 3);
+    stream.headers.clear();
+    assert_eq!(arguments(&stream, vec![]).len(), 3);
+}
+
+#[test]
 fn user_agent_and_referer_headers_map_to_mpv_options_only() {
     let stream = ResolvedStream {
         url: "https://media.example.test/live.flv".into(),
