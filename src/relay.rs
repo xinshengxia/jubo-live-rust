@@ -425,6 +425,10 @@ fn snapshot_with_timing(store: &Mutex<RelayStatistics>) -> RelayStatistics {
         .find(|record| record.state == RelayConnectionState::Streaming)
     {
         snapshot.stream_info = active.flow.segment_info.as_deref().cloned();
+    } else if snapshot.connections.iter().any(|c| c.state.active()) {
+        // Preserve the last summary for completed sessions, but never report
+        // a previous response or an expired probe as the next active stream.
+        snapshot.stream_info = None;
     }
     snapshot
 }
@@ -531,6 +535,8 @@ impl StreamStatistics {
             record.waiting_state = None;
             record.flow.video_pts_ms = None;
             record.flow.segment_info = None;
+            record.av_delta_in_ms = None;
+            record.av_delta_out_ms = None;
         });
         if reconnect {
             self.log(
@@ -861,6 +867,43 @@ fn av_delta_ms(timestamps: [Option<u32>; 2]) -> Option<i64> {
     match (timestamps[0], timestamps[1]) {
         (Some(audio), Some(video)) => Some(i64::from(video) - i64::from(audio)),
         _ => None,
+    }
+}
+
+/// Charge time spent reading the upstream only. A player rebuilding its
+/// buffer can temporarily block both tracks on a downstream write.
+#[derive(Default)]
+struct TrackWatchdog {
+    elapsed: Duration,
+    last_advance: [Option<Duration>; 2],
+}
+
+impl TrackWatchdog {
+    fn start(flags: u8, previous: [Option<u32>; 2]) -> Self {
+        let mut watch = Self::default();
+        // On a reconnect keep guarding previously seen tracks that the new
+        // stream still declares, with a fresh grace period for interleaving.
+        for (slot, bit) in [4, 1].into_iter().enumerate() {
+            if flags & bit != 0 && previous[slot].is_some() {
+                watch.advance(slot);
+            }
+        }
+        watch
+    }
+
+    fn read_for(&mut self, duration: Duration) {
+        self.elapsed += duration;
+    }
+
+    fn advance(&mut self, slot: usize) {
+        self.last_advance[slot] = Some(self.elapsed);
+    }
+
+    fn stalled(&self) -> bool {
+        // FLV flags can advertise a missing track on a single-track stream.
+        // Once a track has actually started, its peer cannot renew its lease.
+        let oldest = self.last_advance.iter().flatten().min().copied();
+        self.elapsed - oldest.unwrap_or_default() >= MEDIA_PROGRESS_TIMEOUT
     }
 }
 
@@ -2567,8 +2610,6 @@ fn pump_response(
     // published at most once per second so per-tag work stays unchanged.
     let mut reported_discarded = 0_u64;
     let mut reported_epochs = 0_u64;
-    let mut last_raw_ts: [Option<u32>; 2] = [None, None];
-    let mut last_out_ts: [Option<u32>; 2] = [None, None];
     let mut next_clock_report = Instant::now();
     let mut media_high_water: [Option<u32>; 2] = [None, None];
     'attempts: loop {
@@ -2726,13 +2767,18 @@ fn pump_response(
             let mut write_buffer = Vec::with_capacity(WRITE_BATCH_BYTES * 2);
             let mut pending_media_tags = 0_u64;
             let mut pending_stable = false;
-            let mut media_deadline = Instant::now() + MEDIA_PROGRESS_TIMEOUT;
+            let mut watchdog = TrackWatchdog::start(header[4], media_high_water);
+            // Measure A/V interleave only within one response and clock epoch.
+            let mut clock_epoch = timeline.epochs();
+            let mut last_raw_ts = [None; 2];
+            let mut last_out_ts = [None; 2];
             // Some encoders write a codec header before onMetaData. Inspect
             // only the early tags of the already-open production stream.
             let mut metadata_remaining = 16;
             loop {
                 // Time spent writing to a paused player is not an upstream stall.
-                upstream.get_mut().deadline = Instant::now() + MEDIA_PROGRESS_TIMEOUT;
+                let read_start = Instant::now();
+                upstream.get_mut().deadline = read_start + MEDIA_PROGRESS_TIMEOUT;
                 let mut tag = match flv::read_tag_reusing(&mut upstream, &mut tag_buffer) {
                     Ok(Some(tag)) => {
                         if metadata_remaining > 0 {
@@ -2779,6 +2825,7 @@ fn pump_response(
                     }
                 };
                 let arrival = Instant::now();
+                watchdog.read_for(arrival.duration_since(read_start));
                 let media = matches!(tag.kind(), 8 | 9)
                     && !tag.is_codec_header()
                     && !tag.payload().is_empty();
@@ -2795,6 +2842,11 @@ fn pump_response(
                     );
                 }
                 if accepted {
+                    if clock_epoch != timeline.epochs() {
+                        clock_epoch = timeline.epochs();
+                        last_raw_ts = [None; 2];
+                        last_out_ts = [None; 2];
+                    }
                     if timeline.jumps() != reported_jumps {
                         reported_jumps = timeline.jumps();
                         statistics.timeline_jump(timeline.last_jump_ms());
@@ -2803,7 +2855,7 @@ fn pump_response(
                         let slot = if tag.kind() == 8 { 0 } else { 1 };
                         if media_high_water[slot].is_none_or(|previous| tag.timestamp() > previous)
                         {
-                            media_deadline = arrival + MEDIA_PROGRESS_TIMEOUT;
+                            watchdog.advance(slot);
                             media_high_water[slot] = Some(tag.timestamp());
                         }
                         last_raw_ts[slot] = Some(raw_timestamp);
@@ -2823,7 +2875,7 @@ fn pump_response(
                 if tag.as_bytes().len() <= TAG_RECYCLE_LIMIT {
                     tag_buffer = tag.into_bytes();
                 }
-                let media_stalled = arrival >= media_deadline;
+                let media_stalled = watchdog.stalled();
                 if media_stalled
                     || write_buffer.len() >= WRITE_BATCH_BYTES
                     || !complete_tag_buffered(upstream.buffer())
@@ -2868,13 +2920,16 @@ fn pump_response(
                 }
             }
         };
-        if progress.stable {
+        // A one-sided stall can have plenty of bytes from the other track.
+        // Count it against the retry budget and use the normal failure delay.
+        let productive = progress.stable && segment_failure != RelayFailure::MediaNotAdvancing;
+        if productive {
             consecutive_failures = 0;
         } else {
             consecutive_failures = consecutive_failures.saturating_add(1);
         }
-        last_segment_stable = progress.stable;
-        statistics.interrupted(segment_failure, consecutive_failures, progress.stable);
+        last_segment_stable = productive;
+        statistics.interrupted(segment_failure, consecutive_failures, productive);
         if config.max_reconnects == 0 {
             statistics.finish(RelayConnectionState::Ended, None);
             return Ok(());
@@ -3005,10 +3060,19 @@ mod tests {
         assert_eq!(width(), Some(640));
         drop(probe);
         assert_eq!(width(), Some(1920));
+        primary.clock_state(0, Some(40), Some(40));
+        primary.interrupted(RelayFailure::ReadFailed, 1, false);
+        assert_eq!(width(), None);
         primary.attempt(true);
+        assert_eq!(width(), None);
+        let snapshot = snapshot_with_timing(&store);
+        assert_eq!(snapshot.connections[0].av_delta_in_ms, None);
+        assert_eq!(snapshot.connections[0].av_delta_out_ms, None);
         primary.forwarded(256, true);
         assert_eq!(width(), None);
         primary.stream_info(info(1280));
+        assert_eq!(width(), Some(1280));
+        primary.finish(RelayConnectionState::Ended, None);
         assert_eq!(width(), Some(1280));
     }
 
@@ -3622,6 +3686,57 @@ mod tests {
         let label = upstream_failure_label(&error);
         assert!(label.contains("media-fragment"));
         assert!(!label.contains("bilivideo.com/live"));
+    }
+
+    #[test]
+    fn advancing_audio_or_video_does_not_hide_a_stalled_peer() {
+        for moving in [0, 1] {
+            let mut watch = TrackWatchdog::default();
+            watch.advance(0);
+            watch.advance(1);
+            watch.read_for(MEDIA_PROGRESS_TIMEOUT - Duration::from_millis(1));
+            watch.advance(moving);
+            assert!(!watch.stalled());
+            watch.read_for(Duration::from_millis(1));
+            watch.advance(moving);
+            assert!(watch.stalled());
+        }
+    }
+
+    #[test]
+    fn single_track_can_keep_playing_and_a_late_peer_can_catch_up() {
+        for moving in [0, 1] {
+            let mut watch = TrackWatchdog::start(5, [None, None]);
+            for _ in 0..4 {
+                watch.read_for(MEDIA_PROGRESS_TIMEOUT - Duration::from_millis(10));
+                watch.advance(moving);
+                assert!(!watch.stalled());
+            }
+            watch.advance(1 - moving);
+            watch.read_for(MEDIA_PROGRESS_TIMEOUT - Duration::from_millis(1));
+            watch.advance(moving);
+            watch.advance(1 - moving);
+            watch.read_for(Duration::from_millis(1));
+            assert!(!watch.stalled());
+        }
+        let mut empty = TrackWatchdog::default();
+        empty.read_for(MEDIA_PROGRESS_TIMEOUT);
+        assert!(empty.stalled());
+    }
+
+    #[test]
+    fn reconnect_guards_known_tracks_until_the_header_changes() {
+        let both = [Some(1234), Some(1230)];
+        for (flags, previous, stalled) in [
+            (5, both, true),
+            (4, both, false),
+            (5, [Some(0), None], false),
+        ] {
+            let mut watch = TrackWatchdog::start(flags, previous);
+            watch.read_for(MEDIA_PROGRESS_TIMEOUT);
+            watch.advance(0);
+            assert_eq!(watch.stalled(), stalled);
+        }
     }
 
     #[test]

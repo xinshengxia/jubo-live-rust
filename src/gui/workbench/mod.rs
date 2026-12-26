@@ -712,6 +712,28 @@ fn fresh_enter(input: &egui::InputState) -> bool {
     fresh_enter_shift(input).is_some()
 }
 
+/// Preserve key-down order when a busy frame batches several arrows and
+/// Enter. Later arrows must not change the room that Enter will launch.
+fn room_arrows(input: &egui::InputState) -> Vec<egui::Key> {
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    let mut arrows = Vec::new();
+    let mut submitted = false;
+    for event in &input.events {
+        match event {
+            egui::Event::Ime(_) => return Vec::new(),
+            _ if enter_shift(event).is_some() => submitted = true,
+            egui::Event::Key {
+                key: key @ (ArrowUp | ArrowDown | ArrowLeft | ArrowRight),
+                pressed: true,
+                modifiers,
+                ..
+            } if !submitted && !modifiers.any() => arrows.push(*key),
+            _ => {}
+        }
+    }
+    arrows
+}
+
 /// Use the modifiers from the actual key press. Shift may already be up by
 /// frame end. An IME confirmation in this frame belongs to the text editor.
 fn fresh_enter_shift(input: &egui::InputState) -> Option<bool> {
@@ -722,7 +744,11 @@ fn fresh_enter_shift(input: &egui::InputState) -> Option<bool> {
     {
         return None;
     }
-    input.events.iter().find_map(|event| match event {
+    input.events.iter().find_map(enter_shift)
+}
+
+fn enter_shift(event: &egui::Event) -> Option<bool> {
+    match event {
         egui::Event::Key {
             key: egui::Key::Enter,
             pressed: true,
@@ -731,7 +757,7 @@ fn fresh_enter_shift(input: &egui::InputState) -> Option<bool> {
             ..
         } if !modifiers.command && !modifiers.alt && !modifiers.ctrl => Some(modifiers.shift),
         _ => None,
-    })
+    }
 }
 
 /// Single-line text input in the original ModernInput style: card fill, 5px
@@ -1164,7 +1190,7 @@ impl Launcher {
         Palette::for_mode(self.dark)
     }
 
-    fn local_write_pending(&self) -> bool {
+    pub(super) fn local_write_pending(&self) -> bool {
         self.storage_pending != 0 || self.favorites_export_pending || self.data_cleanup_pending
     }
 

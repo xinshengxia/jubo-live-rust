@@ -3,7 +3,7 @@ use crate::{
     core::DanmakuBehavior,
     danmaku::{DanmakuMessage, DanmakuMode},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Normalises text for duplicate detection only: runs of whitespace collapse,
 /// full-width ASCII becomes half-width and the result is lower-cased. The first
@@ -36,6 +36,13 @@ pub struct PendingMessage {
     pub message: DanmakuMessage,
     pub release_at: f64,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionSkip {
+    Merged,
+    Dropped,
+}
+
 struct Group {
     id: String,
     first: f64,
@@ -52,15 +59,15 @@ struct MergeKey {
     large: bool,
 }
 
-/// Token-bucket admission gate for the legacy smooth-admission options.
+/// Admission gate for the legacy smooth-admission options.
 /// Messages that arrive faster than the configured rate may wait for a short,
 /// bounded slot; beyond that they are dropped instead of growing a backlog.
 #[derive(Debug, Clone)]
 pub struct AdmissionGate {
     rate: f32,
-    capacity: f32,
-    tokens: f32,
-    last: Option<f64>,
+    capacity: usize,
+    reservations: VecDeque<f64>,
+    last_slot: Option<f64>,
     queue_wait: f64,
 }
 
@@ -90,10 +97,9 @@ impl AdmissionGate {
         };
         Self {
             rate,
-            capacity: f32::from(queue_capacity.max(1)),
-            // One immediate token: bursts wait in the bounded short queue.
-            tokens: 1.0,
-            last: None,
+            capacity: usize::from(queue_capacity.max(1)),
+            reservations: VecDeque::new(),
+            last_slot: None,
             queue_wait: f64::from(queue_wait_ms) / 1000.0,
         }
     }
@@ -103,26 +109,34 @@ impl AdmissionGate {
     }
 
     /// Returns None when the message should be dropped, otherwise the extra
-    /// release delay in seconds (0 when a token was immediately available).
+    /// release delay in seconds (0 when a slot was immediately available).
     pub fn admit(&mut self, now: f64) -> Option<f64> {
         if !now.is_finite() {
             return None;
         }
-        if let Some(last) = self.last {
-            let elapsed = (now - last).max(0.0) as f32;
-            self.tokens = (self.tokens + elapsed * self.rate).min(1.0);
+        // Count actual waiting messages, even partway through a slot or after
+        // a speed change. The user's separate display delay is not rate debt.
+        const EPSILON: f64 = 1e-9;
+        while self
+            .reservations
+            .front()
+            .is_some_and(|t| *t <= now + EPSILON)
+        {
+            self.reservations.pop_front();
         }
-        self.last = Some(now);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        let slot = self
+            .last_slot
+            .map_or(now, |t| t + 1.0 / f64::from(self.rate));
+        if slot <= now + EPSILON {
+            self.last_slot = Some(now);
             return Some(0.0);
         }
-        let delay = f64::from(1.0 - self.tokens) / f64::from(self.rate);
-        // The wait budget and the short-queue length both bound the backlog.
-        if delay > self.queue_wait || -self.tokens >= self.capacity {
+        let delay = slot - now;
+        if delay > self.queue_wait + EPSILON || self.reservations.len() >= self.capacity {
             return None;
         }
-        self.tokens -= 1.0;
+        self.reservations.push_back(slot);
+        self.last_slot = Some(slot);
         Some(delay)
     }
 }
@@ -163,13 +177,8 @@ impl ChatPipeline {
         if self.settings.admission_per_second == 0
             && let Some(gate) = &mut self.gate
         {
-            let rate = Self::display_rate(max_visible, duration_secs);
-            // Negative tokens represent time already promised to queued chat.
-            // Keep that delay while spacing the following messages at the new rate.
-            if gate.tokens < 0.0 {
-                gate.tokens *= rate / gate.rate;
-            }
-            gate.rate = rate;
+            // Already reserved slots keep their original release times.
+            gate.rate = Self::display_rate(max_visible, duration_secs);
         }
     }
 
@@ -206,7 +215,7 @@ impl ChatPipeline {
     /// keyed by id — e.g. the overlay's highlight colour set — must key it off
     /// the *returned* id, never the wire id, or merged messages lose that state.
     pub fn admit(&mut self, message: DanmakuMessage, now: f64) -> Option<PendingMessage> {
-        self.admit_inner(message, now, String::new(), true)
+        self.admit_inner(message, now, String::new(), true).ok()
     }
 
     /// Only the display copy needs a stable sprite key when merging is off.
@@ -217,13 +226,13 @@ impl ChatPipeline {
         now: f64,
         prefix: String,
         has_capacity: bool,
-    ) -> Option<PendingMessage> {
+    ) -> Result<PendingMessage, AdmissionSkip> {
         let mut pending = self.admit_inner(message, now, prefix, has_capacity)?;
         if !self.settings.merge_duplicates {
             self.sequence = self.sequence.wrapping_add(1);
             pending.message.id = format!("local-chat-{}", self.sequence);
         }
-        Some(pending)
+        Ok(pending)
     }
 
     /// A settings reload rechecks in-flight and queued messages without
@@ -251,9 +260,9 @@ impl ChatPipeline {
         now: f64,
         prefix: String,
         has_capacity: bool,
-    ) -> Option<PendingMessage> {
+    ) -> Result<PendingMessage, AdmissionSkip> {
         if !self.allows_message(&message) {
-            return None;
+            return Err(AdmissionSkip::Dropped);
         }
         let key = self.settings.merge_duplicates.then(|| MergeKey {
             mode: message.mode,
@@ -273,15 +282,15 @@ impl ChatPipeline {
             && let Some(count) = self.counts.get_mut(&group.id)
         {
             *count = count.saturating_add(1).min(9999);
-            return None;
+            return Err(AdmissionSkip::Merged);
         }
         // A rejected first message has no visible recipient for later repeats.
         // Existing groups can still merge while the queue is full.
         if !has_capacity {
-            return None;
+            return Err(AdmissionSkip::Dropped);
         }
         let queued = match self.gate.as_mut() {
-            Some(gate) => gate.admit(now)?,
+            Some(gate) => gate.admit(now).ok_or(AdmissionSkip::Dropped)?,
             None => 0.0,
         };
         if let Some(key) = key {
@@ -306,7 +315,7 @@ impl ChatPipeline {
                 }
             }
         }
-        Some(PendingMessage {
+        Ok(PendingMessage {
             message,
             release_at: now + f64::from(self.settings.delay_ms) / 1000.0 + queued,
         })
@@ -325,12 +334,11 @@ impl ChatPipeline {
             next.groups = std::mem::take(&mut self.groups);
             next.counts = std::mem::take(&mut self.counts);
         }
-        if let (Some(old), Some(new)) = (&self.gate, &next.gate)
-            && old.rate == new.rate
-            && old.capacity == new.capacity
-            && old.queue_wait == new.queue_wait
-        {
-            next.gate = self.gate.take();
+        // A settings reload must not put new messages ahead of existing
+        // reservations or grant another immediate slot within the same frame.
+        if let (Some(old), Some(new)) = (self.gate.take(), &mut next.gate) {
+            new.last_slot = old.last_slot;
+            new.reservations = old.reservations;
         }
         *self = next;
     }
@@ -338,8 +346,8 @@ impl ChatPipeline {
     /// Dropping the waiting queue also refunds the reserved admission slots.
     pub(crate) fn reset_admission(&mut self) {
         if let Some(gate) = &mut self.gate {
-            gate.tokens = 1.0;
-            gate.last = None;
+            gate.reservations.clear();
+            gate.last_slot = None;
         }
     }
 
@@ -560,7 +568,7 @@ mod tests {
     fn admission_gate_limits_the_rate_with_a_bounded_wait() {
         let mut gate = AdmissionGate::new(10, 150, 4);
         assert_eq!(gate.admit(0.0), Some(0.0));
-        // Immediately after, the bucket is empty: the wait is charged instead of
+        // Immediately after, the slot is taken: the wait is charged instead of
         // dropping until the bounded wait budget is exhausted.
         let waited = gate.admit(0.0).expect("within wait budget");
         assert!((waited - 0.1).abs() < 1e-4, "{waited}");
@@ -570,12 +578,46 @@ mod tests {
         assert_eq!(gate.admit(0.0), Some(1.0));
         assert!(gate.admit(0.0).is_none());
         assert!(gate.admit(f64::NAN).is_none());
-        // After enough time the bucket refills and admits again.
+        // After enough time another immediate slot is available.
         let mut gate = AdmissionGate::new(1, 0, 4);
         assert_eq!(gate.admit(0.0), Some(0.0));
         assert!(gate.admit(0.1).is_none());
         assert!(gate.admit(1.0).is_some());
         assert!((AdmissionGate::new(0, 0, 1).rate_per_second() - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn partial_intervals_do_not_free_reserved_queue_slots() {
+        let mut gate = AdmissionGate::new(10, 800, 1);
+        assert_eq!(gate.admit(0.0), Some(0.0));
+        assert_eq!(gate.admit(0.0), Some(0.1));
+        assert_eq!(gate.admit(0.05), None);
+        gate.rate = 5.0;
+        assert_eq!(gate.admit(0.099), None);
+        assert!((gate.admit(0.1).unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(gate.admit(0.299), None);
+        assert_eq!(gate.admit(0.5), Some(0.0));
+    }
+
+    #[test]
+    fn reloading_admission_limits_keeps_old_slots_and_applies_new_limits() {
+        let settings = DanmakuBehavior {
+            merge_duplicates: false,
+            admission_per_second: 10,
+            queue_wait_ms: 800,
+            queue_capacity: 4,
+            ..Default::default()
+        };
+        let mut pipe = ChatPipeline::new(settings.clone());
+        assert_eq!(pipe.admit(message(), 0.0).unwrap().release_at, 0.0);
+        assert_eq!(pipe.admit(message(), 0.0).unwrap().release_at, 0.1);
+        pipe.reconfigure(ChatPipeline::new(DanmakuBehavior {
+            admission_per_second: 5,
+            queue_capacity: 1,
+            ..settings
+        }));
+        assert!(pipe.admit(message(), 0.05).is_none());
+        assert!((pipe.admit(message(), 0.1).unwrap().release_at - 0.3).abs() < 1e-9);
     }
 
     #[test]
@@ -657,14 +699,16 @@ mod tests {
             ..message()
         };
         assert!(pipe.admit(other.clone(), 0.1).is_none());
-        assert!(
+        assert_eq!(
             pipe.admit_for_display(other.clone(), 0.5, String::new(), false)
-                .is_none()
+                .err(),
+            Some(AdmissionSkip::Dropped)
         );
         assert!(pipe.admit(other, 0.5).is_some());
-        assert!(
+        assert_eq!(
             pipe.admit_for_display(message(), 0.9, String::new(), false)
-                .is_none()
+                .err(),
+            Some(AdmissionSkip::Merged)
         );
         assert_eq!(pipe.count(&first.message.id), 2);
         let next = pipe.admit(message(), 1.0).expect("the first window ended");

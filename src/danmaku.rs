@@ -258,6 +258,24 @@ fn event_priority(event: &DanmakuEvent) -> u8 {
     }
 }
 impl EventSender {
+    pub(crate) fn receiver_closed(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .map_or(true, |state| !state.receiver_alive)
+    }
+
+    pub(crate) fn wait_for_retry(&self, cancel: &Cancellation, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while !cancel.is_cancelled() && !self.receiver_closed() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+
     /// Publish the current room's dictionary to its own receiver.
     pub fn cache_emoticons(&self, dictionary: rich::EmoticonDictionary) {
         if dictionary.is_empty() {
@@ -1505,6 +1523,9 @@ fn connect_inner(
     source: Option<Arc<dyn CookieSource>>,
 ) -> Result<()> {
     target.validate()?;
+    if cancellation.is_cancelled() || sender.receiver_closed() {
+        return Ok(());
+    }
     // Huya and Douyin own their subscribe/heartbeat/reconnect lifecycle inside
     // their module; Bilibili and Douyu share the retry loop below.
     match target.platform {
@@ -1522,6 +1543,9 @@ fn connect_inner(
             let _ = thread::Builder::new()
                 .name("douyin-emoticons".into())
                 .spawn(move || {
+                    if emoticon_cancel.is_cancelled() || emoticon_sender.receiver_closed() {
+                        return;
+                    }
                     if let Some(dictionary) = fetch_douyin_emoticons(emoticon_source.as_deref()) {
                         if !emoticon_cancel.is_cancelled() {
                             emoticon_sender.cache_emoticons(dictionary);
@@ -1544,7 +1568,7 @@ fn connect_inner(
     }
     let mut attempt = 0_u32;
     let mut node_offset = 0_usize;
-    while !cancellation.is_cancelled() {
+    while !cancellation.is_cancelled() && !sender.receiver_closed() {
         let mut established = None;
         let result = match target.platform {
             Platform::Bili => bili_once(
@@ -1577,20 +1601,9 @@ fn connect_inner(
         } else {
             attempt.saturating_add(1)
         };
-        cancellable_wait(&cancellation, Duration::from_secs(1_u64 << attempt.min(5)));
+        sender.wait_for_retry(&cancellation, Duration::from_secs(1_u64 << attempt.min(5)));
     }
     Ok(())
-}
-
-fn cancellable_wait(cancel: &Cancellation, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while !cancel.is_cancelled() && Instant::now() < deadline {
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50)),
-        );
-    }
 }
 
 /// Sockets dial fixed platform endpoints. WSS transports additionally verify
@@ -1785,6 +1798,9 @@ fn bili_once(
     let nodes = bili_nodes(&info);
     let node = nodes[node_offset % nodes.len()];
     let stream = tcp_connect(node.host, node.port, cancel)?;
+    if cancel.is_cancelled() || sender.receiver_closed() {
+        return Ok(());
+    }
     let request = node.request(active_source.as_deref())?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WIRE_BYTES))
@@ -1792,6 +1808,9 @@ fn bili_once(
     let (mut socket, _) = tungstenite::client_tls_with_config(request, stream, Some(config), None)
         .map_err(|_| anyhow::anyhow!("Bilibili WebSocket handshake failed"))?;
     ws_timeout(&mut socket, Duration::from_millis(500))?;
+    if cancel.is_cancelled() || sender.receiver_closed() {
+        return Ok(());
+    }
     let auth = serde_json::to_vec(
         &serde_json::json!({"uid":uid,"roomid":room,"protover":2,"platform":"web","type":2,"buvid":buvid,"key":token}),
     )?;
@@ -1803,6 +1822,9 @@ fn bili_once(
     let _ = thread::Builder::new()
         .name("bili-emoticons".into())
         .spawn(move || {
+            if emoticon_cancel.is_cancelled() || emoticon_sender.receiver_closed() {
+                return;
+            }
             if let Some(dictionary) = fetch_bili_emoticons(emoticon_source.as_deref(), room) {
                 if !emoticon_cancel.is_cancelled() {
                     emoticon_sender.cache_emoticons(dictionary);
@@ -1816,7 +1838,7 @@ fn bili_once(
     let mut last_heartbeat = Instant::now();
     let auth_deadline = last_heartbeat + Duration::from_secs(10);
     let mut last_ack = last_heartbeat;
-    while !cancel.is_cancelled() {
+    while !cancel.is_cancelled() && !sender.receiver_closed() {
         if established.is_none() && Instant::now() >= auth_deadline {
             bail!("B站弹幕认证回执超时");
         }
@@ -2051,10 +2073,13 @@ fn douyu_once(
     established: &mut Option<Instant>,
 ) -> Result<()> {
     let room = crate::platforms::douyu_room_id(&target.room)?;
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || sender.receiver_closed() {
         return Ok(());
     }
     let mut stream = tcp_connect("danmuproxy.douyu.com", 8601, cancel)?;
+    if cancel.is_cancelled() || sender.receiver_closed() {
+        return Ok(());
+    }
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     for frame in douyu_subscriptions(&room)? {
         stream.write_all(&frame)?;
@@ -2065,7 +2090,7 @@ fn douyu_once(
     let mut last_heartbeat = Instant::now();
     let auth_deadline = last_heartbeat + Duration::from_secs(12);
     let mut last_activity = last_heartbeat;
-    while !cancel.is_cancelled() {
+    while !cancel.is_cancelled() && !sender.receiver_closed() {
         if established.is_none() && Instant::now() >= auth_deadline {
             bail!("斗鱼弹幕登录回执超时");
         }
@@ -3113,7 +3138,9 @@ mod tests {
 
         // Dropping the receiver closes producers immediately, even with room.
         let (sender, receiver) = bounded_channel(4);
+        assert!(!sender.receiver_closed());
         drop(receiver);
+        assert!(sender.receiver_closed());
         assert_eq!(emit(&sender, chat("x")), Delivery::Closed);
     }
 

@@ -103,27 +103,21 @@ impl Launcher {
             && self.player_setup_for_room.is_none()
             && !egui::Popup::is_any_open(context)
         {
-            let (up, down, enter) = ui.input(|input| {
-                (
-                    input.key_pressed(egui::Key::ArrowUp),
-                    input.key_pressed(egui::Key::ArrowDown),
-                    fresh_enter_shift(input),
-                )
-            });
-            if up || down {
-                let next = selected.map_or(0, |index| {
-                    if up {
-                        index.saturating_sub(1)
-                    } else {
-                        (index + 1).min(rows.len() - 1)
+            for direction in ui.input(room_arrows) {
+                selected = match direction {
+                    egui::Key::ArrowUp => Some(selected.unwrap_or(0).saturating_sub(1)),
+                    egui::Key::ArrowDown => {
+                        Some(selected.map_or(0, |i| (i + 1).min(rows.len() - 1)))
                     }
-                });
-                let (name, target, _) = &rows[next];
-                self.fill_recent(name, target);
-                selected = Some(next);
+                    _ => continue,
+                };
                 reveal = selected;
             }
-            if let Some(shift) = enter {
+            if let Some(index) = reveal {
+                let (name, target, _) = &rows[index];
+                self.fill_recent(name, target);
+            }
+            if let Some(shift) = ui.input(fresh_enter_shift) {
                 activate = Some(if shift {
                     Player::PotPlayer
                 } else {
@@ -601,6 +595,26 @@ mod tests {
         assert!(last_name.height() >= 23.0);
         assert_eq!(app.room_input, "1007");
         assert_eq!(app.lookup_favorite_name, "查找页的自定义名称");
+    }
+
+    #[test]
+    fn recent_enter_ignores_subsequent_arrows_and_ime_navigation() {
+        let (mut app, ctx, _dir) = history_app();
+        let first = app.snapshot.history[0].target.clone();
+        app.fill_recent("合成主播 1", &first);
+        let mut raw = input(DESIGN_SIZE, 1.0, 0.0);
+        raw.events = vec![
+            press(egui::Key::ArrowDown),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+        ];
+        let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        assert_eq!(app.recent_selected.as_ref(), Some(&first));
+        let mut raw = input(DESIGN_SIZE, 1.0, 0.5);
+        raw.events = vec![press(egui::Key::Enter), press(egui::Key::ArrowDown)];
+        let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        assert_eq!(app.recent_selected.as_ref(), Some(&first));
+        assert!(app.player_setup_for_room.is_some());
+        assert!(app.sessions.snapshots().is_empty());
     }
 
     #[test]

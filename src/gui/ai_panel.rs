@@ -1,5 +1,26 @@
 use super::*;
 impl Launcher {
+    fn clear_ai_key_field(&mut self) {
+        self.ai_key_visible = false;
+        std::mem::take(&mut self.ai_key_input).into_bytes().fill(0);
+        // Reset undo history too. Clearing the bound String alone would still
+        // allow the old input to be restored in a newly opened dialog.
+        egui::TextEdit::store_state(
+            &self.gui_context,
+            egui::Id::new("lookup-ai-key-input"),
+            Default::default(),
+        );
+    }
+
+    pub(super) fn close_ai_settings(&mut self) {
+        if self.ai_settings_open {
+            self.clear_ai_key_field();
+        }
+        self.ai_settings_open = false;
+        self.ai_action_pending = false;
+        self.ai_dialog_message = None;
+    }
+
     /// DeepSeek settings dialog, opened by the "DeepSeek 设置" action and by the
     /// "填写 API Key" hint in the AI research section.
     ///
@@ -86,6 +107,7 @@ impl Launcher {
                             max_tokens: self.ai_max_tokens,
                         };
                         let key = std::mem::take(&mut self.ai_key_input);
+                        self.clear_ai_key_field();
                         self.ai_dialog_message = None;
                         self.ai_action_pending = true;
                         if !self.send_store(StoreAction::SaveAi(config, key)) {
@@ -104,6 +126,7 @@ impl Launcher {
                     {
                         self.ai_dialog_message = None;
                         self.ai_action_pending = true;
+                        self.clear_ai_key_field();
                         if !self.send_store(StoreAction::ClearAi) {
                             self.ai_action_pending = false;
                             self.ai_dialog_message = Some((self.status.clone(), true));
@@ -116,18 +139,15 @@ impl Launcher {
                         close = true;
                     }
                 });
-                if self.storage_pending > 0 {
-                    ui.label(RichText::new("正在加密保存…").small().weak());
+                if self.ai_action_pending {
+                    ui.label(RichText::new("正在更新 AI 设置…").small().weak());
                 }
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     close = true;
                 }
             });
         if close || !open {
-            self.ai_settings_open = false;
-            // The result belongs to the visible form; do not replay it on the
-            // next open (a newer status is reported by its own action).
-            self.ai_dialog_message = None;
+            self.close_ai_settings();
         }
     }
     pub(super) fn start_ai(&mut self, context: &egui::Context, optimize: bool) {
@@ -158,7 +178,11 @@ impl Launcher {
         let cancel = login::Cancellation::new();
         self.ai_cancel = Some(cancel.clone());
         let id = self.search_generation;
-        let existing = self.search_results.clone();
+        let existing = if optimize {
+            self.search_results.clone()
+        } else {
+            Vec::new()
+        };
         let vault = crate::ai::AiVault::new(self.snapshot.root.join("ai"));
         let sender = self.event_sender.clone();
         let context = context.clone();
@@ -224,7 +248,7 @@ impl Launcher {
                 }
             }
         });
-        ui.label(RichText::new("主动点击 AI 会把当前查询与公开候选信息发送给 DeepSeek，并按你自己的接口账户计费；平台 Cookie 不发送，AI 不自动收藏或播放。").small().weak());
+        ui.label(RichText::new("点击 AI 会将查询及线索发送给 DeepSeek，优化时还会发送公开候选。按你的接口账户计费，不发送平台 Cookie，不自动收藏或播放。").small().weak());
         match self.ai_result.clone() {
             Some(result) => {
                 ui.separator();
@@ -296,6 +320,7 @@ impl Launcher {
                     ui.horizontal_wrapped(|ui| {
                         for term in &result.terms {
                             if ui.button(format!("用线索“{term}”查询")).clicked() {
+                                self.lookup_input_changed();
                                 self.search_input = term.clone();
                                 self.start_search(context, false);
                             }
@@ -325,34 +350,43 @@ impl Launcher {
         candidate: &platforms::LookupCandidate,
         context: &egui::Context,
     ) {
-        let position = self.search_results.iter().position(|row| {
-            row.platform == candidate.platform
-                && row.room == candidate.room
-                && row.name == candidate.name
-                && row.profile_url == candidate.profile_url
-        });
+        let position = self.search_results.iter().position(|row| row == candidate);
         if let Some(index) = position {
             self.select_lookup_candidate(index);
             self.lookup_filter = None;
             self.start_verification(candidate.clone(), context);
         } else {
-            // Defensive fallback for a result kept from an older render (for
-            // example after the list was replaced): the legacy AiVerified path
-            // fills the room only after a successful platform verification.
-            self.verification_pending = true;
-            self.verification_generation = self.verification_generation.wrapping_add(1);
-            let id = self.verification_generation;
-            let root = self.snapshot.root.clone();
-            let sender = self.event_sender.clone();
-            let context = context.clone();
-            let selected = candidate.clone();
-            thread::spawn(move || {
-                let result = CookieVault::open(root.join("credentials"))
-                    .and_then(|vault| platforms::verify_authenticated(&selected, &vault))
-                    .map_err(|error| format!("{error:#}"));
-                let _ = sender.send(Event::AiVerified { id, result });
-                context.request_repaint();
-            });
+            self.set_status("候选已变化，请从当前结果中选择账号核验。", true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_ai_candidate_does_not_start_verification_or_change_the_launch_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.room_input = "456".into();
+        app.show_page(Page::Lookup);
+        let candidate = platforms::LookupCandidate {
+            name: "合成主播".into(),
+            platform: Platform::Bili,
+            room: "123".into(),
+            account_id: Some("111".into()),
+            ..Default::default()
+        };
+        app.search_results = vec![platforms::LookupCandidate {
+            account_id: Some("222".into()),
+            ..candidate.clone()
+        }];
+        app.select_and_verify_ai_candidate(&candidate, &ctx);
+        assert!(!app.verification_pending && app.lookup_selected.is_none());
+        assert!(app.status_error && app.status.contains("候选已变化"));
+        app.show_page(Page::Favorites);
+        assert_eq!(app.current_target().unwrap().room, "456");
     }
 }

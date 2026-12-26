@@ -14,6 +14,7 @@
 //! library stays side-effect free in tests and non-GUI binaries.
 
 use std::fmt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -80,44 +81,62 @@ pub fn log_path(log_dir: &Path, component: &str) -> PathBuf {
 /// write failed (missing permissions, path is a file, ...). Never panics.
 pub fn append(log_dir: &Path, component: &str, level: Level, message: &str) -> bool {
     let path = log_path(log_dir, component);
-    let message = truncate_chars(&redact(message), MAX_MESSAGE_CHARS);
+    let message = truncate_chars(&redact(message), MAX_MESSAGE_CHARS).replace(['\r', '\n'], " ");
     let line = format!("{} [{}] {}\n", utc_timestamp(), level.label(), message);
-    match std::fs::create_dir_all(log_dir) {
-        Ok(()) => {}
-        Err(_) => return false,
-    }
-    let existing = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    let new_len = existing + line.len() as u64;
-    if new_len <= MAX_FILE_BYTES {
-        use std::io::Write;
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        else {
-            return false;
-        };
-        return file.write_all(line.as_bytes()).is_ok();
-    }
-    // Keep only the newest evidence: read the current file, keep its tail so the
-    // combined size fits, cut at the first line break, then append the new line.
-    let Ok(current) = std::fs::read(&path) else {
-        return false;
+    append_line(log_dir, &path, line.as_bytes()).is_ok()
+}
+
+fn require_plain_log_path(path: &Path, directory: bool) -> io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn append_line(log_dir: &Path, path: &Path, line: &[u8]) -> io::Result<()> {
+    require_plain_log_path(log_dir, true)?;
+    std::fs::create_dir_all(log_dir)?;
+    require_plain_log_path(path, false)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    // The launcher and player processes can share this file. Diagnostics must
+    // never stall playback waiting for another writer to finish rotation.
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    let existing = file.seek(SeekFrom::End(0))?;
+    if existing.saturating_add(line.len() as u64) <= MAX_FILE_BYTES {
+        return file.write_all(line);
+    }
     // Leave headroom for future appends instead of rewriting the whole file
-    // for every new entry once the cap is first reached.
-    let keep = (MAX_FILE_BYTES / 2).min(MAX_FILE_BYTES.saturating_sub(line.len() as u64)) as usize;
-    let start = current.len().saturating_sub(keep);
-    let slice = &current[start..];
+    // for every new entry. Even a pre-existing oversized log only costs one
+    // bounded tail read. Drop the first (possibly partial) line.
+    let keep = (MAX_FILE_BYTES / 2).min(MAX_FILE_BYTES.saturating_sub(line.len() as u64));
+    file.seek(SeekFrom::Start(existing.saturating_sub(keep)))?;
+    let mut slice = Vec::with_capacity(keep as usize);
+    (&mut file).take(keep).read_to_end(&mut slice)?;
     let cut = slice
         .iter()
         .position(|byte| *byte == b'\n')
         .map(|offset| offset + 1)
         .unwrap_or(slice.len());
-    let mut rebuilt = Vec::with_capacity(slice.len() - cut + line.len());
-    rebuilt.extend_from_slice(&slice[cut..]);
-    rebuilt.extend_from_slice(line.as_bytes());
-    std::fs::write(&path, rebuilt).is_ok()
+    file.rewind()?;
+    file.write_all(&slice[cut..])?;
+    file.write_all(line)?;
+    file.set_len((slice.len() - cut + line.len()) as u64)
 }
 
 /// UTC timestamp with millisecond precision, e.g. 2026-10-31T12:00:00.123Z.
@@ -155,11 +174,12 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
-const SENSITIVE_KEYS: [&str; 22] = [
+const SENSITIVE_KEYS: &[&str] = &[
     "token",
     "access_token",
     "refresh_token",
     "api_key",
+    "api-key",
     "apikey",
     "secret",
     "password",
@@ -168,6 +188,17 @@ const SENSITIVE_KEYS: [&str; 22] = [
     "authorization",
     "auth",
     "session",
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "dy_auth",
+    "acf_auth",
+    "acf_stk",
+    "ltp0",
+    "udb_biztoken",
+    "udb_l",
+    "udb_uid",
     "sessdata",
     "bili_jct",
     "csrf",
@@ -182,62 +213,30 @@ const SENSITIVE_KEYS: [&str; 22] = [
 
 /// Best-effort credential/URL redaction for diagnostic lines.
 ///
-/// * http(s)/ws(s) URLs keep scheme + host + path but lose userinfo and query;
+/// * http(s)/ws(s) URLs keep scheme + host + path but lose userinfo, query and fragment;
 /// * key=value / key: value pairs for sensitive keys get value = ***;
 /// * Bearer tokens and Cookie header values become ***.
 ///
 /// Room ids, user names and 32-hex session ids are deliberately preserved so
 /// operators can correlate events.
 pub fn redact(text: &str) -> String {
+    static INLINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"<>]*|bearer[ \t]+["']?[^\s,"'<>]+"#)
+            .expect("diagnostic URL and bearer pattern")
+    });
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some((position, kind)) = next_sensitive_start(rest) else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..position]);
-        let tail = &rest[position..];
-        match kind {
-            SensitiveStart::Url => {
-                let end = tail
-                    .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>'))
-                    .unwrap_or(tail.len());
-                out.push_str(&redact_url(&tail[..end]));
-                rest = &tail[end..];
-            }
-            SensitiveStart::Bearer => {
-                out.push_str("Bearer ***");
-                let value = &tail["Bearer ".len()..];
-                let end = value.find(char::is_whitespace).unwrap_or(value.len());
-                rest = &value[end..];
-            }
+    let mut offset = 0;
+    for found in INLINE.find_iter(text) {
+        out.push_str(&text[offset..found.start()]);
+        if found.as_str().starts_with(['b', 'B']) {
+            out.push_str("Bearer ***");
+        } else {
+            out.push_str(&redact_url(found.as_str()));
         }
+        offset = found.end();
     }
+    out.push_str(&text[offset..]);
     redact_key_values(&out)
-}
-
-#[derive(Clone, Copy)]
-enum SensitiveStart {
-    Url,
-    Bearer,
-}
-
-fn next_sensitive_start(text: &str) -> Option<(usize, SensitiveStart)> {
-    let mut best: Option<(usize, SensitiveStart)> = None;
-    for scheme in ["https://", "http://", "wss://", "ws://"] {
-        if let Some(position) = text.find(scheme) {
-            if best.map(|(index, _)| position < index).unwrap_or(true) {
-                best = Some((position, SensitiveStart::Url));
-            }
-        }
-    }
-    if let Some(position) = text.find("Bearer ") {
-        if best.map(|(index, _)| position < index).unwrap_or(true) {
-            best = Some((position, SensitiveStart::Bearer));
-        }
-    }
-    best
 }
 
 fn redact_url(url: &str) -> String {
@@ -254,13 +253,16 @@ fn redact_url(url: &str) -> String {
         authority = &authority[at + 1..];
     }
     let path_and_query = &rest[authority_end..];
-    let path_end = path_and_query.find('?').unwrap_or(path_and_query.len());
+    let path_end = path_and_query
+        .find(['?', '#'])
+        .unwrap_or(path_and_query.len());
     let mut out = String::with_capacity(url.len());
     out.push_str(scheme);
     out.push_str(authority);
     out.push_str(&path_and_query[..path_end]);
     if path_and_query.len() > path_end {
-        out.push_str("?<redacted>");
+        out.push_str(&path_and_query[path_end..path_end + 1]);
+        out.push_str("<redacted>");
     }
     out
 }
@@ -319,7 +321,18 @@ fn redact_key_values(text: &str) -> String {
                 .unwrap_or(text.len());
             let key = text[start_byte..key_end_byte].to_ascii_lowercase();
             let mut separator = key_end;
-            while separator < chars.len() && chars[separator].1 == ' ' {
+            // Structured errors can quote both the field name and the value.
+            if index > 0
+                && matches!(chars[index - 1].1, '"' | '\'')
+                && chars.get(separator).map(|pair| pair.1) == Some(chars[index - 1].1)
+            {
+                separator += 1;
+            }
+            let field_end = chars
+                .get(separator)
+                .map(|pair| pair.0)
+                .unwrap_or(text.len());
+            while separator < chars.len() && chars[separator].1.is_whitespace() {
                 separator += 1;
             }
             if separator < chars.len() && matches!(chars[separator].1, '=' | ':') {
@@ -328,7 +341,7 @@ fn redact_key_values(text: &str) -> String {
                     "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
                 );
                 if SENSITIVE_KEYS.contains(&key.as_str()) || is_header {
-                    out.push_str(&text[start_byte..key_end_byte]);
+                    out.push_str(&text[start_byte..field_end]);
                     out.push(chars[separator].1);
                     out.push_str(if chars[separator].1 == '=' {
                         "***"
@@ -336,27 +349,28 @@ fn redact_key_values(text: &str) -> String {
                         " ***"
                     });
                     let mut value = separator + 1;
+                    while value < chars.len() && chars[value].1.is_whitespace() {
+                        value += 1;
+                    }
                     if is_header {
                         while value < chars.len() && chars[value].1 != '\n' {
                             value += 1;
                         }
-                    } else {
-                        while value < chars.len() && chars[value].1 == ' ' {
+                    } else if value < chars.len() && matches!(chars[value].1, '"' | '\'') {
+                        let quote = chars[value].1;
+                        value += 1;
+                        while value < chars.len() && chars[value].1 != quote {
+                            if chars[value].1 == '\\' && value + 1 < chars.len() {
+                                value += 1;
+                            }
                             value += 1;
                         }
-                        if value < chars.len() && matches!(chars[value].1, '"' | '\'') {
-                            let quote = chars[value].1;
+                        if value < chars.len() {
                             value += 1;
-                            while value < chars.len() && chars[value].1 != quote {
-                                value += 1;
-                            }
-                            if value < chars.len() {
-                                value += 1;
-                            }
-                        } else {
-                            while value < chars.len() && !is_value_delimiter(chars[value].1) {
-                                value += 1;
-                            }
+                        }
+                    } else {
+                        while value < chars.len() && !is_value_delimiter(chars[value].1) {
+                            value += 1;
                         }
                     }
                     index = value;
@@ -383,6 +397,7 @@ mod tests {
         );
         assert_eq!(redact("token=abc123&room=7777"), "token=***&room=7777");
         assert_eq!(redact("password: \"hunter2\""), "password: ***");
+        assert_eq!(redact("令牌Bearer   synthetic"), "令牌Bearer ***");
         assert_eq!(redact("普通消息 room=7777"), "普通消息 room=7777");
     }
 
@@ -396,6 +411,23 @@ mod tests {
             redact("ws://user:pw@127.0.0.1:7777/ws?key=1"),
             "ws://127.0.0.1:7777/ws?<redacted>"
         );
+    }
+
+    #[test]
+    fn persisted_diagnostics_hide_mixed_schemes_and_structured_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = concat!(
+            "连接 WSS://SYNTH_USER@example.invalid/房间#SYNTH_FRAGMENT ",
+            "HTTPS://example.invalid/play?trace=SYNTH_QUERY bEaReR\t  SYNTH_TOKEN ",
+            r#"{"sessionid_ss":"SYNTH_A\"SYNTH_B","acf_stk":"SYNTH_C"}"#,
+            " udb_biztoken=\tSYNTH_HUYA bili_jct=SYNTH_BILI room=123"
+        );
+        assert!(append(dir.path(), "login", Level::Warn, sample));
+        let text = std::fs::read_to_string(log_path(dir.path(), "login")).unwrap();
+        assert!(!text.contains("SYNTH_"));
+        assert!(text.contains("WSS://example.invalid/房间#<redacted>"));
+        assert!(text.contains("HTTPS://example.invalid/play?<redacted>"));
+        assert!(text.contains("room=123"));
     }
 
     #[test]
@@ -423,6 +455,23 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("line-3999-"), "newest line must survive");
         assert!(!text.contains("line-0-"), "oldest line must be dropped");
+    }
+
+    #[test]
+    fn oversized_log_rotates_from_tail_and_skips_locked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = log_path(dir.path(), "login");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(MAX_FILE_BYTES * 16)).unwrap();
+        file.write_all(b"partial\nlast complete\n").unwrap();
+        fs2::FileExt::try_lock_exclusive(&file).unwrap();
+        assert!(!append(dir.path(), "login", Level::Info, "busy"));
+        drop(file);
+        assert!(append(dir.path(), "login", Level::Info, "new\r\nline"));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("last complete\n"));
+        assert!(text.ends_with("new  line\n"));
+        assert_eq!(text.lines().count(), 2);
     }
 
     #[test]

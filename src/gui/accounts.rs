@@ -88,6 +88,30 @@ fn await_browser_login(
 }
 
 impl Launcher {
+    pub(super) fn manual_check_delay(&self, platform: Platform, now: u64) -> u64 {
+        login::check_delay(
+            self.health_attempts.get(&platform).copied(),
+            now,
+            login::MANUAL_CHECK_MIN_SECS,
+        )
+    }
+
+    pub(super) fn request_all_login_checks(&mut self, now: u64) {
+        let earliest = Platform::ALL
+            .into_iter()
+            .filter(|p| {
+                self.snapshot.credentials.imported_for(*p) && !self.account_exit_pending.contains(p)
+            })
+            .map(|platform| self.manual_check_delay(platform, now))
+            .min();
+        self.health_all_requested = earliest == Some(0);
+        self.login_message = match earliest {
+            None => "暂无可检测的已保存登录，请先登录一个平台。".into(),
+            Some(0) => "已请求逐个检测已保存的登录，最近检查过的平台会跳过。".into(),
+            Some(delay) => format!("已保存的平台刚刚检查过，请 {delay} 秒后再试。"),
+        };
+    }
+
     pub(super) fn start_login(
         &mut self,
         context: &egui::Context,
@@ -101,17 +125,11 @@ impl Launcher {
             self.login_message = "该平台正在退出，请完成后重新登录。".into();
             return;
         }
-        if action == LoginAction::Check
-            && !login::check_allowed(
-                self.health_attempts.get(&platform).copied(),
-                health_now(),
-                login::MANUAL_CHECK_MIN_SECS,
-            )
-        {
+        let delay = self.manual_check_delay(platform, health_now());
+        if action == LoginAction::Check && delay > 0 {
             self.login_message = format!(
-                "{} 刚刚检查过，请 {} 秒后再试，避免连续请求同一平台。",
-                platform.label(),
-                login::MANUAL_CHECK_MIN_SECS
+                "{} 刚刚检查过，请 {delay} 秒后再试，避免连续请求同一平台。",
+                platform.label()
             );
             return;
         }
@@ -386,7 +404,9 @@ impl Launcher {
     /// previous attempt for that platform is old enough. Network work stays on a
     /// worker thread; a stale result cannot overwrite a newer login flow.
     pub(super) fn maybe_start_health_checks(&mut self, context: &egui::Context) {
-        if self.health_busy || self.login_busy {
+        // A pending logout still has the old credential snapshot. Wait for the
+        // store's updated snapshot before scheduling another automatic request.
+        if self.health_busy || self.login_busy || !self.account_exit_pending.is_empty() {
             return;
         }
         let now = health_now();
@@ -486,8 +506,7 @@ impl Launcher {
                     )
                     .clicked()
                 {
-                    self.health_all_requested = true;
-                    self.login_message = "将按平台顺序逐个检查已保存的凭据。".to_owned();
+                    self.request_all_login_checks(health_now());
                 }
             });
             if !login::check_allowed(
@@ -600,6 +619,28 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_health_feedback_uses_the_first_eligible_saved_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.request_all_login_checks(1_000);
+        assert!(!app.health_all_requested && app.login_message.contains("请先登录"));
+        for (platform, time) in [(Platform::Huya, 991), (Platform::Bili, 999)] {
+            app.snapshot.credentials.imported.insert(platform, true);
+            app.health_attempts.insert(platform, time);
+        }
+        app.request_all_login_checks(1_000);
+        assert!(!app.health_all_requested && app.login_message.contains("1 秒后"));
+        app.account_exit_pending.insert(Platform::Huya);
+        app.request_all_login_checks(1_001);
+        assert!(!app.health_all_requested && app.login_message.contains("8 秒后"));
+        app.account_exit_pending.clear();
+        app.request_all_login_checks(1_001);
+        assert!(app.health_all_requested);
+    }
+
     #[test]
     fn automatic_login_detects_change_and_returns_without_any_click() {
         use login::HealthState;

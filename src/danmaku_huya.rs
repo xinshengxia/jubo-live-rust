@@ -38,7 +38,6 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     io::{ErrorKind, Read},
     net::TcpStream,
-    thread,
     time::{Duration, Instant},
 };
 use tungstenite::{
@@ -1195,17 +1194,6 @@ fn set_read_poll(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> Result<()
     Ok(())
 }
 
-fn cancellable_wait(cancellation: &Cancellation, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while !cancellation.is_cancelled() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        thread::sleep(left.min(Duration::from_millis(50)));
-    }
-}
-
 /// 单次连接生命周期：握手 -> 订阅 -> 心跳 -> 收包，直到取消/服务端关闭/出错。
 fn huya_once(
     room: &RoomIds,
@@ -1252,7 +1240,7 @@ fn huya_once(
     let mut missed_acks = 0_u32;
     let mut consecutive_parse_errors = 0_u32;
     loop {
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || sender.receiver_closed() {
             let _ = socket.close(None);
             return Ok(());
         }
@@ -1373,7 +1361,7 @@ pub fn connect(
     sender.cache_emoticons(emoticon_dictionary());
     let mut failures = 0_u32;
     loop {
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || sender.receiver_closed() {
             return Ok(());
         }
         if emit(
@@ -1404,7 +1392,7 @@ pub fn connect(
         {
             return Ok(());
         }
-        cancellable_wait(&cancellation, delay);
+        sender.wait_for_retry(&cancellation, delay);
     }
 }
 

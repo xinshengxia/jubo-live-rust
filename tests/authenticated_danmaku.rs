@@ -257,7 +257,7 @@ fn cancelled_authenticated_receivers_do_not_read_credentials_or_open_network() {
     for target in ["bili:123", "douyu:123", "huya:123", "douyin:123"] {
         let cancellation = Cancellation::new();
         cancellation.cancel();
-        let (sender, _receiver) = danmaku::bounded_channel(1);
+        let (sender, receiver) = danmaku::bounded_channel(1);
         danmaku::connect_with_cookie_source(
             &Target::parse(target).unwrap(),
             sender,
@@ -265,6 +265,21 @@ fn cancelled_authenticated_receivers_do_not_read_credentials_or_open_network() {
             source.clone(),
         )
         .unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert_eq!(Arc::strong_count(&source), 1);
+        let (sender, receiver) = danmaku::bounded_channel(1);
+        drop(receiver);
+        danmaku::connect_with_cookie_source(
+            &Target::parse(target).unwrap(),
+            sender,
+            Cancellation::new(),
+            source.clone(),
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&source), 1);
     }
     assert!(source.calls.lock().unwrap().is_empty());
 }

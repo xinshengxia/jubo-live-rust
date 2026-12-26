@@ -79,16 +79,31 @@ pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favori
         && let Some(first) = relative.iter().next()
     {
         let name = first.to_string_lossy().to_ascii_lowercase();
+        // A browser profile can disappear on logout. A backup must not be
+        // saved inside a managed profile, cache, log or tool directory.
+        let managed = matches!(
+            name.as_str(),
+            "state.json"
+                | ".store.lock"
+                | ".douyin-verify.lock"
+                | "ai"
+                | "credentials"
+                | "browser-login"
+                | "douyin-verify-profile"
+                | "avatars"
+                | "logs"
+                | "runtime"
+                | "tools"
+        ) || name.starts_with("douyin-verify-profile-")
+            || name.starts_with("douyin-verify-retired-");
         ensure!(
-            !matches!(
-                name.as_str(),
-                "state.json" | ".store.lock" | "ai" | "credentials" | "runtime" | "tools"
-            ),
-            "请选择独立的收藏备份文件，避免覆盖应用正在使用的数据。"
+            !managed,
+            "请选择独立的收藏备份文件，避开登录资料、运行缓存与应用数据。"
         );
     }
     let text = export_favorites_json(entries)?;
     crate::core::write_atomic_file(path, text.as_bytes())
+        .context("未替换原文件，请检查目标是否被占用或改选可写目录")
 }
 
 /// Stable, filesystem-safe default file name for the native save dialog.
@@ -119,6 +134,20 @@ fn exporting_cannot_replace_the_active_state_or_managed_data() {
         assert!(write_favorites_export(root, &path, &[]).is_err());
     }
     assert_eq!(std::fs::read(state).unwrap(), b"keep");
+    for folder in [
+        "browser-login/douyin-0123456789abcdef0123456789abcdef",
+        "douyin-verify-profile",
+        "douyin-verify-profile-0123456789abcdef0123456789abcdef",
+        "douyin-verify-retired-1234",
+        "AVATARS",
+        "logs",
+    ] {
+        let managed = root.join(folder);
+        std::fs::create_dir_all(&managed).unwrap();
+        let backup = managed.join("favorites.json");
+        assert!(write_favorites_export(root, &backup, &[]).is_err());
+        assert!(!backup.exists());
+    }
     let backup = root.join("favorites.json");
     write_favorites_export(root, &backup, &[]).unwrap();
     assert_eq!(std::fs::read_to_string(backup).unwrap(), "[]\n");

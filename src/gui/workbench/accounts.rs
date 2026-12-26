@@ -81,8 +81,7 @@ impl Launcher {
         )
         .clicked()
         {
-            self.health_all_requested = true;
-            self.login_message = "将按平台顺序逐个检查已保存的凭据。".to_owned();
+            self.request_all_login_checks(health_now());
         }
         // ---- 2x2 platform cards -----------------------------------------
         let grid_top = 43.0;
@@ -170,13 +169,20 @@ impl Launcher {
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
             );
+            let delay = self.manual_check_delay(platform, now);
+            let check_label = if delay == 0 {
+                "检测登录".to_owned()
+            } else {
+                context.request_repaint_after(std::time::Duration::from_secs(1));
+                format!("{delay}秒后")
+            };
             let actions = [
                 match platform {
                     Platform::Bili => "扫码登录",
                     Platform::Douyin => "网页验证",
                     Platform::Huya | Platform::Douyu => "网页登录",
                 },
-                "检测登录",
+                check_label.as_str(),
                 "状态详情",
                 "退出登录",
             ];
@@ -204,7 +210,11 @@ impl Launcher {
                     WidgetInfo::labeled(
                         WidgetType::Button,
                         enabled,
-                        format!("{} · {label}", platform.label()),
+                        if action_index == 1 && delay > 0 {
+                            format!("{} · {delay} 秒后可再次检测登录", platform.label())
+                        } else {
+                            format!("{} · {label}", platform.label())
+                        },
                     )
                 });
                 if response.hovered() {
@@ -230,6 +240,10 @@ impl Launcher {
                     response
                         .clone()
                         .on_hover_text("请先完成或取消当前登录操作。");
+                } else if action_index == 1 && delay > 0 {
+                    response
+                        .clone()
+                        .on_hover_text(format!("{delay} 秒后可再次检测登录。"));
                 }
                 if response.clicked() {
                     // Inspecting another platform or opening a confirmation is
@@ -407,6 +421,13 @@ impl Launcher {
         now: u64,
         pal: &Pal,
     ) -> (String, Color32, String) {
+        if self.account_exit_pending.contains(&platform) {
+            return (
+                format!("{}：正在退出…", platform.label()),
+                pal.text_secondary,
+                "正在清理该平台的登录凭据与独立资料。".to_owned(),
+            );
+        }
         if self.snapshot.credentials.imported_for(platform)
             && let Some(health) = self.login_health.get(&platform)
         {

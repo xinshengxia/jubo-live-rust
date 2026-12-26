@@ -42,6 +42,8 @@ fn telemetry(state: &str, forwarded_bytes: u64) -> RelayTelemetry {
     RelayTelemetry {
         state: state.to_owned(),
         forwarded_bytes,
+        active_streams: usize::from(state == "streaming"),
+        forwarded_tags: u64::from(forwarded_bytes > 0),
         ..Default::default()
     }
 }
@@ -344,6 +346,51 @@ fn douyu_nominal_bitrate_is_kept_until_exact_metadata_arrives() {
 }
 
 #[test]
+fn measured_hint_tracks_rate_changes_without_counting_reconnects_or_probes() {
+    let directory = tempfile::tempdir().unwrap();
+    let hints = prepare(
+        directory.path(),
+        Platform::Douyin,
+        "9999",
+        "标题",
+        "标题",
+        true,
+        None,
+    );
+    let bitrate = &hints.paths().bitrate;
+    let base = Instant::now();
+    let sample = |seconds, bytes, retries, active, metadata| {
+        let mut t = telemetry("streaming", bytes);
+        t.reconnects = retries;
+        t.active_streams = active;
+        t.stream_bitrate_kbps = metadata;
+        hints.observe_at(
+            &PlaybackEvent::RelayStatistics { telemetry: t },
+            base + Duration::from_secs(seconds),
+        );
+    };
+    sample(0, 0, 0, 1, None);
+    sample(2, 2_000_000, 0, 1, None);
+    assert_eq!(read(bitrate), "8000");
+    sample(4, 6_000_000, 0, 1, None);
+    assert_eq!(read(bitrate), "10800");
+    sample(6, 6_000_000, 0, 1, None);
+    assert_eq!(read(bitrate), "10800");
+    sample(8, 7_000_000, 0, 2, Some(500));
+    assert_eq!(read(bitrate), "10800");
+    sample(10, 9_000_000, 0, 1, Some(7200));
+    assert_eq!(read(bitrate), "7200");
+    sample(12, 20_000_000, 1, 1, None);
+    assert_eq!(read(bitrate), "");
+    sample(14, 21_000_000, 1, 1, None);
+    assert_eq!(read(bitrate), "4000");
+    sample(16, 34_000_000, 2, 1, None);
+    assert_eq!(read(bitrate), "");
+    sample(18, 34_500_000, 2, 1, None);
+    assert_eq!(read(bitrate), "2000");
+}
+
+#[test]
 fn measured_bitrate_fallback_is_smoothed_with_a_display_step() {
     let mut estimator = BitrateEstimator::default();
     assert_eq!(estimator.observe(0, Duration::ZERO), None);
@@ -364,6 +411,11 @@ fn measured_bitrate_fallback_is_smoothed_with_a_display_step() {
         .observe(10_000_000, Duration::from_secs(2))
         .unwrap();
     assert!(changed > first + 500, "{changed}");
+    assert_eq!(estimator.observe(1_000_000, Duration::from_secs(2)), None);
+    assert_eq!(
+        estimator.observe(1_500_000, Duration::from_secs(2)),
+        Some(2000)
+    );
 }
 
 #[test]

@@ -826,6 +826,7 @@ enum StoreAction {
     AddFavorite(String, Target),
     RemoveFavorite(Favorite),
     RestoreFavorite(Favorite),
+    PrepareFavoritesExport(PathBuf),
     RecordPlay(String, Target),
     SavePlayerPath(file_dialog::ToolKind, PathBuf, Option<u64>),
     SaveFont(Option<String>, Option<u8>),
@@ -886,10 +887,6 @@ enum Event {
         optimize: bool,
         result: std::result::Result<crate::ai::ResearchResult, String>,
     },
-    AiVerified {
-        id: u64,
-        result: std::result::Result<platforms::LookupCandidate, String>,
-    },
     DataSnapshot {
         revision: u64,
         snapshot: data_page::DataSnapshot,
@@ -903,6 +900,8 @@ enum Event {
     AccountLogoutFinished(Platform),
     DataCleanup(std::result::Result<u64, String>),
     FavoritesExport(std::result::Result<(PathBuf, usize), String>),
+    FavoritesExportReady(PathBuf),
+    AiSettingsFeedback(std::result::Result<String, String>),
     FavoriteRemoved(Favorite),
     Storage {
         snapshot: Snapshot,
@@ -1089,6 +1088,9 @@ struct Launcher {
     // Other pages have their own platform choices. Retain the launch draft's
     // platform when navigating away, especially for an unqualified room number.
     room_draft_platform: Option<Platform>,
+    // While another page owns the platform tabs, completed lookups may only
+    // update the saved search scope, never the active launch destination.
+    lookup_draft_platform: Option<Platform>,
     quality: Quality,
     player: Player,
     dark: bool,
@@ -1318,6 +1320,7 @@ impl Launcher {
             platform: Platform::Bili,
             room_input: String::new(),
             room_draft_platform: None,
+            lookup_draft_platform: None,
             quality: Quality::Best,
             player: Player::Mpv,
             dark,
@@ -1469,8 +1472,8 @@ impl Launcher {
     /// The caller (the danmaku interface tab) shows a "正在重启" line before this
     /// exits the current process.
     pub(crate) fn restart_launcher(&mut self) -> std::result::Result<(), String> {
-        if self.storage_pending > 0 {
-            return Err("还有未保存的设置，请稍后重试。".to_owned());
+        if self.local_write_pending() {
+            return Err("还有本地数据正在写入，请稍后重试。".to_owned());
         }
         let executable =
             std::env::current_exe().map_err(|error| format!("找不到当前程序：{error}"))?;
@@ -1501,9 +1504,15 @@ impl Launcher {
             if self.page == Page::Favorites {
                 self.room_draft_platform =
                     (!self.room_input.trim().is_empty()).then_some(self.platform);
-            } else if page == Page::Favorites
-                && let Some(platform) = self.room_draft_platform.take()
-            {
+            } else if self.page == Page::Lookup {
+                self.lookup_draft_platform = (!self.search_all).then_some(self.platform);
+            }
+            let restore_platform = match page {
+                Page::Favorites => self.room_draft_platform.take(),
+                Page::Lookup => self.lookup_draft_platform.take(),
+                _ => None,
+            };
+            if let Some(platform) = restore_platform {
                 self.platform = platform;
             }
             if let Some(pending) = self.player_setup_for_room.take() {
@@ -1515,13 +1524,10 @@ impl Launcher {
         self.reveal_data_detail = false;
         self.favorite_editor = None;
         self.format_help_open = false;
-        self.ai_settings_open = false;
+        self.close_ai_settings();
         self.players_path_dialog = None;
         self.tool_download_confirm = false;
         self.tool_choices.clear();
-        // The AI result belongs to a visible settings form; navigation must not
-        // replay it when the dialog is opened again later.
-        self.ai_dialog_message = None;
     }
 
     fn set_status(&mut self, text: impl Into<String>, error: bool) {
@@ -1703,27 +1709,6 @@ impl Launcher {
                             .set_status(format!("AI请求未完成：{error}。原平台结果已保留。"), true),
                     }
                 }
-                Event::AiVerified { id, result } => {
-                    if id != self.verification_generation {
-                        continue;
-                    }
-                    self.verification_pending = false;
-                    match result {
-                        Ok(candidate) => {
-                            match Target::new(candidate.platform, candidate.room.clone()) {
-                                Ok(target) => {
-                                    self.fill_room(&candidate.name, &target);
-                                    self.set_status(
-                                        "平台核验完成，已填入直播间；不会自动收藏或播放。",
-                                        false,
-                                    );
-                                }
-                                Err(error) => self.set_status(error.to_string(), true),
-                            }
-                        }
-                        Err(error) => self.set_status(format!("AI线索尚未核验：{error}"), true),
-                    }
-                }
                 Event::ToolSetup {
                     id,
                     tool,
@@ -1815,6 +1800,7 @@ impl Launcher {
                         Err(error) => self.set_status(format!("清理未完成：{error}"), true),
                     }
                 }
+                Event::FavoritesExportReady(path) => self.write_favorites_export(path),
                 Event::FavoritesExport(result) => {
                     self.favorites_export_pending = false;
                     if result.is_err() {
@@ -1832,6 +1818,14 @@ impl Launcher {
                 }
                 Event::FavoriteRemoved(entry) => {
                     self.favorite_undo = Some((entry, std::time::Instant::now()));
+                }
+                Event::AiSettingsFeedback(result) => {
+                    if std::mem::take(&mut self.ai_action_pending) && self.ai_settings_open {
+                        self.ai_dialog_message = Some(match result {
+                            Ok(message) => (message, false),
+                            Err(error) => (error, true),
+                        });
+                    }
                 }
                 Event::Storage {
                     snapshot,
@@ -1915,24 +1909,9 @@ impl Launcher {
                         self.resume_room_after_save(id, &message);
                         continue;
                     }
-                    let ai_feedback = std::mem::take(&mut self.ai_action_pending);
                     match message {
-                        Ok(message) if !quiet => {
-                            // Only a visible form consumes the feedback. A late
-                            // acknowledgement after the dialog was closed must
-                            // not be replayed on the next open (the footer still
-                            // gets the message).
-                            if ai_feedback && self.ai_settings_open {
-                                self.ai_dialog_message = Some((message.clone(), false));
-                            }
-                            self.set_status(message, false);
-                        }
-                        Err(error) => {
-                            if ai_feedback && self.ai_settings_open {
-                                self.ai_dialog_message = Some((error.clone(), true));
-                            }
-                            self.set_status(error, true);
-                        }
+                        Ok(message) if !quiet => self.set_status(message, false),
+                        Err(error) => self.set_status(error, true),
                         _ => (),
                     }
                 }
@@ -2232,7 +2211,11 @@ impl Launcher {
                             // The resolved link is one exact account/room; the
                             // visible scope follows it so later actions (verify,
                             // add, play) address the same platform.
-                            self.platform = candidate.platform;
+                            if self.page == Page::Lookup {
+                                self.platform = candidate.platform;
+                            } else {
+                                self.lookup_draft_platform = Some(candidate.platform);
+                            }
                             self.search_all = false;
                             self.clear_lookup_selection();
                             self.lookup_filter = None;
@@ -2248,14 +2231,18 @@ impl Launcher {
                                     format!("房间 {}", candidate.room)
                                 }
                             );
-                            self.set_status(
-                                "分享链接已解析为抖音候选；选中完成平台核验后才能收藏。",
-                                false,
-                            );
+                            if self.page == Page::Lookup {
+                                self.set_status(
+                                    "分享链接已解析为抖音候选；选中完成平台核验后才能收藏。",
+                                    false,
+                                );
+                            }
                         }
                         Err(error) => {
                             self.search_caption = "抖音分享链接解析失败，请检查链接后重试。".into();
-                            self.set_status(format!("分享链接解析未完成：{error}"), true);
+                            if self.page == Page::Lookup {
+                                self.set_status(format!("分享链接解析未完成：{error}"), true);
+                            }
                         }
                     }
                 }
@@ -2269,12 +2256,14 @@ impl Launcher {
                     }
                     self.verification_pending = false;
                     match result.and_then(|verified| {
-                        let room = verified.room.clone();
-                        let platform = verified.platform;
-                        let avatar_url = verified.avatar_url.clone();
-                        apply_verified_candidate(&mut self.search_results, &selected, verified)
-                            .map(|()| (room, platform, avatar_url))
-                            .map_err(|error| format!("{error:#}"))
+                        apply_verified_candidate(
+                            &mut self.search_results,
+                            &selected,
+                            verified.clone(),
+                        )
+                        .map_err(|error| format!("{error:#}"))?;
+                        self.sync_ai_candidate(&selected, &verified);
+                        Ok((verified.room, verified.platform, verified.avatar_url))
                     }) {
                         Ok((room, platform, avatar_url)) => {
                             // A direct link starts with a generic room/account label.
@@ -2291,16 +2280,19 @@ impl Launcher {
                             if let Some(url) = avatar_url.as_deref() {
                                 let _ = self.avatar_service.remember(platform, &room, url);
                             }
-                            self.set_status(
-                                format!(
-                                    "账号与直播间核验完成：房间 {room}。可填入播放栏或加入收藏。"
-                                ),
-                                false,
-                            );
+                            if self.page == Page::Lookup {
+                                self.set_status(
+                                    format!(
+                                        "账号与直播间核验完成：房间 {room}。可填入播放栏或加入收藏。"
+                                    ),
+                                    false,
+                                );
+                            }
                         }
-                        Err(error) => {
+                        Err(error) if self.page == Page::Lookup => {
                             self.set_status(format!("核验未完成，已保留所选账号：{error}"), true)
                         }
+                        Err(_) => {}
                     }
                 }
                 Event::Login {
@@ -2514,6 +2506,10 @@ impl Launcher {
                 self.storage_pending += 1;
                 if let Some(platform) = exiting {
                     self.account_exit_pending.insert(platform);
+                    if !self.login_busy {
+                        // Don't keep a previous "login saved" banner after logout.
+                        self.login_message.clear();
+                    }
                 }
                 true
             }
@@ -3102,19 +3098,40 @@ impl Launcher {
         }
     }
 
+    // The research panel and the main list expose the same verification
+    // action. Mirror updates only for an exact match, never a namesake.
+    fn sync_ai_candidate(
+        &mut self,
+        previous: &platforms::LookupCandidate,
+        current: &platforms::LookupCandidate,
+    ) {
+        if let Some(research) = &mut self.ai_result
+            && let Some(row) = research
+                .candidates
+                .iter_mut()
+                .find(|row| **row == *previous)
+        {
+            *row = current.clone();
+        }
+    }
+
     fn start_verification(
         &mut self,
-        mut selected: platforms::LookupCandidate,
+        selected: platforms::LookupCandidate,
         context: &egui::Context,
     ) {
         if self.verification_pending {
             return;
         }
-        if let Some(candidate) = self.search_results.iter_mut().find(|row| **row == selected) {
-            candidate.verified_at = 0;
-            candidate.verification_note.clear();
-            selected = candidate.clone();
-        }
+        let Some(candidate) = self.search_results.iter_mut().find(|row| **row == selected) else {
+            self.set_status("候选已变化，请从当前结果中选择账号核验。", true);
+            return;
+        };
+        candidate.verified_at = 0;
+        candidate.verification_note.clear();
+        let current = candidate.clone();
+        self.sync_ai_candidate(&selected, &current);
+        let selected = current;
         self.verification_pending = true;
         self.set_status(format!("正在核验 {} 的账号与直播间…", selected.name), false);
         self.verification_generation = self.verification_generation.wrapping_add(1);
@@ -3755,9 +3772,12 @@ fn spawn_store_worker(
 ) {
     thread::spawn(move || {
         while let Ok(action) = receiver.recv() {
+            let ai_settings = matches!(&action, StoreAction::SaveAi(_, _) | StoreAction::ClearAi);
             let quiet = matches!(
                 &action,
-                StoreAction::RecordPlay(_, _) | StoreAction::SaveDarkMode(_)
+                StoreAction::RecordPlay(_, _)
+                    | StoreAction::SaveDarkMode(_)
+                    | StoreAction::PrepareFavoritesExport(_)
             );
             let resume_room = match &action {
                 StoreAction::SavePlayerPath(_, _, id) => *id,
@@ -3768,7 +3788,19 @@ fn spawn_store_worker(
                 _ => None,
             };
             let mut removed = None;
+            let mut export = None;
             let result: std::result::Result<String, String> = match action {
+                StoreAction::PrepareFavoritesExport(path) => {
+                    // Queue the read behind pending edits. The ordered snapshot
+                    // below reaches the UI before the export callback, so no
+                    // stale copy is taken while the save dialog is open.
+                    export = Some(match store.reload() {
+                        Ok(()) if !store.favorites().is_empty() => Event::FavoritesExportReady(path),
+                        Ok(()) => Event::FavoritesExport(Err("当前收藏为空，未覆盖目标文件。".into())),
+                        Err(error) => Event::FavoritesExport(Err(format!("读取最新收藏失败：{error:#}"))),
+                    });
+                    Ok(String::new())
+                }
                 StoreAction::AddFavorite(name, target) => store
                     .add_favorite(name, target)
                     .map(|_| "收藏已保存。".to_owned())
@@ -3885,6 +3917,11 @@ fn spawn_store_worker(
                     .map(|()| "已刷新数据与凭据状态。".to_owned())
                     .map_err(|e| format!("数据刷新失败：{e}")),
             };
+            // Deliver form-specific feedback before the storage acknowledgement
+            // unlocks the next save. Other actions can only update the footer.
+            if ai_settings {
+                let _ = sender.send(Event::AiSettingsFeedback(result.clone()));
+            }
             if sender
                 .send(Event::Storage {
                     snapshot: Snapshot::from_store(&store),
@@ -3901,6 +3938,9 @@ fn spawn_store_worker(
             }
             if let Some(entry) = removed {
                 let _ = sender.send(Event::FavoriteRemoved(entry));
+            }
+            if let Some(event) = export {
+                let _ = sender.send(event);
             }
             context.request_repaint();
         }
@@ -3931,8 +3971,9 @@ mod tests {
             })
             .unwrap();
         app.event_sender
-            .send(Event::AiVerified {
+            .send(Event::Verification {
                 id: 1,
+                selected: Default::default(),
                 result: Ok(platforms::LookupCandidate {
                     platform: Platform::Bili,
                     room: "123".into(),
@@ -4015,6 +4056,25 @@ mod tests {
         assert!(!app.search_has_more);
         // R05: the favourite gate stays closed until platform verification.
         assert!(!app.lookup_can_add());
+        app.select_lookup_candidate(0);
+        let selected = app.search_results[0].clone();
+        app.event_sender
+            .send(Event::Verification {
+                id: app.verification_generation,
+                result: Ok(platforms::LookupCandidate {
+                    name: "平台确认的名称".into(),
+                    verified_at: 1,
+                    ..selected.clone()
+                }),
+                selected,
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(app.lookup_can_add());
+        assert_eq!(
+            app.ai_result.as_ref().unwrap().candidates,
+            app.search_results
+        );
     }
 
     #[test]
@@ -4226,6 +4286,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().join("synthetic-ui")).unwrap();
         let mut app = Launcher::from_context(&egui::Context::default(), store);
+        app.show_page(Page::Lookup);
         app.search_generation = 2;
         app.searching = true;
         app.lookup_filter = Some(Platform::Bili);
@@ -4254,8 +4315,43 @@ mod tests {
     }
 
     #[test]
+    fn background_share_preserves_the_launch_draft_and_restores_its_own_scope() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        let launch = Target::new(Platform::Bili, "456").unwrap();
+        app.set_launch_target(&launch);
+        app.show_page(Page::Lookup);
+        app.searching = true;
+        app.show_page(Page::Favorites);
+        app.set_status("正在编辑播放栏", false);
+        app.event_sender
+            .send(Event::ShareResolved {
+                id: app.search_generation,
+                result: Ok(platforms::LookupCandidate {
+                    platform: Platform::Douyin,
+                    room: "123".into(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        app.poll_events();
+        assert_eq!(app.current_target().unwrap(), launch);
+        assert_eq!(app.status, "正在编辑播放栏");
+        app.show_page(Page::Lookup);
+        assert!(!app.search_all);
+        assert_eq!(app.platform, Platform::Douyin);
+        assert_eq!(app.search_results[0].room, "123");
+        app.show_page(Page::Recent);
+        app.platform = Platform::Douyu;
+        app.show_page(Page::Lookup);
+        assert_eq!(app.platform, Platform::Douyin);
+        app.show_page(Page::Favorites);
+        assert_eq!(app.current_target().unwrap(), launch);
+    }
+
+    #[test]
     fn cancelled_or_failed_share_no_longer_displays_a_pending_query() {
         let (mut app, _directory) = synthetic_context_launcher();
+        app.show_page(Page::Lookup);
         app.searching = true;
         app.search_caption = "正在解析抖音分享链接…".into();
         app.cancel_search();
@@ -4272,6 +4368,36 @@ mod tests {
         app.poll_events();
         assert!(!app.searching && app.search_caption.contains("解析失败"));
         assert!(app.status_error);
+    }
+
+    #[test]
+    fn verification_completed_after_navigation_does_not_replace_the_active_draft() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        app.show_page(Page::Lookup);
+        app.search_input = "https://live.bilibili.com/123".into();
+        app.start_search(&egui::Context::default(), false);
+        app.select_lookup_candidate(0);
+        let selected = app.selected_lookup_candidate().unwrap().clone();
+        app.verification_pending = true;
+        app.show_page(Page::Favorites);
+        app.room_input = "456".into();
+        app.set_status("正在编辑房号", false);
+        app.event_sender
+            .send(Event::Verification {
+                id: app.verification_generation,
+                result: Ok(platforms::LookupCandidate {
+                    verified_at: 1,
+                    ..selected.clone()
+                }),
+                selected,
+            })
+            .unwrap();
+        app.poll_events();
+        assert_eq!(app.page, Page::Favorites);
+        assert_eq!(app.current_target().unwrap().room, "456");
+        assert_eq!(app.status, "正在编辑房号");
+        app.show_page(Page::Lookup);
+        assert_eq!(app.verified_lookup_target().unwrap().room, "123");
     }
 
     #[test]
@@ -5513,13 +5639,26 @@ mod tests {
         std::fs::write(douyin.join("Preferences"), "synthetic").unwrap();
         let context = egui::Context::default();
         let mut app = Launcher::from_context(&context, store);
-        app.send_store(StoreAction::AccountLogout(Platform::Douyin));
+        app.snapshot
+            .credentials
+            .imported
+            .insert(Platform::Douyin, true);
+        app.login_message = "登录已保存".into();
+        assert!(app.send_store(StoreAction::AccountLogout(Platform::Douyin)));
+        assert!(app.login_message.is_empty());
+        app.health_all_requested = true;
+        app.maybe_start_health_checks(&context);
+        assert!(app.health_all_requested && !app.health_busy);
+        assert!(!app.health_attempts.contains_key(&Platform::Douyin));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while app.storage_pending > 0 && std::time::Instant::now() < deadline {
+        while (app.storage_pending > 0 || !app.account_exit_pending.is_empty())
+            && std::time::Instant::now() < deadline
+        {
             app.poll_events();
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(app.storage_pending, 0);
+        assert!(app.account_exit_pending.is_empty());
         assert!(!douyin.exists(), "the Douyin assist profile is removed");
         assert!(huya.exists(), "another platform's profile is untouched");
         assert!(

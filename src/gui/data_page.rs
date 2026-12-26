@@ -670,10 +670,16 @@ pub fn sanitize_line(line: &str) -> String {
     // Match in text order. Looking for http before https used to expose the
     // earlier URL on lines containing both schemes.
     static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"'<>]*"#).expect("diagnostic URL pattern")
+        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"<>]*"#).expect("diagnostic URL pattern")
     });
-    static TOKEN_FIELD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)token["']?\s*[:=]"#).expect("diagnostic token field")
+    static PLAYBACK_SESSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\bsession=\S+ player=").expect("playback diagnostic session")
+    });
+    static CREDENTIAL_FIELD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:token|\b(?:auth|session|csrf|jwt|sig|sign|passwd|bili_jct|acf_auth|acf_stk|ltp0|sid_guard|sid_tt))["']?\s*[:=]"#,
+        )
+        .expect("diagnostic credential field")
     });
     let cleaned: String = line
         .chars()
@@ -710,7 +716,9 @@ pub fn sanitize_line(line: &str) -> String {
         return "[已隐藏包含凭据字段的日志行]".to_owned();
     }
     let output = URL.replace_all(&cleaned, "[URL]");
-    if TOKEN_FIELD.is_match(&output) {
+    // Preserve the player and timing data in an audio/video sync marker.
+    let output = PLAYBACK_SESSION.replace_all(&output, "[会话] player=");
+    if CREDENTIAL_FIELD.is_match(&output) {
         return "[已隐藏包含凭据字段的日志行]".to_owned();
     }
     let mut chars = output.chars();
@@ -1812,7 +1820,26 @@ mod tests {
         );
         assert!(sanitize_line("access_token=synthetic").contains("已隐藏"));
         assert!(sanitize_line("TOKEN : synthetic").contains("已隐藏"));
+        for field in [
+            "bili_jct",
+            "acf_auth",
+            "acf_stk",
+            "LTP0",
+            "sid_guard",
+            "sid_tt",
+        ] {
+            assert!(sanitize_line(&format!("\"{field}\": \"synthetic\"")).contains("已隐藏"));
+        }
+        assert_eq!(
+            sanitize_line("session ready, 20 tokens"),
+            "session ready, 20 tokens"
+        );
         assert_eq!(sanitize_line("输入 20 tokens"), "输入 20 tokens");
+        assert_eq!(
+            sanitize_line("session=*** player=mpv phase=正在播放"),
+            "[会话] player=mpv phase=正在播放"
+        );
+        assert!(sanitize_line("session=synthetic").contains("已隐藏"));
         assert!(sanitize_line("APIKEY: synthetic").contains("已隐藏"));
         assert!(sanitize_line("https://example.invalid/?cookie= synthetic").contains("已隐藏"));
     }

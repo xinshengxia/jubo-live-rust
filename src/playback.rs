@@ -1139,7 +1139,10 @@ fn await_relay_ready_controlled(
     timeout: Duration,
     control: &PlaybackControl,
 ) -> Result<(Child, String)> {
-    let stdout = child.stdout.take().context("无法读取中转进程的输出")?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate(&mut child);
+        bail!("无法读取中转进程的输出");
+    };
     let (sender, receiver) = mpsc::sync_channel::<std::result::Result<u16, &'static str>>(1);
     let reader_thread = thread::Builder::new()
         .name("relay-ready".into())
@@ -1633,11 +1636,15 @@ impl BitrateEstimator {
         let Some(previous) = self.last_bytes.replace(forwarded_bytes) else {
             return None;
         };
-        if elapsed < Self::MIN_WINDOW {
+        if forwarded_bytes < previous {
+            self.smoothed = None;
+            self.shown = None;
             return None;
         }
-        // A restarted relay reports a smaller counter: a gap, not a negative rate.
-        let bytes = forwarded_bytes.saturating_sub(previous) as f64;
+        if elapsed < Self::MIN_WINDOW || forwarded_bytes == previous {
+            return None;
+        }
+        let bytes = (forwarded_bytes - previous) as f64;
         let kbps = bytes * 8.0 / 1000.0 / elapsed.as_secs_f64();
         let smoothed = match self.smoothed {
             Some(previous) => previous + (kbps - previous) * Self::SMOOTHING,
@@ -1739,6 +1746,34 @@ impl<'a> HintSpec<'a> {
     }
 }
 
+#[derive(Default)]
+struct BitrateHint {
+    published: Option<u32>,
+    estimator: BitrateEstimator,
+    sample: Option<(u64, u64, Instant)>,
+}
+
+impl BitrateHint {
+    fn measure(&mut self, telemetry: &RelayTelemetry, at: Instant) -> Option<u32> {
+        let current = (telemetry.total_streams, telemetry.reconnects, at);
+        let elapsed = self
+            .sample
+            .replace(current)
+            .filter(|(count, retries, _)| (*count, *retries) == (current.0, current.1))
+            .map(|(_, _, previous)| at.saturating_duration_since(previous))
+            .filter(|gap| *gap <= Duration::from_secs(6));
+        if elapsed.is_none() {
+            // A new connection or a gap cannot be compared to the previous
+            // byte counter. The first sample establishes the new baseline.
+            self.estimator = BitrateEstimator::default();
+        }
+        let _ = self
+            .estimator
+            .observe(telemetry.forwarded_bytes, elapsed.unwrap_or_default());
+        self.estimator.shown.filter(|rate| *rate > 0)
+    }
+}
+
 struct HintState {
     paths: HintPaths,
     lease: Option<fs::File>,
@@ -1749,9 +1784,8 @@ struct HintState {
     /// Progress, not the mere existence of a stream, suppresses redundant room probes.
     last_media: Mutex<Option<(u64, Instant)>>,
     last_relay_hint: Mutex<Option<&'static str>>,
-    bitrate: Mutex<Option<u32>>,
-    estimator: Mutex<BitrateEstimator>,
-    last_sample: Mutex<Option<Instant>>,
+    nominal_bitrate: Option<u32>,
+    bitrate: Mutex<BitrateHint>,
 }
 
 impl Drop for HintState {
@@ -1829,9 +1863,11 @@ impl SessionHints {
             wait_for_live: spec.wait_for_live,
             last_media: Mutex::new(None),
             last_relay_hint: Mutex::new(None),
-            bitrate: Mutex::new(initial_bitrate),
-            estimator: Mutex::new(BitrateEstimator::default()),
-            last_sample: Mutex::new(None),
+            nominal_bitrate: initial_bitrate,
+            bitrate: Mutex::new(BitrateHint {
+                published: initial_bitrate,
+                ..Default::default()
+            }),
         })))
     }
 
@@ -1980,11 +2016,16 @@ impl SessionHints {
                 }
             }
         }
-        let progress = if telemetry.state == "streaming" && telemetry.forwarded_bytes > 0 {
+        // Metadata, headers and concurrent probes also increment the byte
+        // counter. Require unambiguous media before overriding a room poll.
+        let progress = if telemetry.state == "streaming"
+            && telemetry.active_streams == 1
+            && telemetry.forwarded_tags > 0
+        {
             let mut last = self.0.last_media.lock().unwrap_or_else(|e| e.into_inner());
-            let advances = last.is_none_or(|(bytes, _)| telemetry.forwarded_bytes > bytes);
+            let advances = last.is_none_or(|(tags, _)| telemetry.forwarded_tags > tags);
             if advances {
-                *last = Some((telemetry.forwarded_bytes, at));
+                *last = Some((telemetry.forwarded_tags, at));
             }
             advances
         } else {
@@ -2022,36 +2063,28 @@ impl SessionHints {
                 self.write_state(&room_state_hint_text(self.0.platform, RoomState::Live));
             }
         }
-        if let Some(kbps) = telemetry.stream_bitrate_kbps.filter(|kbps| *kbps > 0) {
-            self.write_bitrate(kbps);
+        let mut bitrate = self.0.bitrate.lock().unwrap_or_else(|e| e.into_inner());
+        if telemetry.state != "streaming" || telemetry.active_streams > 1 {
+            bitrate.sample = None;
             return;
         }
-        if !bitrate_hint_platform(self.0.platform) {
-            return;
-        }
-        let elapsed = {
-            let mut last = self
-                .0
-                .last_sample
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let elapsed = last.map_or(Duration::ZERO, |previous| {
-                at.saturating_duration_since(previous)
-            });
-            *last = Some(at);
-            elapsed
+        // Exact metadata wins, then the platform's nominal bitrate. Measured
+        // values can be revised without displacing either authoritative value.
+        let declared = telemetry
+            .stream_bitrate_kbps
+            .filter(|kbps| *kbps > 0)
+            .or(self.0.nominal_bitrate);
+        let desired = if declared.is_some() || !bitrate_hint_platform(self.0.platform) {
+            bitrate.sample = None;
+            declared
+        } else {
+            bitrate.measure(telemetry, at)
         };
-        if elapsed.is_zero() {
-            return;
-        }
-        let measured = self
-            .0
-            .estimator
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .observe(telemetry.forwarded_bytes, elapsed);
-        if let Some(kbps) = measured {
-            self.fill_bitrate(kbps);
+        if desired != bitrate.published {
+            let text = desired.map(|kbps| kbps.to_string()).unwrap_or_default();
+            if write_hint(&self.0.paths.bitrate, &text).is_ok() {
+                bitrate.published = desired;
+            }
         }
     }
 
@@ -2061,6 +2094,15 @@ impl SessionHints {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|(_, at)| now.saturating_duration_since(at) < ROOM_STATE_POLL)
+    }
+
+    fn finish_room_poll(&self, started: Instant, observation: &RoomObservation) {
+        // Only serialize publication, never a platform request. A live media
+        // sample arriving during a slow check takes precedence over its reply.
+        let last = self.0.last_media.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|(_, at)| at < started) {
+            self.observe_room(observation);
+        }
     }
 
     fn write_media(&self, text: &str) {
@@ -2089,38 +2131,6 @@ impl SessionHints {
         if write_hint(&self.0.paths.state, text).is_ok() {
             *current = text.to_owned();
         }
-    }
-
-    fn write_bitrate(&self, kbps: u32) {
-        if kbps == 0 {
-            return;
-        }
-        let mut current = self
-            .0
-            .bitrate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *current == Some(kbps) {
-            return;
-        }
-        if write_hint(&self.0.paths.bitrate, &kbps.to_string()).is_ok() {
-            *current = Some(kbps);
-        }
-    }
-
-    /// Only a missing bitrate is replaced by the measured fallback; a nominal
-    /// platform value stays until the relay reports exact metadata.
-    fn fill_bitrate(&self, kbps: u32) {
-        if self
-            .0
-            .bitrate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-        {
-            return;
-        }
-        self.write_bitrate(kbps);
     }
 
     fn write_relay(&self, text: &'static str, previous: &mut Option<&'static str>) {
@@ -2241,6 +2251,8 @@ struct HintFollower {
     player_pid: u32,
     relay: Option<String>,
     monitor: bool,
+    #[serde(default)]
+    nominal_bitrate: Option<u32>,
     #[serde(default = "default_wait_for_live")]
     wait_for_live: bool,
     vault: Option<PathBuf>,
@@ -2345,12 +2357,14 @@ impl HintFollower {
             platform: self.target.platform,
             media: Mutex::new(media),
             state: Mutex::new(state),
-            bitrate: Mutex::new(bitrate),
+            nominal_bitrate: self.nominal_bitrate,
+            bitrate: Mutex::new(BitrateHint {
+                published: bitrate,
+                ..Default::default()
+            }),
             wait_for_live: self.wait_for_live,
             last_media: Mutex::new(None),
             last_relay_hint: Mutex::new(None),
-            estimator: Mutex::new(BitrateEstimator::default()),
-            last_sample: Mutex::new(None),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         if self.monitor {
@@ -2414,6 +2428,7 @@ impl HintFollower {
             player_pid,
             relay,
             monitor: watch.monitor,
+            nominal_bitrate: hints.0.nominal_bitrate,
             wait_for_live: hints.0.wait_for_live,
             vault: watch.vault.as_ref().map(|v| v.root().to_owned()),
         };
@@ -2492,7 +2507,8 @@ fn spawn_room_state_watcher(hints: SessionHints, watch: RoomWatch, stop: Arc<Ato
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                if hints.relay_has_recent_media(Instant::now()) {
+                let started = Instant::now();
+                if hints.relay_has_recent_media(started) {
                     interval = ROOM_STATE_POLL;
                 } else {
                     let observation = crate::room_state::check(&watch.target, watch.vault.as_ref())
@@ -2500,7 +2516,7 @@ fn spawn_room_state_watcher(hints: SessionHints, watch: RoomWatch, stop: Arc<Ato
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    hints.observe_room(&observation);
+                    hints.finish_room_poll(started, &observation);
                     interval = if observation.state == RoomState::Unknown {
                         (interval * 2).min(ROOM_STATE_MAX_BACKOFF)
                     } else {
@@ -3743,6 +3759,56 @@ mod tests {
     }
 
     #[test]
+    fn delayed_room_poll_cannot_mark_a_resumed_stream_offline() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spec = HintSpec::new(Platform::Douyin, "synthetic", "Synthetic", "Current");
+        spec.relay = true;
+        let hints = SessionHints::prepare_in(directory.path(), spec).unwrap();
+        let offline = RoomObservation {
+            state: RoomState::Offline,
+            title: Some("Old".into()),
+            note: String::new(),
+        };
+        let start = Instant::now();
+        hints.observe_relay(
+            &RelayTelemetry {
+                state: "waiting".into(),
+                waiting_state: Some("offline".into()),
+                ..Default::default()
+            },
+            start,
+        );
+        hints.observe_relay(
+            &RelayTelemetry {
+                state: "streaming".into(),
+                active_streams: 1,
+                forwarded_tags: 1,
+                forwarded_bytes: 1024,
+                ..Default::default()
+            },
+            start + Duration::from_secs(1),
+        );
+        hints.finish_room_poll(start, &offline);
+        assert_eq!(fs::read_to_string(&hints.paths().state).unwrap(), "LIVE");
+        assert_eq!(fs::read_to_string(&hints.paths().media).unwrap(), "Current");
+        hints.finish_room_poll(start + ROOM_STATE_POLL * 2, &offline);
+        assert_eq!(fs::read_to_string(&hints.paths().state).unwrap(), "OFFLINE");
+        for (active_streams, forwarded_tags) in [(1, 1), (2, 2)] {
+            hints.observe_relay(
+                &RelayTelemetry {
+                    state: "streaming".into(),
+                    active_streams,
+                    forwarded_tags,
+                    forwarded_bytes: 2048,
+                    ..Default::default()
+                },
+                start + ROOM_STATE_POLL * 3,
+            );
+            assert_eq!(fs::read_to_string(&hints.paths().state).unwrap(), "OFFLINE");
+        }
+    }
+
+    #[test]
     fn explicitly_disabled_wait_stays_offline_after_confirmed_end() {
         let directory = tempfile::tempdir().unwrap();
         let mut spec = HintSpec::new(Platform::Douyin, "synthetic", "Synthetic", "Synthetic");
@@ -3793,6 +3859,15 @@ mod tests {
     #[test]
     fn relay_ready_handshake_reports_early_exit_and_kills_on_timeout() {
         let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join("missing-pipe.lock");
+        let child = synthetic_child_command("detachable", &lock)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(wait_for_lock(&lock, true, Duration::from_secs(10)));
+        assert!(await_relay_ready(child, "synthetic-token", Duration::from_secs(10)).is_err());
+        assert!(wait_for_lock(&lock, false, Duration::from_secs(5)));
+
         // EOF before READY: actionable error naming the readiness handshake.
         let lock = directory.path().join("eof.lock");
         let child = synthetic_child_command("exit_no_ready", &lock)

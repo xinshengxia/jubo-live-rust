@@ -152,15 +152,28 @@ function Wait-HealthyStart($candidate,[string]$healthPath,[string]$version) {
     }
     throw '新版本没有在规定时间内确认启动'
 }
+function Read-OfflineUpdateCatalog([string]$path) {
+    # Check the size on the same file handle used for the read.
+    $stream=[IO.File]::Open($path,'Open','Read','Read')
+    try {
+        if($stream.Length -gt 65536){throw '签名清单过大，请选择同一次发布的 channel-v2.json。'}
+        $reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true),$true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Apply-Update {
     $record=if($env:JUBO_UPDATE_OFFLINE_CATALOG){
         $anchor=if($Product -eq 'rust'){'v2'}else{'legacy'}
-        $offline=Read-SignedCatalog ([IO.File]::ReadAllText($env:JUBO_UPDATE_OFFLINE_CATALOG)) -ExpectedAnchor $anchor
+        $offline=Read-SignedCatalog (Read-OfflineUpdateCatalog $env:JUBO_UPDATE_OFFLINE_CATALOG) -ExpectedAnchor $anchor
         if($Product -eq 'rust' -and !(Test-CatalogFreshness $offline ([DateTimeOffset]::UtcNow))){
             throw '离线更新通告已经过期或签发时间尚未到达。请获取最新签名通告。'
         }
         $offline
     }else{Get-Catalog}
+    if(!$env:JUBO_UPDATE_OFFLINE_CATALOG -and $env:JUBO_UPDATE_EXPECTED_VERSION -and
+        $record.version -cne $env:JUBO_UPDATE_EXPECTED_VERSION){
+        throw '可用版本已改变，请重新检查后再确认安装。'
+    }
     if([version]$record.version -le [version]$currentVersion){throw '当前版本已经是此清单中的最新版本'}
     if($Product -eq 'rust' -and $env:JUBO_UPDATE_OFFLINE_CATALOG -and [IO.File]::Exists($catalogPath)){
         $previous=$null

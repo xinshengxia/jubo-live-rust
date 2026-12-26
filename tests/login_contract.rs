@@ -625,9 +625,12 @@ fn manual_checks_are_limited_to_one_per_ten_seconds_per_platform() {
     assert!(login::check_allowed(None, 1_000, floor));
     assert!(!login::check_allowed(Some(1_000), 1_000, floor));
     assert!(!login::check_allowed(Some(1_000), 1_009, floor));
+    assert_eq!(login::check_delay(Some(1_000), 1_009, floor), 1);
+    assert_eq!(login::check_delay(Some(1_000), 1_010, floor), 0);
     assert!(login::check_allowed(Some(1_000), 1_010, floor));
     // A clock that moved backwards must not suppress an explicit retry forever.
     assert!(login::check_allowed(Some(2_000), 1_000, floor));
+    assert_eq!(login::check_delay(Some(2_000), 1_000, floor), 0);
     // Staleness applies only to a previously confirmed valid result.
     let invalid = synthetic_health(HealthState::Invalid, 1_000);
     assert!(!invalid.is_stale(99_999));

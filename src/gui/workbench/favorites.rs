@@ -623,7 +623,8 @@ impl Launcher {
             if tight { "导出" } else { "导出收藏" },
             Btn::Secondary,
             pal,
-            !self.snapshot.favorites.is_empty(),
+            !self.favorites_export_pending
+                && (!self.snapshot.favorites.is_empty() || self.storage_pending > 0),
         )
         .clicked()
         {
@@ -776,28 +777,22 @@ impl Launcher {
         {
             return None;
         }
-        let direction = ui.input(|input| {
-            if input.modifiers.any() {
-                return None;
-            }
-            [
-                egui::Key::ArrowUp,
-                egui::Key::ArrowDown,
-                egui::Key::ArrowLeft,
-                egui::Key::ArrowRight,
-            ]
-            .into_iter()
-            .find(|&key| input.key_pressed(key))
-        })?;
-        let current = self
+        let arrows = ui.input(room_arrows);
+        if arrows.is_empty() {
+            return None;
+        }
+        let mut current = self
             .favorite_selected
             .and_then(|selected| favorites.iter().position(|&index| index == selected));
-        let position = current.map_or(0, |position| match direction {
-            egui::Key::ArrowUp => position.saturating_sub(columns),
-            egui::Key::ArrowDown => (position + columns).min(favorites.len() - 1),
-            egui::Key::ArrowLeft => position.saturating_sub(1),
-            _ => (position + 1).min(favorites.len() - 1),
-        });
+        for direction in arrows {
+            current = Some(current.map_or(0, |position| match direction {
+                egui::Key::ArrowUp => position.saturating_sub(columns),
+                egui::Key::ArrowDown => (position + columns).min(favorites.len() - 1),
+                egui::Key::ArrowLeft => position.saturating_sub(1),
+                _ => (position + 1).min(favorites.len() - 1),
+            }));
+        }
+        let position = current?;
         let entry = self.snapshot.favorites[favorites[position]].clone();
         self.fill_room(&entry.name, &entry.target);
         Some(position)
@@ -1654,18 +1649,13 @@ impl Launcher {
         }
     }
 
-    /// Serialize favourites through the shared transfer module, then ask for a
-    /// destination with the native save dialog. Cancelling is not an error.
+    /// Ask for the destination before reading the current list. Cancelling the
+    /// native save dialog does not enqueue any work.
     pub(super) fn export_favorites_dialog(&mut self) {
         if self.favorites_export_pending {
             self.set_status("收藏导出正在进行。", false);
             return;
         }
-        if self.snapshot.favorites.is_empty() {
-            self.set_status("没有可导出的收藏。", true);
-            return;
-        }
-        let favorites = self.snapshot.favorites.clone();
         let filter = crate::gui::file_dialog::build_filter(&[("收藏 JSON (*.json)", "*.json")]);
         let default_name = crate::favorites_transfer::export_file_name(jiff::ZonedDateTime::now());
         let Some(path) =
@@ -1674,10 +1664,24 @@ impl Launcher {
             self.set_status("已取消导出。", false);
             return;
         };
+        self.queue_favorites_export(path);
+    }
+
+    fn queue_favorites_export(&mut self, path: PathBuf) {
+        if !self.favorites_export_pending
+            && self.send_store(StoreAction::PrepareFavoritesExport(path))
+        {
+            self.favorites_export_pending = true;
+            self.set_status("正在导出收藏…", false);
+        }
+    }
+
+    pub(in crate::gui) fn write_favorites_export(&mut self, path: PathBuf) {
+        let favorites = self.snapshot.favorites.clone();
         let root = self.snapshot.root.clone();
         let sender = self.event_sender.clone();
         let context = self.gui_context.clone();
-        if self.file_jobs.submit(move || {
+        if !self.file_jobs.submit(move || {
             let result =
                 crate::favorites_transfer::write_favorites_export(&root, &path, &favorites)
                     .map(|()| (path, favorites.len()))
@@ -1685,9 +1689,8 @@ impl Launcher {
             let _ = sender.send(crate::gui::Event::FavoritesExport(result));
             context.request_repaint();
         }) {
-            self.favorites_export_pending = true;
-            self.set_status("正在导出收藏…", false);
-        } else {
+            self.favorites_export_pending = false;
+            self.close_after_save = false;
             self.set_status("文件任务较多，请稍后重试导出。", true);
         }
     }
@@ -1732,12 +1735,12 @@ mod tests {
         )
     }
 
-    fn draw(app: &mut Launcher, ctx: &egui::Context) {
-        let host = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+    fn draw(app: &mut Launcher, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                app.favorites_page(ui, host, ctx, &Pal::of(theme::ThemeMode::Dark));
+            .show_inside(root, |ui| {
+                app.favorites_page(ui, ui.max_rect(), &ctx, &Pal::of(theme::ThemeMode::Dark));
             });
     }
 
@@ -1914,8 +1917,8 @@ mod tests {
     // Draw the actual controls without polling the asynchronous store. This
     // distinguishes an enqueued operation from a successful disk commit.
     fn click_dialog_action(app: &mut Launcher, ctx: &egui::Context, label: &str, time: f64) {
-        let _ = ctx.run_ui(raw_input(time, vec![]), |ui| draw(app, ui.ctx()));
-        let output = ctx.run_ui(raw_input(time + 0.1, vec![]), |ui| draw(app, ui.ctx()));
+        let _ = ctx.run_ui(raw_input(time, vec![]), |ui| draw(app, ui));
+        let output = ctx.run_ui(raw_input(time + 0.1, vec![]), |ui| draw(app, ui));
         let pos = output
             .shapes
             .iter()
@@ -1927,7 +1930,7 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("missing dialog action {label}"));
         for raw in [click(pos, true, time + 0.2), click(pos, false, time + 0.3)] {
-            let _ = ctx.run_ui(raw, |ui| draw(app, ui.ctx()));
+            let _ = ctx.run_ui(raw, |ui| draw(app, ui));
         }
         assert_eq!(
             app.storage_pending, 1,
@@ -1944,6 +1947,86 @@ mod tests {
         }
         app.poll_events();
         assert_eq!(app.storage_pending, 0);
+    }
+
+    #[test]
+    fn failed_exports_preserve_the_previous_backup_and_allow_retry() {
+        let (mut app, dir, _ctx) = synthetic_launcher();
+        let path = dir.path().join("backup.json");
+        let state = app.snapshot.root.join("state.json");
+        let target = Target::new(Platform::Bili, "123").unwrap();
+        let mut other = Store::open(app.snapshot.root.clone()).unwrap();
+        other.add_favorite("合成房间".into(), target).unwrap();
+        let saved = std::fs::read(&state).unwrap();
+        std::fs::write(&path, "previous").unwrap();
+        std::fs::write(&state, "invalid synthetic state").unwrap();
+        app.close_after_save = true;
+        export_and_wait(&mut app, &path);
+        assert!(app.status_error && !app.close_after_save);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        std::fs::write(state, saved).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Allow reads but keep the existing destination open for replacement.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            app.close_after_save = true;
+            export_and_wait(&mut app, &path);
+            assert!(app.status_error && !app.close_after_save);
+            drop(held);
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        }
+        export_and_wait(&mut app, &path);
+        assert!(!app.status_error);
+        let items: Vec<Favorite> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(items, other.favorites());
+    }
+
+    fn export_and_wait(app: &mut Launcher, path: &Path) {
+        app.queue_favorites_export(path.to_owned());
+        assert!(app.favorites_export_pending && app.local_write_pending());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.local_write_pending() && std::time::Instant::now() < deadline {
+            app.poll_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.local_write_pending());
+    }
+
+    #[test]
+    fn export_waits_for_pending_edits_and_reloads_external_changes() {
+        let (mut app, dir, _ctx) = synthetic_launcher();
+        let path = dir.path().join("favorites.json");
+        let target = Target::new(Platform::Bili, "123").unwrap();
+        let export = |app: &mut Launcher| {
+            export_and_wait(app, &path);
+            std::fs::read(&path).unwrap()
+        };
+        assert!(app.send_store(StoreAction::AddFavorite("首次保存".into(), target.clone())));
+        assert!(app.snapshot.favorites.is_empty());
+        let entries: Vec<Favorite> = serde_json::from_slice(&export(&mut app)).unwrap();
+        assert_eq!(entries[0].name, "首次保存");
+
+        let mut other = Store::open(app.snapshot.root.clone()).unwrap();
+        other
+            .add_favorite("另一个窗口".into(), target.clone())
+            .unwrap();
+        let latest = export(&mut app);
+        let entries: Vec<Favorite> = serde_json::from_slice(&latest).unwrap();
+        assert_eq!(entries[0].name, "另一个窗口");
+        assert_eq!(entries, app.snapshot.favorites);
+
+        other
+            .remove_favorite(target.platform, &target.room)
+            .unwrap();
+        app.close_after_save = true;
+        assert_eq!(export(&mut app), latest);
+        assert!(app.snapshot.favorites.is_empty());
+        assert!(app.status_error && !app.close_after_save);
     }
 
     #[test]
@@ -2151,6 +2234,27 @@ mod tests {
     }
 
     #[test]
+    fn modified_arrows_preserve_typed_room_and_fast_navigation_uses_key_order() {
+        let (mut app, _dir, ctx) = favorite_app();
+        app.room_input = "789".into();
+        let modified = key(egui::Key::ArrowDown, egui::Modifiers::CTRL);
+        let _ = ctx.run_ui(raw_input(0.0, vec![modified]), |ui| app.render(ui.ctx()));
+        assert_eq!(app.current_target().unwrap().room, "789");
+        assert!(app.favorite_selected.is_none());
+        let events = [
+            egui::Key::ArrowDown,
+            egui::Key::ArrowRight,
+            egui::Key::Enter,
+            egui::Key::ArrowLeft,
+        ]
+        .map(|k| key(k, egui::Modifiers::NONE));
+        let _ = ctx.run_ui(raw_input(0.1, events.into()), |ui| app.render(ui.ctx()));
+        assert_eq!(app.current_target().unwrap().room, "1002");
+        assert!(app.player_setup_for_room.is_some());
+        assert!(app.sessions.snapshots().is_empty());
+    }
+
+    #[test]
     fn ime_confirmation_and_modified_enter_do_not_launch_a_player() {
         for events in [
             vec![
@@ -2179,7 +2283,7 @@ mod tests {
             click(link, true, 0.1),
             click(link, false, 0.2),
         ] {
-            let _ = context.run(input, |ctx| draw(&mut app, ctx));
+            let _ = context.run_ui(input, |root| draw(&mut app, root));
         }
         assert!(
             app.format_help_open,
@@ -2192,8 +2296,8 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::default(),
         };
-        let _ = context.run(raw_input(0.3, vec![escape]), |ctx| {
-            app.format_help_dialog(ctx)
+        let _ = context.run_ui(raw_input(0.3, vec![escape]), |ui| {
+            app.format_help_dialog(ui.ctx())
         });
         assert!(!app.format_help_open, "Escape must close the help dialog");
     }

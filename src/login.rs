@@ -154,10 +154,14 @@ impl LoginHealth {
 /// Whether another on-demand check may start now. Clock regressions are treated
 /// as "no usable timestamp" so an explicit retry is not suppressed forever.
 pub fn check_allowed(last_attempt: Option<u64>, now: u64, min_secs: u64) -> bool {
+    check_delay(last_attempt, now, min_secs) == 0
+}
+
+/// Remaining delay for this platform, in the same clock domain as the check.
+pub fn check_delay(last_attempt: Option<u64>, now: u64, min_secs: u64) -> u64 {
     match last_attempt {
-        None => true,
-        Some(at) if now < at => true,
-        Some(at) => now - at >= min_secs,
+        Some(at) if now >= at => min_secs.saturating_sub(now - at),
+        _ => 0,
     }
 }
 

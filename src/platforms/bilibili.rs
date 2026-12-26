@@ -81,44 +81,50 @@ fn parse_bili_play_for_qn(root: &Value, title: &str, qn: Option<i64>) -> Result<
     for wanted in ["flv", "fmp4", "ts"] {
         // Keep FLV first for relay compatibility. Within each format, try the
         // requested tier before an earlier downgraded entry or unknown tier.
-        let codecs = streams
+        let mut codecs: Vec<_> = streams
             .iter()
             .flat_map(|item| item["format"].as_array().into_iter().flatten())
             .filter(|format| format["format_name"].as_str() == Some(wanted))
-            .flat_map(|format| format["codec"].as_array().into_iter().flatten());
-        for exact in [true, false] {
-            for codec in codecs.clone() {
-                if codec["codec_name"]
+            .flat_map(|format| format["codec"].as_array().into_iter().flatten())
+            .filter(|codec| {
+                codec["codec_name"]
                     .as_str()
-                    .is_some_and(|name| name != "avc")
-                    || qn.is_none_or(|q| int_field(codec, "current_qn") == Some(q)) != exact
-                {
+                    .is_none_or(|name| name == "avc")
+            })
+            .collect();
+        if let Some(requested) = qn {
+            // A lower tier is preferable to forcing a bandwidth-constrained
+            // viewer onto source quality. Keep the CDN order within each tier.
+            codecs.sort_by_key(|codec| match int_field(codec, "current_qn") {
+                Some(tier) if tier > 0 && tier <= requested => (0, -tier),
+                Some(tier) if tier > 0 => (1, tier),
+                _ => (2, 0),
+            });
+        }
+        for codec in codecs {
+            let path = codec["base_url"].as_str().unwrap_or_default();
+            if !path.starts_with('/')
+                || path.len() == 1
+                || path.starts_with("//")
+                || path.starts_with("/?")
+            {
+                continue;
+            }
+            for route in codec["url_info"].as_array().into_iter().flatten() {
+                let host = str_field(route, "host");
+                let Ok(base) = validate_media_address_syntax(&host) else {
+                    continue;
+                };
+                if base.path() != "/" || base.query().is_some() {
                     continue;
                 }
-                let path = codec["base_url"].as_str().unwrap_or_default();
-                if !path.starts_with('/')
-                    || path.len() == 1
-                    || path.starts_with("//")
-                    || path.starts_with("/?")
-                {
-                    continue;
-                }
-                for route in codec["url_info"].as_array().into_iter().flatten() {
-                    let host = str_field(route, "host");
-                    let Ok(base) = validate_media_address_syntax(&host) else {
-                        continue;
-                    };
-                    if base.path() != "/" || base.query().is_some() {
-                        continue;
-                    }
-                    let url = format!(
-                        "{}{path}{}",
-                        host.trim_end_matches('/'),
-                        str_field(route, "extra")
-                    );
-                    if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/") {
-                        return Ok(result);
-                    }
+                let url = format!(
+                    "{}{path}{}",
+                    host.trim_end_matches('/'),
+                    str_field(route, "extra")
+                );
+                if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/") {
+                    return Ok(result);
                 }
             }
         }
@@ -146,4 +152,23 @@ fn bili_skips_empty_media_paths_and_matches_quality_within_each_format() {
     );
     assert_eq!(play(None), "https://cdn.bilivideo.com/high.flv?synthetic=1");
     assert_eq!(play(Some(250)), play(None));
+    let mut fallback = reply.clone();
+    let formats = &mut fallback["data"]["playurl_info"]["playurl"]["stream"][0]["format"];
+    *formats = serde_json::json!([{"format_name":"flv","codec":[
+        row("/unknown.flv",0),row("/full.flv",10000),row("/high.flv",400),row("/low.flv",150)
+    ]}]);
+    assert!(
+        parse_bili_play_for_qn(&fallback, "synthetic", Some(250))
+            .unwrap()
+            .url
+            .contains("/low.flv?")
+    );
+    fallback["data"]["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"][1]["base_url"] =
+        serde_json::json!("/");
+    assert!(
+        parse_bili_play_for_qn(&fallback, "synthetic", Some(10000))
+            .unwrap()
+            .url
+            .contains("/high.flv?")
+    );
 }

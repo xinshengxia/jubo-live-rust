@@ -41,6 +41,39 @@ fn display_text(value: &str) -> String {
 }
 
 impl Launcher {
+    /// Editing a query supersedes its results. A plain cancel, by contrast,
+    /// may keep useful partial results for the unchanged query.
+    pub(in crate::gui) fn lookup_input_changed(&mut self) {
+        let had_results = self.web_assist_pending
+            || self.searching
+            || self.verification_pending
+            || !self.search_results.is_empty()
+            || self.ai_result.is_some();
+        if self.web_assist_pending {
+            self.cancel_login();
+        }
+        let pending_ai = self.ai_busy;
+        self.cancel_search();
+        self.ai_result = None;
+        self.lookup_filter = None;
+        self.search_results.clear();
+        self.search_outcomes.clear();
+        self.search_cached_at = None;
+        self.search_caption.clear();
+        self.search_page = 1;
+        self.search_next_pages.clear();
+        self.search_has_more = false;
+        self.search_page_query = None;
+        if pending_ai {
+            self.set_status(
+                "查询已修改，已取消 AI 等待。已发出的请求可能仍会计费。",
+                false,
+            );
+        } else if had_results {
+            self.set_status("查询已修改，请按回车或点击查询以更新结果。", false);
+        }
+    }
+
     pub(super) fn lookup_page(
         &mut self,
         ui: &mut Ui,
@@ -72,6 +105,7 @@ impl Launcher {
                     .map(|index| index + 1)
                     .unwrap_or(0)
             };
+            let original_platform = platform_index;
             let combo = Rect::from_min_size(origin + vec2(12.0, 12.0), vec2(94.0, ROW1_H));
             if dropdown(
                 ui,
@@ -82,8 +116,9 @@ impl Launcher {
                 pal,
             )
             .changed()
+                && platform_index != original_platform
             {
-                self.cancel_search();
+                self.lookup_input_changed();
                 if platform_index == 0 {
                     self.search_all = true;
                 } else {
@@ -111,6 +146,9 @@ impl Launcher {
                 pal,
                 true,
             );
+            if input_response.changed() {
+                self.lookup_input_changed();
+            }
             if button(ui, query_rect, "查询", Btn::Primary, pal, true).clicked()
                 || (input_response.has_focus() && ui.input(fresh_enter))
             {
@@ -229,13 +267,18 @@ impl Launcher {
                     .id_salt("lookup-ai-controls")
                     .max_height(ai_height - 20.0)
                     .show(&mut ai_ui, |ui| {
-                        self.ai_controls(ui, context);
+                        // An old press must not activate a new source or candidate
+                        // that replaces it at the same position before release.
+                        ui.push_id((self.search_generation, self.ai_busy), |ui| {
+                            self.ai_controls(ui, context);
+                        });
                     });
                 y += ai_height + 10.0;
             }
             if self.lookup_more_open && self.lookup_clues {
                 let clues = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, 34.0));
                 let field_width = (width - 2.0 * GAP - 120.0) / 3.0;
+                let mut clues_changed = false;
                 for (index, (label, value)) in [
                     ("游戏/领域", &mut self.search_game),
                     ("身份线索", &mut self.search_identity),
@@ -251,7 +294,10 @@ impl Launcher {
                         ),
                         vec2(field_width, 34.0),
                     );
-                    input(ui, rect, value, label, pal);
+                    clues_changed |= input(ui, rect, value, label, pal).changed();
+                }
+                if clues_changed {
+                    self.lookup_input_changed();
                 }
                 if button(
                     ui,
@@ -1104,14 +1150,14 @@ mod tests {
                     modifiers: egui::Modifiers::default(),
                 });
             }
-            let _ = ctx.run(frame_input_at(frame as f64 * 0.1, events), |ctx| {
+            let _ = ctx.run_ui(frame_input_at(frame as f64 * 0.1, events), |root| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
+                    .show_inside(root, |ui| {
                         app.lookup_candidates(
                             ui,
                             Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 260.0)),
-                            ctx,
+                            &ctx,
                             &Pal::of(theme::ThemeMode::Dark),
                         );
                     });
@@ -1211,8 +1257,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let _ = ctx.run(frame_input_at(frame as f64 / 10.0, events), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = ctx.run_ui(frame_input_at(frame as f64 / 10.0, events), |root| {
+                egui::CentralPanel::default().show_inside(root, |ui| {
                     let rect = Rect::from_min_size(ui.cursor().min, vec2(280.0, ROW1_H));
                     let response = workbench_input(ui, rect, &mut text, "搜索", &pal, true);
                     if frame == 0 {
@@ -1283,6 +1329,74 @@ mod tests {
         assert!(app.lookup_avatar_images.len() <= LOOKUP_AVATAR_CACHE_LIMIT);
     }
 
+    fn draw_lookup(app: &mut Launcher, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show_inside(root, |ui| {
+                app.lookup_page(ui, ui.max_rect(), &ctx, &Pal::of(theme::ThemeMode::Dark));
+            });
+    }
+
+    #[test]
+    fn editing_the_lookup_box_discards_old_candidates_and_late_replies() {
+        let (mut app, _directory, ctx) = synthetic_launcher();
+        app.search_input = "first".into();
+        app.search_results.push(platforms::LookupCandidate {
+            platform: Platform::Bili,
+            room: "123".into(),
+            name: "first".into(),
+            verified_at: 1,
+            ..Default::default()
+        });
+        app.select_lookup_candidate(0);
+        app.search_has_more = true;
+        app.search_next_pages.insert(Platform::Bili, 2);
+        app.verification_pending = true;
+        app.ai_busy = true;
+        let cancel = login::Cancellation::new();
+        app.ai_cancel = Some(cancel.clone());
+        let search_id = app.search_generation;
+        let verify_id = app.verification_generation;
+        let pos = egui::pos2(150.0, 29.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (frame, events) in [
+            vec![],
+            vec![egui::Event::PointerMoved(pos), click(true)],
+            vec![click(false)],
+            vec![egui::Event::Text("x".into())],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = ctx.run_ui(frame_input_at(frame as f64 * 0.1, events), |root| {
+                draw_lookup(&mut app, root);
+            });
+            if frame < 3 {
+                assert_eq!(app.search_results.len(), 1, "focus is not an edit");
+            }
+        }
+        assert!(app.search_input.contains('x'));
+        assert!(app.search_results.is_empty() && app.lookup_selected.is_none());
+        assert!(!app.search_has_more && app.search_next_pages.is_empty());
+        assert!(cancel.is_cancelled() && !app.ai_busy && !app.verification_pending);
+        assert!(app.status.contains("已取消 AI 等待"));
+        assert_ne!(verify_id, app.verification_generation);
+        app.event_sender
+            .send(Event::ShareResolved {
+                id: search_id,
+                result: Ok(Default::default()),
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(app.search_results.is_empty());
+    }
+
     #[test]
     fn regression_cancel_button_cancels_ai_and_releases_busy_state() {
         let (mut app, _directory, context) = synthetic_launcher();
@@ -1321,26 +1435,9 @@ mod tests {
                 ],
             ),
         ] {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            app.lookup_page(
-                                ui,
-                                Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0)),
-                                ctx,
-                                &Pal::of(theme::ThemeMode::Dark),
-                            );
-                        });
-                },
-            );
+            let _ = context.run_ui(frame_input_at(time, events), |root| {
+                draw_lookup(&mut app, root)
+            });
         }
         assert!(
             app.search_generation != old_id,
@@ -1396,26 +1493,9 @@ mod tests {
                 ],
             ),
         ] {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            app.lookup_page(
-                                ui,
-                                Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0)),
-                                ctx,
-                                &Pal::of(theme::ThemeMode::Dark),
-                            );
-                        });
-                },
-            );
+            let _ = context.run_ui(frame_input_at(time, events), |root| {
+                draw_lookup(&mut app, root)
+            });
         }
         assert!(
             app.search_generation != old_id,
@@ -1451,25 +1531,10 @@ mod tests {
         );
         // Render one real egui frame with the dialog open: the form (including
         // the labelled API Key input) must paint without panicking.
-        let _ = context.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        app.lookup_page(
-                            ui,
-                            Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0)),
-                            ctx,
-                            &Pal::of(theme::ThemeMode::Dark),
-                        );
-                    });
-                app.ai_settings_dialog(ctx);
-            },
-        );
+        let _ = context.run_ui(frame_input_at(0.0, vec![]), |root| {
+            draw_lookup(&mut app, root);
+            app.ai_settings_dialog(root.ctx());
+        });
     }
 
     #[test]
@@ -1480,20 +1545,22 @@ mod tests {
         // Frame 1: build the dialog once, then focus the labelled key field.
         // Focus is requested after the window is painted: a request made before
         // the area exists is dropped by egui's per-viewport focus bookkeeping.
-        let _ = context.run(frame_input(1200.0, 700.0, vec![]), |ctx| {
-            app.ai_settings_dialog(ctx);
-            ctx.memory_mut(|memory| memory.request_focus(key_field));
+        let _ = context.run_ui(frame_input(1200.0, 700.0, vec![]), |ui| {
+            app.ai_settings_dialog(ui.ctx());
+            ui.ctx()
+                .memory_mut(|memory| memory.request_focus(key_field));
         });
         // Frame 2: the focused field consumes text exactly like real typing.
-        let _ = context.run(
+        let _ = context.run_ui(
             frame_input(
                 1200.0,
                 700.0,
                 vec![egui::Event::Text("sk-synthetic-key".into())],
             ),
-            |ctx| app.ai_settings_dialog(ctx),
+            |ui| app.ai_settings_dialog(ui.ctx()),
         );
         assert_eq!(app.ai_key_input, "sk-synthetic-key");
+        app.ai_key_visible = true;
         // Frame 3: Escape closes the dialog instead of leaving hidden state.
         let escape = egui::Event::Key {
             key: egui::Key::Escape,
@@ -1502,18 +1569,24 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::default(),
         };
-        let _ = context.run(frame_input(1200.0, 700.0, vec![escape]), |ctx| {
-            app.ai_settings_dialog(ctx)
+        let _ = context.run_ui(frame_input(1200.0, 700.0, vec![escape]), |ui| {
+            app.ai_settings_dialog(ui.ctx())
         });
         assert!(!app.ai_settings_open);
+        assert!(app.ai_key_input.is_empty() && !app.ai_key_visible);
+        let undoer = egui::TextEdit::load_state(&context, key_field)
+            .unwrap()
+            .undoer();
+        assert!(!undoer.has_undo(&Default::default()));
+        assert!(!undoer.has_redo(&Default::default()));
     }
 
     #[test]
     fn format_help_dialog_renders_and_escape_closes_it() {
         let (mut app, _directory, context) = synthetic_launcher();
         app.format_help_open = true;
-        let _ = context.run(frame_input(1240.0, 720.0, vec![]), |ctx| {
-            app.format_help_dialog(ctx)
+        let _ = context.run_ui(frame_input(1240.0, 720.0, vec![]), |ui| {
+            app.format_help_dialog(ui.ctx())
         });
         assert!(app.format_help_open, "opening frame must keep it visible");
         let escape = egui::Event::Key {
@@ -1523,8 +1596,8 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::default(),
         };
-        let _ = context.run(frame_input(1240.0, 720.0, vec![escape]), |ctx| {
-            app.format_help_dialog(ctx)
+        let _ = context.run_ui(frame_input(1240.0, 720.0, vec![escape]), |ui| {
+            app.format_help_dialog(ui.ctx())
         });
         assert!(!app.format_help_open, "Escape must close the help dialog");
     }
@@ -1558,18 +1631,7 @@ mod tests {
             click(settings, true, 0.3),
             click(settings, false, 0.4),
         ] {
-            let _ = context.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        app.lookup_page(
-                            ui,
-                            Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 700.0)),
-                            ctx,
-                            &Pal::of(theme::ThemeMode::Dark),
-                        );
-                    });
-            });
+            let _ = context.run_ui(input, |root| draw_lookup(&mut app, root));
         }
         assert!(
             app.ai_settings_open,
@@ -1590,10 +1652,15 @@ mod tests {
         app.event_sender
             .send(Event::Storage {
                 snapshot,
-                message: Err("合成保存失败".into()),
+                message: Err("无关的收藏写入失败".into()),
                 quiet: false,
                 resume_room: None,
             })
+            .unwrap();
+        app.poll_events();
+        assert!(app.ai_action_pending && app.ai_dialog_message.is_none());
+        app.event_sender
+            .send(Event::AiSettingsFeedback(Err("合成保存失败".into())))
             .unwrap();
         app.poll_events();
         assert_eq!(
@@ -1605,6 +1672,26 @@ mod tests {
         );
         assert!(!app.ai_action_pending);
         assert!(app.status_error);
+    }
+
+    #[test]
+    fn ai_save_worker_feedback_is_not_replayed_after_switching_pages() {
+        let (mut app, _directory, _context) = synthetic_launcher();
+        app.show_page(Page::Lookup);
+        app.ai_settings_open = true;
+        app.ai_action_pending = true;
+        assert!(app.send_store(StoreAction::ClearAi));
+        app.show_page(Page::Data);
+        app.show_page(Page::Lookup);
+        app.ai_settings_open = true;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.storage_pending > 0 && std::time::Instant::now() < deadline {
+            app.poll_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.storage_pending, 0);
+        assert!(!app.ai_action_pending && app.ai_dialog_message.is_none());
+        assert!(app.status.contains("密钥已清除"));
     }
 
     #[test]

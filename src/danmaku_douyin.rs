@@ -65,7 +65,6 @@ use std::io::{ErrorKind, Read};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -1705,17 +1704,6 @@ fn send_status(sender: &crate::danmaku::EventSender, text: impl Into<String>) ->
     )
 }
 
-fn cancellable_wait(cancellation: &Cancellation, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while !cancellation.is_cancelled() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        thread::sleep(remaining.min(Duration::from_millis(50)));
-    }
-}
-
 fn read_loop(
     mut socket: DouyinSocket,
     sender: &crate::danmaku::EventSender,
@@ -1728,7 +1716,7 @@ fn read_loop(
     socket.send(Message::Binary(heartbeat_packet().into()))?;
     watch.begin(0);
     let mut last_heartbeat = started;
-    while !cancellation.is_cancelled() {
+    while !cancellation.is_cancelled() && !sender.receiver_closed() {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(started).as_millis() as u64;
         if watch.should_reconnect(elapsed_ms) {
@@ -1808,7 +1796,7 @@ fn run_once(
     for offset in 0..WEBCAST_HOSTS.len() {
         let index = (first_host + offset) % WEBCAST_HOSTS.len();
         let host = WEBCAST_HOSTS[index];
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || sender.receiver_closed() {
             return Ok(());
         }
         let request = JoinRequest {
@@ -1972,7 +1960,7 @@ pub fn connect_with_cookie_source(
     let mut reconnects = 0_u32;
     let mut preferred_host = 0;
     loop {
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || sender.receiver_closed() {
             return Ok(());
         }
         let mut stable = false;
@@ -2022,7 +2010,7 @@ pub fn connect_with_cookie_source(
                 ) {
                     return Ok(());
                 }
-                cancellable_wait(&cancellation, delay);
+                sender.wait_for_retry(&cancellation, delay);
             }
         }
     }

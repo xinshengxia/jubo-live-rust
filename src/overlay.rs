@@ -7,7 +7,7 @@
 //! without creating a window or contacting a live platform.
 
 use crate::auth::CookieVault;
-use crate::chat_pipeline::{ChatPipeline, PendingMessage};
+use crate::chat_pipeline::{AdmissionSkip, ChatPipeline, PendingMessage};
 use crate::core::{EmoteSizeMode, OverlaySettings, PercentRect, ScMode, Target, TextBorderStyle};
 use crate::danmaku::{
     self, Cancellation, DanmakuEvent, LaneScheduler, LiveEvent, LiveEventKind, SuperChat,
@@ -39,6 +39,8 @@ const LINE_HEIGHT_FACTOR: f32 = 1.35;
 /// legacy renderer); this is only the absolute ceiling.
 pub const MAX_ACTIVE_DANMAKU: usize = 600;
 const MAX_PENDING_DANMAKU: usize = 128;
+// The configured display delay and reserved slot are already in release_at.
+const CHAT_FRESHNESS_GRACE_SECS: f64 = 5.0;
 const MAX_DANMAKU_PER_FRAME: usize = 32;
 /// Hard cap of retained paid-message cards. The legacy renderer kept up to 200
 /// cards and scrolled the overflow instead of dropping cards.
@@ -473,15 +475,28 @@ pub fn hint_text(settings: &DisplaySettings) -> String {
 
 /// Move all visible hints together. Each horizontally overlapping pair forbids
 /// a range of upward shifts. Merge just the ranges touching the original stack.
-fn status_lift(canvas: Rect, lines: &[Rect], active: &[danmaku::FlyingDanmaku]) -> f32 {
+fn status_lift(
+    canvas: Rect,
+    lines: &[Rect],
+    active: &[danmaku::FlyingDanmaku],
+    sc: Option<Rect>,
+) -> f32 {
     let blocked = active
         .iter()
-        .filter(|item| item.message.mode == danmaku::DanmakuMode::Bottom)
-        .flat_map(|item| {
-            let row = Rect::from_min_size(
+        .filter(|item| {
+            matches!(
+                item.message.mode,
+                danmaku::DanmakuMode::Bottom | danmaku::DanmakuMode::Top
+            )
+        })
+        .map(|item| {
+            Rect::from_min_size(
                 canvas.min + Vec2::new(item.x(item.start), item.y),
                 Vec2::new(item.width, item.height),
-            );
+            )
+        })
+        .chain(sc)
+        .flat_map(|row| {
             lines.iter().filter_map(move |line| {
                 (line.left() < row.right() && line.right() > row.left())
                     .then_some((line.top() - row.bottom(), line.bottom() - row.top()))
@@ -1963,7 +1978,9 @@ impl ScCardStack {
 
     fn restore(&mut self, now: f64, unix: f64, rows: Vec<SuperChat>, duration_scale_percent: u16) {
         self.prune(now);
-        for card in rows {
+        // The platform snapshot is sorted oldest first. Give the newest
+        // missing cards priority when only a few free slots remain.
+        for card in rows.into_iter().rev() {
             if self.cards.len() >= self.capacity {
                 break;
             }
@@ -2526,6 +2543,8 @@ struct Overlay {
     /// Receiver diagnostics: received / admitted / dropped danmaku messages.
     stats_received: u64,
     stats_admitted: u64,
+    stats_merged: u64,
+    stats_hidden: u64,
     stats_dropped: u64,
     stats_live_events: u64,
     /// Last periodic diagnostics flush.
@@ -2677,6 +2696,8 @@ impl Overlay {
             event_band: None,
             stats_received: 0,
             stats_admitted: 0,
+            stats_merged: 0,
+            stats_hidden: 0,
             stats_dropped: 0,
             stats_live_events: 0,
             last_stats_log: Instant::now(),
@@ -2721,12 +2742,25 @@ impl Overlay {
         if options.font_size != self.options.font_size {
             self.settings.font_size = f32::from(options.font_size);
         }
-        if options.superchat_enabled != self.options.superchat_enabled
-            || options.sc_mode != self.options.sc_mode
-        {
+        let sc_mode_changed = options.superchat_enabled != self.options.superchat_enabled
+            || options.sc_mode != self.options.sc_mode;
+        if sc_mode_changed {
             self.session_sc_mode = None;
             self.settings.super_chat_visible =
                 options.superchat_enabled && options.sc_mode != ScMode::Off;
+            self.sc_scroll = 0.0;
+        }
+        if sc_mode_changed
+            || options.sc_corner != self.options.sc_corner
+            || options.sc_clickable != self.options.sc_clickable
+            || options.sc_scale_percent != self.options.sc_scale_percent
+            || options.sc_max_stack != self.options.sc_max_stack
+            || options.scale_with_window != self.options.scale_with_window
+            || options.scale_reference_height != self.options.scale_reference_height
+        {
+            // A close-button click received before the reload belongs to the
+            // old painted stack. Never apply it to the new layout.
+            self.discard_sc_input();
         }
         self.set_chat_delay(options.behavior.delay_ms);
         self.pipeline.reconfigure(ChatPipeline::new_for_display(
@@ -2739,6 +2773,19 @@ impl Overlay {
         self.scheduler
             .retain_messages(|message| self.pipeline.allows_message(message));
         self.retain_live_chat();
+        self.live_events.retain(|row| {
+            let event = &row.event;
+            live_event_visible(event, &options.behavior)
+                && self
+                    .pipeline
+                    .allows_event(event.source.user_id, &event.user, &event.text)
+        });
+        while self.live_events.len() > usize::from(options.behavior.event_max_visible) {
+            self.live_events.pop_front();
+        }
+        self.live_status.retain(|_, (text, _)| {
+            options.behavior.show_live_stats && self.pipeline.allows("", text)
+        });
         self.rules = crate::danmaku_rules::compile_with_users(
             &options.behavior.blocked_keywords,
             &options.behavior.blocked_users,
@@ -2777,7 +2824,6 @@ impl Overlay {
             options.behavior.max_fixed_per_mode,
         );
         self.reflow_pending = true;
-        self.sc_scroll = 0.0;
         self.options = options;
         self.publish_options();
         self.feedback = "设置已更新".into();
@@ -2892,6 +2938,7 @@ impl Overlay {
                 }
             }
             OverlayHotkey::CycleSuperChat => {
+                self.discard_sc_input();
                 self.cycle_sc_mode(true);
                 format!(
                     "SC：{}",
@@ -3042,6 +3089,16 @@ impl Overlay {
     }
 
     fn drain_events(&mut self, now: f64) {
+        // A suspended window must not replay an old burst or merge fresh
+        // messages into a group whose display deadline has long passed.
+        let active = self.scheduler.active().len();
+        self.scheduler.advance(now);
+        let before = self.pending.len();
+        self.pending
+            .retain(|entry| now - entry.release_at <= CHAT_FRESHNESS_GRACE_SECS);
+        if self.pending.len() != before || self.scheduler.active().len() != active {
+            self.retain_live_chat();
+        }
         if let Some((version, dictionary)) = self.receiver.emoticons_after(self.emoticons_version) {
             self.emoticons = dictionary;
             self.emoticons_version = version;
@@ -3057,6 +3114,7 @@ impl Overlay {
                 Ok(DanmakuEvent::Message(mut message)) => {
                     self.stats_received = self.stats_received.saturating_add(1);
                     if self.user_hidden || !self.settings.danmaku_visible {
+                        self.stats_hidden = self.stats_hidden.saturating_add(1);
                         continue;
                     }
                     let verdict = self.rules.verdict(&message);
@@ -3079,21 +3137,27 @@ impl Overlay {
                     } else {
                         String::new()
                     };
-                    if let Some(message) = self.pipeline.admit_for_display(
+                    match self.pipeline.admit_for_display(
                         message,
                         now,
                         prefix,
                         self.pending.len() < MAX_PENDING_DANMAKU,
                     ) {
-                        self.stats_admitted = self.stats_admitted.saturating_add(1);
-                        remember_highlight(
-                            &mut self.highlighted_ids,
-                            highlight,
-                            &message.message.id,
-                        );
-                        self.pending.push(message);
-                    } else {
-                        self.stats_dropped = self.stats_dropped.saturating_add(1);
+                        Ok(message) => {
+                            self.stats_admitted = self.stats_admitted.saturating_add(1);
+                            remember_highlight(
+                                &mut self.highlighted_ids,
+                                highlight,
+                                &message.message.id,
+                            );
+                            self.pending.push(message);
+                        }
+                        Err(AdmissionSkip::Merged) => {
+                            self.stats_merged = self.stats_merged.saturating_add(1);
+                        }
+                        Err(AdmissionSkip::Dropped) => {
+                            self.stats_dropped = self.stats_dropped.saturating_add(1);
+                        }
                     }
                 }
                 Ok(DanmakuEvent::SuperChat(super_chat)) => {
@@ -4294,9 +4358,9 @@ impl Overlay {
                 },
                 0,
             )];
-            self.update_sc_obstacle(rect);
             self.sc_bar_track = None;
             self.sc_bar_thumb = None;
+            self.update_sc_obstacle(rect);
             publish_sc_bar(None, None, pixels_per_point);
             publish_sc_hits(
                 &self.sc_cards,
@@ -4393,6 +4457,7 @@ impl Overlay {
             .sc_cards
             .iter()
             .map(|(card, _)| card.rect.intersect(self.sc_area))
+            .chain(self.sc_bar_track)
             .filter(Rect::is_positive)
             .fold(Rect::NOTHING, Rect::union)
             .translate(-canvas.min.to_vec2());
@@ -4444,9 +4509,14 @@ impl Overlay {
             return None;
         }
         let ui = self.event_ui_scale(rect);
-        let width = (rect.width() - 20.0 * ui).min(350.0 * ui).max(80.0);
+        let width = (rect.width() - 20.0 * ui).min(350.0 * ui);
         let height = (event_rows as f32 * 30.0 + status_rows as f32 * 24.0) * ui;
-        if height > rect.height() {
+        let area_height = danmaku_area_points(
+            rect.height(),
+            self.options.display_area_percent,
+            self.options.behavior.bottom_safe_percent,
+        );
+        if width < 12.0 * ui + 8.0 || height > area_height {
             return None;
         }
         let obstacle = self.sc_obstacle.map(|(y0, y1, x0, x1)| {
@@ -4476,7 +4546,7 @@ impl Overlay {
             .collect();
         let step = (8.0 * ui).max(4.0);
         let mut y = rect.top() + 10.0 * ui;
-        while y + height <= rect.bottom() {
+        while y + height <= rect.top() + area_height {
             let candidate = Rect::from_min_size(
                 Pos2::new(rect.left() + 10.0 * ui, y),
                 Vec2::new(width, height),
@@ -4522,8 +4592,6 @@ impl Overlay {
                 &font,
                 (row.width() - 12.0 * ui).max(8.0),
             );
-            let galley = painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
-            let _ = galley;
             painter.text(
                 Pos2::new(row.left() + 6.0 * ui, row.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -4609,13 +4677,24 @@ impl Overlay {
                 )
             });
         let lines = [hint, status, feedback];
-        let lift = if self.settings.danmaku_visible && lines.iter().any(Option::is_some) {
+        let lift = if lines.iter().any(Option::is_some) {
             let bounds = lines.each_ref().map(|line| {
                 line.as_ref().map_or(Rect::NOTHING, |(pos, galley, _)| {
                     Rect::from_min_size(*pos, galley.size()).expand(1.0)
                 })
             });
-            status_lift(rect, &bounds, self.scheduler.active())
+            let sc = self.sc_obstacle.map(|(top, bottom, left, right)| {
+                Rect::from_min_max(
+                    rect.min + Vec2::new(left, top),
+                    rect.min + Vec2::new(right, bottom),
+                )
+            });
+            let active = if self.settings.danmaku_visible {
+                self.scheduler.active()
+            } else {
+                &[]
+            };
+            status_lift(rect, &bounds, active, sc)
         } else {
             0.0
         };
@@ -5094,14 +5173,16 @@ impl Overlay {
             overlay_log(
                 crate::diag::Level::Info,
                 &format!(
-                    "danmaku stats: received={} admitted={} dropped={} queue_dropped={} active={} sc_cards={} live_events={}",
+                    "danmaku stats: received={} admitted={} dropped={} queue_dropped={} active={} sc_cards={} live_events={} merged={} hidden={}",
                     self.stats_received,
                     self.stats_admitted,
                     self.stats_dropped,
                     self.receiver.dropped_count(),
                     self.scheduler.active().len(),
                     self.super_chats.cards().len(),
-                    self.stats_live_events
+                    self.stats_live_events,
+                    self.stats_merged,
+                    self.stats_hidden
                 ),
             );
             if self.stats_received == 0
@@ -5127,7 +5208,6 @@ impl Overlay {
             .event_band_rect(rect)
             .map(|band| (band.top() - rect.top(), band.bottom() - rect.top()));
         self.update_metrics(rect, pixels_per_point, now);
-        self.scheduler.advance(now);
         // Legacy ToggleOverlay hides every overlay layer (the connection keeps
         // running); the shortcut hint is part of the overlay and hides too.
         if self.user_hidden {

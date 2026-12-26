@@ -14,6 +14,7 @@ pub(super) struct Updater {
     ticket: Option<String>,
     worker: Option<Child>,
     installing: bool,
+    cancelling: bool,
     downloading_online: bool,
     download: Option<DownloadProgress>,
     automatic: Option<bool>,
@@ -36,7 +37,16 @@ impl DownloadProgress {
         if !online || status != Some("正在下载更新包…") || dir.join("cancel").exists() {
             return None;
         }
-        let bytes = fs::read(dir.join("download.json")).ok()?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(dir.join("download.json"))
+            .ok()?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 1024 {
+            return None;
+        }
         let progress: Self = serde_json::from_slice(&bytes).ok()?;
         (progress.total > 0 && progress.downloaded <= progress.total).then_some(progress)
     }
@@ -158,6 +168,7 @@ fn start(
     ticket: &str,
     data: &Path,
     package: Option<(&Path, &Path)>,
+    expected: Option<&str>,
 ) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe.parent().ok_or("无法定位启动器")?;
@@ -177,6 +188,7 @@ fn start(
         .args(["-Product", "rust", "-Mode", mode])
         .env("JUBO_UPDATE_VERSION", env!("CARGO_PKG_VERSION"))
         .env("JUBO_UPDATE_EXE", "live-hub-rust.exe")
+        .env("JUBO_UPDATE_EXPECTED_VERSION", expected.unwrap_or_default())
         .env("JUBO_UPDATE_OWNER", std::process::id().to_string())
         .env("JUBO_UPDATE_TICKET", ticket)
         .env(
@@ -345,7 +357,7 @@ pub fn update_from_cli(data: &Path, install: bool) -> anyhow::Result<()> {
         .join(&ticket);
     let status = dir.join("status.txt");
     let message = || fs::read_to_string(&status).unwrap_or_else(|_| "更新任务已停止".into());
-    let mut check = start("Check", &ticket, data, None).map_err(anyhow::Error::msg)?;
+    let mut check = start("Check", &ticket, data, None, None).map_err(anyhow::Error::msg)?;
     anyhow::ensure!(check.wait()?.success(), "{}", message());
     let latest = fs::read_to_string(dir.join("version.txt"))?;
     let target = version(&latest).ok_or_else(|| anyhow::anyhow!("通告版本无效"))?;
@@ -357,7 +369,8 @@ pub fn update_from_cli(data: &Path, install: bool) -> anyhow::Result<()> {
     if !install || Some(target) <= version(env!("CARGO_PKG_VERSION")) {
         return Ok(());
     }
-    let mut worker = start("Install", &ticket, data, None).map_err(anyhow::Error::msg)?;
+    let mut worker =
+        start("Install", &ticket, data, None, Some(latest.trim())).map_err(anyhow::Error::msg)?;
     while worker.try_wait()?.is_none() {
         if dir.join("ready").is_file() {
             // The signed installer waits for this process to release its executable.
@@ -420,6 +433,11 @@ impl Updater {
             &ticket,
             data,
             package,
+            if self.downloading_online {
+                self.available.as_deref()
+            } else {
+                None
+            },
         ) {
             Ok(child) => {
                 self.worker = Some(child);
@@ -439,16 +457,25 @@ impl Updater {
         }
     }
 
+    fn show_status(&mut self, dir: &Path, text: Option<&str>, running: bool) {
+        if running && self.cancelling {
+            self.download = None;
+            self.message = "正在取消安装…".into();
+            return;
+        }
+        self.download = DownloadProgress::read(dir, text, running && self.downloading_online);
+        if let Some(s) = text {
+            self.message = s.to_owned();
+        }
+    }
+
     fn progress(&mut self, dir: &Path) {
         let Some(child) = self.worker.as_mut() else {
             return;
         };
         let finished = child.try_wait();
         let text = fs::read_to_string(dir.join("status.txt")).ok();
-        self.download = DownloadProgress::read(dir, text.as_deref(), self.downloading_online);
-        if let Some(s) = &text {
-            self.message.clone_from(s);
-        }
+        self.show_status(dir, text.as_deref(), matches!(finished, Ok(None)));
         match finished {
             Ok(None) => return,
             Ok(Some(exit)) => {
@@ -468,6 +495,7 @@ impl Updater {
         }
         self.worker = None;
         self.installing = false;
+        self.cancelling = false;
         self.downloading_online = false;
         self.download = None;
     }
@@ -509,7 +537,7 @@ impl Updater {
                             self.check(data);
                         }
                         if self.installing {
-                            if ui.button("取消安装").clicked()
+                            if ui.add_enabled(!self.cancelling, egui::Button::new("取消安装")).clicked()
                                 && let Some(dir) = self.request_dir()
                             {
                                 match fs::create_dir_all(&dir)
@@ -517,7 +545,8 @@ impl Updater {
                                 {
                                     Ok(()) => {
                                         self.download = None;
-                                        self.message = "已请求取消安装。".into();
+                                        self.cancelling = true;
+                                        self.message = "正在取消安装…".into();
                                     }
                                     Err(err) => self.message = format!("无法取消：{err}"),
                                 }
@@ -596,8 +625,12 @@ impl Updater {
                 },
             );
             if confirmation.inner {
+                if self.available.as_ref() == Some(version) {
+                    self.install_available_update(data);
+                } else {
+                    self.message = "可用版本已改变，请重新检查后再确认安装。".into();
+                }
                 self.confirming_sidebar_update = None;
-                self.install_available_update(data);
             } else if confirmation.should_close() {
                 self.confirming_sidebar_update = None;
             }
@@ -640,6 +673,7 @@ impl Updater {
                     &uuid::Uuid::new_v4().simple().to_string(),
                     data,
                     None,
+                    None,
                 ) {
                     std::thread::spawn(move || {
                         let _ = child.wait();
@@ -663,6 +697,7 @@ impl Updater {
         if let Some(dir) = self.request_dir() {
             self.progress(&dir);
             if self.installing
+                && !self.cancelling
                 && dir.join("ready").is_file()
                 && !dir.join("cancel").exists()
                 && idle()
@@ -680,6 +715,20 @@ mod download_tests {
     use super::*;
 
     #[test]
+    fn cancelling_ignores_stale_progress_but_reports_the_final_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut updater = Updater {
+            cancelling: true,
+            downloading_online: true,
+            ..Default::default()
+        };
+        updater.show_status(temp.path(), Some("正在下载更新包…"), true);
+        assert_eq!(updater.message, "正在取消安装…");
+        updater.show_status(temp.path(), Some("已取消更新"), false);
+        assert_eq!(updater.message, "已取消更新");
+    }
+
+    #[test]
     fn download_values_follow_only_the_active_online_download() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -694,7 +743,10 @@ mod download_tests {
             fs::write(&path, invalid).unwrap();
             assert!(DownloadProgress::read(dir, status, true).is_none());
         }
-        fs::write(&path, r#"{"downloaded":256,"total":1024}"#).unwrap();
+        let valid = r#"{"downloaded":256,"total":1024}"#;
+        fs::write(&path, format!("{valid}{}", " ".repeat(1024))).unwrap();
+        assert!(DownloadProgress::read(dir, status, true).is_none());
+        fs::write(&path, valid).unwrap();
         let row = DownloadProgress::read(dir, status, true).unwrap();
         assert_eq!(row.label(), "25%  ·  256 B / 1.00 KiB");
         assert!(DownloadProgress::read(dir, status, false).is_none());

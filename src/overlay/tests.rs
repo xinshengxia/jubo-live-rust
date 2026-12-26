@@ -420,6 +420,82 @@ fn detached_overlay_requires_the_exact_session_path_and_pid() {
 }
 
 #[test]
+fn admission_stats_separate_merged_hidden_and_dropped_messages() {
+    let mut options = OverlaySettings::default();
+    options.behavior.admission_per_second = 1;
+    options.behavior.queue_wait_ms = 0;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for (text, hidden) in [
+        ("same", false),
+        ("same", false),
+        ("next", false),
+        ("other", true),
+    ] {
+        overlay.user_hidden = hidden;
+        tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+            text: text.into(),
+            ..rich_message()
+        }))
+        .unwrap();
+        overlay.drain_events(0.0);
+    }
+    assert_eq!(overlay.stats_received, 4);
+    assert_eq!(overlay.stats_admitted, 1);
+    assert_eq!(overlay.stats_merged, 1);
+    assert_eq!(overlay.stats_hidden, 1);
+    assert_eq!(overlay.stats_dropped, 1);
+}
+
+#[test]
+fn fresh_repeat_on_the_expiry_frame_starts_a_new_visible_group() {
+    let mut options = OverlaySettings::default();
+    options.behavior.merge_window_ms = 15000;
+    for mode in [
+        danmaku::DanmakuMode::Top,
+        danmaku::DanmakuMode::Bottom,
+        danmaku::DanmakuMode::Scroll,
+        danmaku::DanmakuMode::Reverse,
+    ] {
+        let (mut overlay, tx, _) = chat_overlay(options.clone());
+        let message = || {
+            DanmakuEvent::Message(DanmakuMessage {
+                mode,
+                ..rich_message()
+            })
+        };
+        tx.try_send(message()).unwrap();
+        overlay.drain_events(0.0);
+        let first = overlay.pending.pop().unwrap().message;
+        let id = first.id.clone();
+        overlay.scheduler.push_measured(first, 100.0, 0.0).unwrap();
+        tx.try_send(message()).unwrap();
+        overlay.drain_events(9.0);
+        assert!(overlay.scheduler.active().is_empty());
+        assert_eq!(overlay.pending.len(), 1);
+        assert_ne!(overlay.pending[0].message.id, id);
+        assert_eq!(overlay.stats_merged, 0);
+    }
+}
+
+#[test]
+fn stale_chat_after_suspension_does_not_absorb_a_fresh_repeat() {
+    let mut options = OverlaySettings::default();
+    options.behavior.delay_ms = 5000;
+    options.behavior.merge_window_ms = 15000;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+    overlay.drain_events(0.0);
+    let original = overlay.pending[0].message.id.clone();
+    overlay.drain_events(10.0);
+    assert_eq!(overlay.pending.len(), 1);
+    tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+    overlay.drain_events(10.1);
+    assert_eq!(overlay.pending.len(), 1);
+    assert_ne!(overlay.pending[0].message.id, original);
+    assert_eq!(overlay.pending[0].release_at, 15.1);
+}
+
+#[test]
 fn hidden_overlay_discards_waiting_chat_but_keeps_sc_and_deletes() {
     let mut options = OverlaySettings::default();
     options.behavior.delay_ms = 2000;
@@ -772,6 +848,31 @@ fn sc_hit_dismisses_only_the_selected_anonymous_card() {
 }
 
 #[test]
+fn sc_reload_preserves_reading_position_and_discards_old_targets() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    let card = overlay
+        .super_chats
+        .push(0.0, &super_chat("paid", "user", "body", 3000, 60))
+        .unwrap();
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
+    overlay
+        .sc_cards
+        .push((ScCardRect { rect, close: rect }, card.display_id));
+    overlay.sc_area = rect;
+    overlay.sc_scroll = 85.0;
+    let mut options = overlay.options.clone();
+    options.behavior.show_reverse = !options.behavior.show_reverse;
+    overlay.apply_options(options.clone());
+    assert_eq!(overlay.sc_scroll, 85.0);
+    overlay.interaction.lock().unwrap().click = Some((10.0, 10.0));
+    options.sc_corner = ScCorner::BottomLeft;
+    overlay.apply_options(options);
+    overlay.drain_sc_interaction(1.0);
+    assert!(overlay.sc_cards.is_empty());
+    assert_eq!(overlay.super_chats.len(), 1);
+}
+
+#[test]
 fn sc_obstacle_uses_the_visible_stack_not_the_full_scroll_view() {
     let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
     let canvas = Rect::from_min_size(Pos2::new(15.0, 8.0), Vec2::new(720.0, 640.0));
@@ -790,6 +891,12 @@ fn sc_obstacle_uses_the_visible_stack_not_the_full_scroll_view() {
     overlay.update_sc_obstacle(canvas);
     assert_eq!(overlay.sc_obstacle, Some((12.0, 72.0, 440.0, 710.0)));
     assert!(overlay.reflow_pending);
+    overlay.sc_bar_track = Some(Rect::from_min_size(
+        Pos2::new(canvas.left() + 712.0, canvas.top() + 12.0),
+        Vec2::new(8.0, 60.0),
+    ));
+    overlay.update_sc_obstacle(canvas);
+    assert_eq!(overlay.sc_obstacle, Some((12.0, 72.0, 440.0, 720.0)));
     overlay.scheduler.set_fixed_obstacle(overlay.sc_obstacle);
     assert!(
         overlay
@@ -797,6 +904,24 @@ fn sc_obstacle_uses_the_visible_stack_not_the_full_scroll_view() {
             .push_measured(fixed(danmaku::DanmakuMode::Bottom), 500.0, 0.5)
             .is_some()
     );
+}
+
+#[test]
+fn sc_snapshot_fills_limited_space_with_the_newest_missing_card() {
+    let mut stack = ScCardStack::with_capacity(2);
+    stack.push(30.0, &super_chat("live", "user", "live", 3000, 60));
+    let timed = |id, end| SuperChat {
+        end_time: Some(end),
+        ..super_chat(id, "user", "message", 3000, 60)
+    };
+    stack.restore(
+        30.0,
+        130.0,
+        vec![timed("old", 160), timed("recent", 180)],
+        100,
+    );
+    assert_eq!(stack.cards()[0].id, "recent");
+    assert_eq!(stack.cards()[1].id, "live");
 }
 
 #[test]
@@ -2544,7 +2669,7 @@ fn status_lift_respects_individual_line_widths_gaps_and_tiny_windows() {
     let narrow = Rect::from_min_size(Pos2::new(10.0, 169.0), Vec2::new(20.0, 10.0));
     let wide = Rect::from_min_size(Pos2::new(10.0, 128.0), Vec2::new(80.0, 17.0));
     assert_eq!(
-        status_lift(canvas, &[narrow, wide], std::slice::from_ref(&row)),
+        status_lift(canvas, &[narrow, wide], std::slice::from_ref(&row), None),
         0.0
     );
     let line = Rect::from_min_size(narrow.min, Vec2::new(80.0, 10.0));
@@ -2552,14 +2677,19 @@ fn status_lift_respects_individual_line_widths_gaps_and_tiny_windows() {
     upper.y = 105.0;
     // Leave the line in the first available gap even with unordered rows.
     assert_eq!(
-        status_lift(canvas, &[line], &[upper.clone(), row.clone()]),
+        status_lift(canvas, &[line], &[upper.clone(), row.clone()], None),
         19.0
     );
     upper.y = 139.0;
-    assert_eq!(status_lift(canvas, &[line], &[upper, row.clone()]), 40.0);
+    assert_eq!(
+        status_lift(canvas, &[line], &[upper, row.clone()], None),
+        40.0
+    );
+    let sc = Rect::from_min_size(Pos2::new(8.0, 126.0), Vec2::new(46.0, 60.0));
+    assert_eq!(status_lift(canvas, &[line], &[], Some(sc)), 53.0);
     row.message.mode = danmaku::DanmakuMode::Scroll;
     assert_eq!(
-        status_lift(canvas, &[line], std::slice::from_ref(&row)),
+        status_lift(canvas, &[line], std::slice::from_ref(&row), None),
         0.0
     );
     row.message.mode = danmaku::DanmakuMode::Bottom;
@@ -2567,7 +2697,7 @@ fn status_lift_respects_individual_line_widths_gaps_and_tiny_windows() {
     row.y = 0.0;
     let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(24.0, 20.0));
     let error = Rect::from_min_size(Pos2::new(6.0, 4.0), Vec2::new(140.0, 10.0));
-    assert_eq!(status_lift(tiny, &[error], &[row]), 0.0);
+    assert_eq!(status_lift(tiny, &[error], &[row], None), 0.0);
 }
 
 #[test]
@@ -2755,6 +2885,38 @@ fn live_event_labels_match_the_legacy_wording_and_settings_gate_them() {
             "{kind:?}"
         );
     }
+}
+
+#[test]
+fn event_band_obeys_the_display_area_and_reloads_visibility() {
+    let mut options = OverlaySettings {
+        display_area_percent: 10,
+        scale_with_window: false,
+        ..Default::default()
+    };
+    options.behavior.show_live_stats = true;
+    options.behavior.show_gifts = true;
+    let (mut overlay, _, _) = chat_overlay(options.clone());
+    let event = |kind, text: &str| LiveEvent {
+        source: Default::default(),
+        id: String::new(),
+        kind,
+        user: "viewer".into(),
+        text: text.into(),
+        count: 1,
+    };
+    overlay.admit_live_event(event(LiveEventKind::Gift, "flower"), 1.0);
+    overlay.admit_live_event(event(LiveEventKind::Status, "看过 12"), 1.0);
+    let rect = Rect::from_min_size(Pos2::new(15.0, 12.0), Vec2::new(640.0, 400.0));
+    assert!(overlay.event_band_rect(rect).is_none());
+    options.behavior.blocked_keywords = vec!["flower".into()];
+    overlay.apply_options(options.clone());
+    assert!(overlay.live_events.is_empty());
+    assert!(overlay.event_band_rect(rect).unwrap().bottom() <= rect.top() + 40.0);
+    options.behavior.show_live_stats = false;
+    overlay.apply_options(options);
+    assert!(overlay.live_status.is_empty());
+    assert!(overlay.event_band_rect(rect).is_none());
 }
 
 #[test]
