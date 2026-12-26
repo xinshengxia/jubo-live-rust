@@ -42,6 +42,7 @@ $requiredEntries = @(
     'assets/fonts/LICENSE.txt',
     'assets/lua/live-title.lua',
     'assets/lua/live-resync.lua',
+    'assets/lua/session-metrics.lua', 'assets/updater/Retain-Versions.ps1',
     'assets/updater/Start-Update.ps1', 'assets/updater/Core.ps1', 'assets/updater/Recover-Update.ps1',
     'assets/updater/Install.ps1', 'assets/updater/ManagedInstall.ps1', 'assets/updater/channel-key.xml',
     'assets/updater/channel-next-key.xml',
@@ -55,7 +56,7 @@ $requiredEntries = @(
     'assets/player-styles/fluent-glass/overlay/FluentMain.xml',
     'assets/player-styles/fluent-glass/overlay/NativeAtlasOverlay.png',
     'assets/emoji-sheet.png',
-    'assets/emoji-sheet.txt'
+    'assets/emoji-sheet.txt', 'assets/emoji-source.json', 'licenses/NotoColorEmoji-LICENSE.txt'
 )
 foreach ($required in $requiredEntries) {
     if (-not $expected.Contains($required)) { throw ('Required preview entry missing: '+$required) }
@@ -80,7 +81,22 @@ foreach ($name in $expected) {
         throw ('Unlisted Rust license file: ' + $name)
     }
 }
-$sources = (Get-Content -LiteralPath (Join-Path $packagePath 'licenses/SOURCES.json') -Raw | ConvertFrom-Json).player_styles
+$notices = Get-Content -LiteralPath (Join-Path $packagePath 'licenses/SOURCES.json') -Raw | ConvertFrom-Json
+$emoji = Get-Content -LiteralPath (Join-Path $packagePath 'assets/emoji-source.json') -Raw | ConvertFrom-Json
+foreach ($key in 'commit','font_path','font_sha256','license_path','license_sha256','output','output_sha256','manifest','manifest_sha256') {
+    if (!$emoji.$key -or $emoji.$key -cne $notices.emojiAtlas.$key) { throw ('Emoji source mismatch: ' + $key) }
+}
+foreach ($name in 'assets/emoji-sheet.png','assets/emoji-sheet.txt','licenses/NotoColorEmoji-LICENSE.txt') {
+    $expectedHash = switch ($name) {
+        'assets/emoji-sheet.png' { $emoji.output_sha256 }
+        'assets/emoji-sheet.txt' { $emoji.manifest_sha256 }
+        'licenses/NotoColorEmoji-LICENSE.txt' { $emoji.license_sha256 }
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $packagePath $name) -Algorithm SHA256).Hash -ne $expectedHash) {
+        throw ('Missing or modified emoji resource: ' + $name)
+    }
+}
+$sources = $notices.player_styles
 if (@($sources).Count -ne 3) { throw 'Missing player style source records' }
 foreach ($component in $sources) {
     foreach ($entry in $component.files.PSObject.Properties) {

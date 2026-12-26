@@ -518,6 +518,9 @@ pub struct EmojiManifest {
     pub plain: Vec<(u32, u32)>,
     pub variant: Vec<(u32, u32)>,
     sequences: BTreeMap<String, u32>,
+    // Geometry alone is useful for validating a manifest. A loaded sheet also
+    // knows which of those fixed slots actually contain a drawable glyph.
+    visible_cells: Option<Vec<bool>>,
 }
 
 pub const DEFAULT_PLAIN_RANGES: [(u32, u32); 20] = [
@@ -572,6 +575,7 @@ impl Default for EmojiManifest {
             plain: DEFAULT_PLAIN_RANGES.to_vec(),
             variant: DEFAULT_VARIANT_RANGES.to_vec(),
             sequences: BTreeMap::new(),
+            visible_cells: None,
         }
     }
 }
@@ -709,6 +713,34 @@ impl EmojiManifest {
             }
         }
         Ok(manifest)
+    }
+
+    /// Scan the decoded sheet once. Preserve the manifest stride even when a
+    /// custom PNG is narrower than declared or ends in a partial cell.
+    pub(crate) fn bind_sheet(&mut self, width: usize, height: usize, rgba: &[u8]) {
+        let cell = self.cell as usize;
+        let columns = self.columns as usize;
+        let rows = height / cell;
+        let mut visible = vec![false; rows * columns];
+        for (y, line) in rgba.chunks_exact(width * 4).take(rows * cell).enumerate() {
+            let start = (y / cell) * columns;
+            for (x, pixels) in line.chunks_exact(cell * 4).take(columns).enumerate() {
+                let slot = &mut visible[start + x];
+                if !*slot {
+                    *slot = pixels.chunks_exact(4).any(|pixel| pixel[3] != 0);
+                }
+            }
+        }
+        self.visible_cells = Some(visible);
+    }
+
+    pub(crate) fn cell_visible(&self, x: u32, y: u32) -> bool {
+        let Some(visible) = &self.visible_cells else {
+            return true;
+        };
+        let column = x / self.cell;
+        let index = (y / self.cell) as usize * self.columns as usize + column as usize;
+        column < self.columns && visible.get(index) == Some(&true)
     }
 
     fn index_of(ranges: &[(u32, u32)], code_point: u32) -> Option<u32> {
@@ -908,10 +940,16 @@ pub fn split_text_segments(
         if let Some(manifest) = manifest {
             match manifest.match_at(&chars, index) {
                 Ok(Some(((x, y), end))) => {
-                    if !buffer.is_empty() {
-                        segments.push(TextSegment::Text(std::mem::take(&mut buffer)));
+                    if manifest.cell_visible(x, y) {
+                        if !buffer.is_empty() {
+                            segments.push(TextSegment::Text(std::mem::take(&mut buffer)));
+                        }
+                        segments.push(TextSegment::EmojiCell { x, y });
+                    } else {
+                        // Keep the whole original sequence, including joiners
+                        // and selectors, for both glyph layout and painting.
+                        buffer.extend(&chars[index..end]);
                     }
-                    segments.push(TextSegment::EmojiCell { x, y });
                     offset += chars[index..end]
                         .iter()
                         .map(|ch| ch.len_utf8())
@@ -920,8 +958,11 @@ pub fn split_text_segments(
                     continue;
                 }
                 Ok(None) => {
-                    if EmojiManifest::is_skin_tone(ch as u32) {
-                        // Skin-tone modifier: consumed without emitting a cell.
+                    if EmojiManifest::is_skin_tone(ch as u32)
+                        && buffer.is_empty()
+                        && matches!(segments.last(), Some(TextSegment::EmojiCell { .. }))
+                    {
+                        // A rendered sprite already replaced its base character.
                         index += 1;
                         offset += ch.len_utf8();
                         continue;
@@ -1137,6 +1178,44 @@ mod tests {
         // A bare heart stays a plain cell.
         let plain: Vec<char> = "❤".chars().collect();
         assert_eq!(manifest.match_at(&plain, 0).unwrap().unwrap().0, (0, 0));
+    }
+
+    #[test]
+    fn sparse_emoji_sheet_preserves_missing_clusters_and_emoticon_offsets() {
+        let mut manifest = EmojiManifest::parse(
+            "CELL=2\nCOLUMNS=3\nPLAINCOUNT=4\nPLAIN=2605,1F600,2606,1F44D\n\
+             VS=2605\nSEQSTART=5\nSEQCOUNT=1\nSEQ=1F468-200D-1F469\n",
+        )
+        .unwrap();
+        // RGB data without alpha must not count. Only the last pixel of 😀
+        // is visible, plus pixels in the incomplete right and bottom cells.
+        let mut pixels = [0_u8; 5 * 5 * 4];
+        pixels[0] = 255;
+        pixels[(5 + 3) * 4 + 3] = 1;
+        pixels[4 * 4 + 3] = 255;
+        pixels[20 * 4 + 3] = 255;
+        manifest.bind_sheet(5, 5, &pixels);
+        let mut dictionary = EmoticonDictionary::new();
+        let url = "https://i0.hdslb.com/cat.png";
+        assert!(dictionary.add("cat", url));
+        let fallback = "★☆★️👍🏽👨‍👩";
+        assert_eq!(
+            split_text_segments(
+                &format!("{fallback}[cat]😀★"),
+                Some(&dictionary),
+                Some(&manifest)
+            ),
+            vec![
+                TextSegment::Text(fallback.into()),
+                TextSegment::Emoticon {
+                    code: "[cat]".into(),
+                    url: url.into()
+                },
+                TextSegment::EmojiCell { x: 2, y: 0 },
+                TextSegment::Text("★".into()),
+            ]
+        );
+        assert!(!manifest.cell_visible(0, 4));
     }
 
     #[test]

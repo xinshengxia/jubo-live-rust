@@ -1,4 +1,21 @@
 {
+  "emojiAtlas": {
+    "name": "Noto Emoji",
+    "copyright": "Copyright 2022 Google Inc.",
+    "license": "OFL-1.1",
+    "repository": "https://github.com/googlefonts/noto-emoji",
+    "commit": "99701e07d3d1fe1bdbcdb14964547f0fd592966f",
+    "font_path": "2D/fonts/NotoColorEmoji.ttf",
+    "font_sha256": "15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44",
+    "upstream_license_path": "2D/fonts/LICENSE",
+    "license_path": "licenses/NotoColorEmoji-LICENSE.txt",
+    "license_sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+    "generator": "scripts/generate_emoji_sheet.py",
+    "output": "assets/emoji-sheet.png",
+    "output_sha256": "5138ad7abb5174a608b9354eaa33a0def4cf2f572880b329855dfcf020800fcf",
+    "manifest": "assets/emoji-sheet.txt",
+    "manifest_sha256": "f7e7c1bbbb27ad707e293a725bddfac8d43aa3f53759f4dcdc7e7a08aaced07d"
+  },
   "presentationFeedback": {
     "repository": "mpv-player/mpv",
     "revision": "afd386480c27e8556e9fdef503a9ca82ab754d4f",

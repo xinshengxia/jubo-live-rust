@@ -1685,6 +1685,66 @@ fn bundled_colour_emoji_sheet_loads_with_its_manifest() {
 }
 
 #[test]
+fn transparent_emoji_uses_text_in_danmaku_sc_and_painted_labels() {
+    use egui::epaint::Shape;
+    let ctx = egui::Context::default();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/emoji-sheet.png");
+    let sheet = ColorEmojiSheet::load(&ctx, &path).expect("bundled sheet");
+    assert_eq!(sheet.manifest.cell_for('★' as u32, false), Some((200, 0)));
+    assert!(sheet.cell(200, 0).is_none());
+    let (smile, _) = sheet.cell(0, 2080).expect("😀 in the second texture");
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    overlay.color_emoji = Some(sheet);
+    overlay.options.show_color_emoji = true;
+    overlay.options.show_user_name = true;
+    overlay.options.behavior.show_images = false;
+    overlay.options.behavior.merge_duplicates = false;
+    let mut message = chat_message("★a😀");
+    message.user = "U★".into();
+    let label = message_label(&message, &overlay.options);
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let font = FontId::proportional(25.0);
+        let expected = painter
+            .layout_no_wrap("U★: ★a".into(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            + font.size * 1.18;
+        let reserved = overlay.scheduled_message_width(&painter, &message, &font);
+        assert!((reserved - expected - 8.0).abs() < 0.01);
+        assert!((overlay.sc_text_width(&painter, &label, &font) - expected).abs() < 0.01);
+        assert_eq!(
+            overlay.wrap_sc_lines(&painter, &label, &font, expected + 0.1, 1),
+            vec![label.clone()]
+        );
+        let painted = paint_label_segments(
+            &painter,
+            Pos2::ZERO,
+            &label,
+            &font,
+            Color32::WHITE,
+            &overlay.options,
+            &[],
+            overlay.color_emoji.as_ref(),
+            None,
+            overlay.color_emoji.as_ref().map(|sheet| &sheet.manifest),
+            &mut overlay.image_textures,
+            &overlay.image_loader,
+        );
+        assert!((painted - expected).abs() < 0.01);
+    });
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "U★: ★a")
+    }));
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|shape| { matches!(&shape.shape, Shape::Mesh(mesh) if mesh.texture_id == smile) })
+    );
+}
+
+#[test]
 fn colour_emoji_sheet_loads_from_an_explicit_local_file_with_manifest() {
     use image::ImageEncoder;
     let directory = tempfile::tempdir().unwrap();

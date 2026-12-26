@@ -2214,7 +2214,7 @@ impl ColorEmojiSheet {
             return None;
         }
         let bytes = std::fs::read(path).ok()?;
-        let manifest = std::env::var_os(ENV_EMOJI_MANIFEST)
+        let mut manifest = std::env::var_os(ENV_EMOJI_MANIFEST)
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 let mut sibling = path.to_path_buf();
@@ -2233,6 +2233,7 @@ impl ColorEmojiSheet {
         {
             return None;
         }
+        manifest.bind_sheet(image.width, image.height, &image.rgba);
         let cell = manifest.cell.max(1);
         // Whole cell rows per tile keeps every emoji inside exactly one texture.
         let max_rows = (MAX_TEXTURE_SIDE as u32 / cell).max(1);
@@ -2269,11 +2270,12 @@ impl ColorEmojiSheet {
     }
 
     /// Texture and normalised source rectangle for one cell, or None when the
-    /// cell lies outside the loaded sheet.
+    /// cell is transparent or lies outside the loaded sheet.
     fn cell(&self, x: u32, y: u32) -> Option<(egui::TextureId, Rect)> {
         let cell = self.manifest.cell.max(1);
         if x.saturating_add(cell) as usize > self.width
             || y.saturating_add(cell) as usize > self.height
+            || !self.manifest.cell_visible(x, y)
         {
             return None;
         }

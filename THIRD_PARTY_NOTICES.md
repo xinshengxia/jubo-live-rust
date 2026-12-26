@@ -41,9 +41,7 @@ Windows 无障碍树由 egui-winit 和 [AccessKit](https://github.com/AccessKit/
     `licenses/douyinlive-proto-LICENSE.txt`。两来源在实现使用的字段编号上逐项一致；本轮只用合成
     protobuf 向量验证，未做真实平台联调，不能据此声称富事件已在真实房间验收。
 - **弹幕富媒体与 mpv 脚本移植**：表情代码字典、图片表情头尺寸校验、emoji 清单解析/分段、SC/勋章/等级等消息字段
-  移植自本仓库旧 C# 实现（同一作者，同一 GPL-3.0 项目家族）；其中 emoji 区段为 Unicode 标准数据。彩色 emoji 精灵图
-  assets/emoji-sheet.png/.txt 由旧 C# 工程在构建期用系统字体渲染生成，随预览包分发；如对字体渲染物的再分发有疑虑，
-  可在打包前删除这两个文件（运行时自动降级为单色），或自行提供 LIVE_HUB_EMOJI_SHEET 覆盖。assets/lua/live-title.lua、assets/lua/live-resync.lua
+  移植自本仓库旧 C# 实现（同一作者，同一 GPL-3.0 项目家族）；其中 emoji 区段为 Unicode 标准数据。彩色表情使用 [Noto Color Emoji 2.057](https://github.com/googlefonts/noto-emoji/tree/99701e07d3d1fe1bdbcdb14964547f0fd592966f/2D/fonts) 的字形，Copyright 2022 Google Inc.。包内分发渲染后的图集与码点映射。字体适用 SIL Open Font License 1.1，原文见 `licenses/NotoColorEmoji-LICENSE.txt`。字体、图集、清单和许可的摘要见 `licenses/SOURCES.json` 中的 `emojiAtlas`。可通过 `LIVE_HUB_EMOJI_SHEET` 指定本地图集，透明格回到普通文字渲染。assets/lua/live-title.lua、assets/lua/live-resync.lua
   同样移植自旧 C# 工程 lua/ 目录，随预览包分发并只在 mpv 播放路径加载。
 - **虎牙弹幕协议**：Tars/JCE 子集、匿名 WebSocket 订阅与心跳、聊天字段解析按本仓库旧 C# 实现的实测记录编写，
   并用公开协议研究参考交叉核对（hwenjie/huya_danmu、BacooTang/huya-danmu、biliup-start/VideoPlayer）。
