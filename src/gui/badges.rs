@@ -17,8 +17,10 @@ pub const BADGE_MAX_IN_FLIGHT: usize = 4;
 pub const BADGE_FRESH_SECS: u64 = 120;
 /// An unknown/failed query is retried after this short window instead of 2 min.
 pub const BADGE_UNKNOWN_RETRY_SECS: u64 = 20;
-/// Defensive bound for cached badge state (favorites + history are far smaller).
+/// The favorites file may contain thousands of rooms. Keep a bounded working
+/// set and leave slots for explicitly selected rooms and late replies.
 pub const BADGE_MAX_TRACKED: usize = 256;
+const AUTO_BADGE_LIMIT: usize = BADGE_MAX_TRACKED - BADGE_MAX_IN_FLIGHT * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,7 +175,39 @@ pub fn pick_badges(
 }
 
 impl Launcher {
+    pub(super) fn track_visible_badge(&mut self, target: &Target) {
+        if self.badge_networking && self.visible_badges.len() < AUTO_BADGE_LIMIT {
+            self.visible_badges.insert(room_key(target), target.clone());
+        }
+    }
+
+    fn automatic_badge_keys(&self) -> Vec<String> {
+        // Current rows have priority, even if they are thousands of positions
+        // into the list. Never schedule a working set larger than the cache.
+        self.visible_badges
+            .keys()
+            .cloned()
+            .chain(
+                self.snapshot
+                    .favorites
+                    .iter()
+                    .map(|entry| room_key(&entry.target))
+                    .chain(
+                        self.snapshot
+                            .history
+                            .iter()
+                            .map(|entry| room_key(&entry.target)),
+                    )
+                    .filter(|key| !self.visible_badges.contains_key(key)),
+            )
+            .take(AUTO_BADGE_LIMIT)
+            .collect()
+    }
+
     fn badge_target(&self, key: &str) -> Option<Target> {
+        if let Some(target) = self.visible_badges.get(key) {
+            return Some(target.clone());
+        }
         self.snapshot
             .favorites
             .iter()
@@ -187,16 +221,10 @@ impl Launcher {
     /// render loop; badge_networking is false in headless/test constructors so no
     /// platform request is ever made by a test.
     pub(super) fn schedule_room_badges(&mut self) {
-        if !self.badge_networking {
+        if !self.badge_networking || self.badge_pending.len() >= BADGE_MAX_IN_FLIGHT {
             return;
         }
-        let mut ordered = Vec::new();
-        for entry in &self.snapshot.favorites {
-            ordered.push(room_key(&entry.target));
-        }
-        for entry in &self.snapshot.history {
-            ordered.push(room_key(&entry.target));
-        }
+        let ordered = self.automatic_badge_keys();
         let now = health_now();
         let batch = pick_badges(
             &ordered,
@@ -228,6 +256,18 @@ impl Launcher {
         });
     }
 
+    fn badge_checked_recently(&self, key: &str, now: u64) -> bool {
+        self.badge_times.get(key).is_some_and(|&at| {
+            // Unknown observations are backdated only for the automatic retry.
+            let checked = if self.badges.get(key) == Some(&Badge::Unknown) {
+                at.saturating_add(BADGE_FRESH_SECS - BADGE_UNKNOWN_RETRY_SECS)
+            } else {
+                at
+            };
+            now.saturating_sub(checked) < 5
+        })
+    }
+
     /// Explicit request from a user selection; bypasses the freshness window but
     /// still respects single-flight per room.
     pub(super) fn request_room_badge(&mut self, target: &Target) {
@@ -236,10 +276,7 @@ impl Launcher {
         // with a redundant background query for a recently refreshed badge.
         if !self.badge_networking
             || self.badge_pending.contains(&key)
-            || self
-                .badge_times
-                .get(&key)
-                .is_some_and(|at| health_now().saturating_sub(*at) < 5)
+            || self.badge_checked_recently(&key, health_now())
         {
             return;
         }
@@ -267,11 +304,20 @@ impl Launcher {
             self.badge_notes.remove(&key);
         }
         record_result(&mut self.badge_times, &key, now, badge == Badge::Unknown);
-        self.badges.insert(key, badge);
+        self.badges.insert(key.clone(), badge);
         if self.badges.len() > BADGE_MAX_TRACKED {
-            self.badges.clear();
-            self.badge_notes.clear();
-            self.badge_times.clear();
+            let protected: BTreeSet<_> = self.automatic_badge_keys().into_iter().collect();
+            if let Some(oldest) = self
+                .badge_times
+                .iter()
+                .filter(|(candidate, _)| *candidate != &key && !protected.contains(*candidate))
+                .min_by_key(|(_, stamp)| **stamp)
+                .map(|(candidate, _)| candidate.clone())
+            {
+                self.badges.remove(&oldest);
+                self.badge_notes.remove(&oldest);
+                self.badge_times.remove(&oldest);
+            }
         }
     }
 
@@ -291,6 +337,49 @@ mod tests {
 
     fn key(platform: Platform, room: &str) -> String {
         room_key(&Target::new(platform, room).unwrap())
+    }
+
+    #[test]
+    fn large_badge_sets_keep_fresh_and_visible_rooms_without_a_query_storm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        for i in 1..=BADGE_MAX_TRACKED + 20 {
+            app.snapshot.favorites.push(Favorite {
+                name: format!("合成房间 {i}"),
+                target: Target::new(Platform::Bili, i.to_string()).unwrap(),
+            });
+        }
+        let far = app.snapshot.favorites.last().unwrap().target.clone();
+        app.visible_badges.insert(room_key(&far), far.clone());
+        let ordered = app.automatic_badge_keys();
+        assert_eq!(ordered.len(), AUTO_BADGE_LIMIT);
+        assert_eq!(ordered.first(), Some(&room_key(&far)));
+        for key in &ordered {
+            app.apply_badge_result(key.clone(), Ok(RoomState::Live));
+        }
+        for i in 1000..1030 {
+            app.apply_badge_result(key(Platform::Huya, &i.to_string()), Err("合成失败"));
+        }
+        assert_eq!(app.badges.len(), BADGE_MAX_TRACKED);
+        assert_eq!(app.badge_times.len(), BADGE_MAX_TRACKED);
+        assert_eq!(app.badge_notes.len(), BADGE_MAX_TRACKED - AUTO_BADGE_LIMIT);
+        assert_eq!(app.badge_label(&far), Some("直播中"));
+        let failed = key(Platform::Huya, "1029");
+        let checked = app.badge_times[&failed] + BADGE_FRESH_SECS - BADGE_UNKNOWN_RETRY_SECS;
+        assert!(app.badge_checked_recently(&failed, checked + 4));
+        assert!(!app.badge_checked_recently(&failed, checked + 5));
+        assert!(
+            pick_badges(
+                &ordered,
+                &app.badge_pending,
+                &app.badge_times,
+                health_now(),
+                BADGE_MAX_IN_FLIGHT
+            )
+            .is_empty()
+        );
+        assert!(!app.badge_networking);
     }
 
     #[test]

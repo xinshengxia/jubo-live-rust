@@ -24,7 +24,11 @@ fn default_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     result
 }
 
-pub(super) fn start(player: &Child, state: &Path) -> io::Result<()> {
+pub(super) fn start(
+    player: &Child,
+    state: &Path,
+    control: crate::playback::PlaybackControl,
+) -> io::Result<()> {
     let pid = player.id();
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
@@ -51,6 +55,12 @@ pub(super) fn start(player: &Child, state: &Path) -> io::Result<()> {
                 let mut previous = default_endpoint(&enumerator);
                 let mut sequence = 0;
                 while unsafe { WaitForSingleObject(handle.as_raw_handle(), 500) } == WAIT_TIMEOUT {
+                    if control.has_finished()
+                        || control.is_stop_requested()
+                        || control.is_start_cancelled()
+                    {
+                        break;
+                    }
                     let current = default_endpoint(&enumerator);
                     if previous == current {
                         continue;

@@ -95,6 +95,9 @@ pub fn parse_huya(root: &Value) -> RoomObservation {
     )
 }
 pub fn parse_douyu(root: &Value) -> RoomObservation {
+    if root.get("error").is_some_and(|v| number(v) != Some(0)) {
+        return RoomObservation::unknown("斗鱼未确认房间状态");
+    }
     let room = &root["room"];
     let state = match number(&room["show_status"]) {
         Some(1) => RoomState::Live,
@@ -252,6 +255,14 @@ mod tests {
         assert_eq!(
             parse_douyu(&json!({"room":{"show_status":999}})).state,
             RoomState::Unknown
+        );
+        for error in [json!(1), json!(null), json!("invalid")] {
+            let reply = json!({"error":error,"room":{"show_status":0}});
+            assert_eq!(parse_douyu(&reply).state, RoomState::Unknown);
+        }
+        assert_eq!(
+            parse_douyu(&json!({"error":"0","room":{"show_status":0}})).state,
+            RoomState::Offline
         );
         assert_eq!(
             parse_douyin_room(&json!({"status":0})).state,

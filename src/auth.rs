@@ -173,6 +173,13 @@ impl CookieVault {
     /// started login session. Scope is validated before the existing file is
     /// replaced. This does not discover or read any browser profile.
     pub fn import_captured(&self, platform: Platform, cookies: &[CapturedCookie]) -> Result<()> {
+        self.store_records(platform, Self::captured_records(platform, cookies)?)
+    }
+
+    fn captured_records(
+        platform: Platform,
+        cookies: &[CapturedCookie],
+    ) -> Result<Vec<CookieRecord>> {
         let now = now_seconds()?;
         ensure!(
             !cookies.is_empty() && cookies.len() <= MAX_COOKIES,
@@ -197,10 +204,63 @@ impl CookieVault {
             !unique.is_empty(),
             "Captured session has no unexpired cookies"
         );
-        self.store_records(platform, unique.into_values().collect())
+        Ok(unique.into_values().collect())
+    }
+
+    /// A background refresh must not sign out or switch an existing account.
+    /// Check again inside the same write lock used by explicit login and logout.
+    pub(crate) fn refresh_douyin(
+        &self,
+        cookies: &[CapturedCookie],
+        expected: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let platform = Platform::Douyin;
+        let records = Self::captured_records(platform, cookies)?;
+        self.store_records_if(platform, records, |incoming| {
+            if cancelled() || self.credential_stamp(platform)?.as_deref() != expected {
+                return Ok(false);
+            }
+            if let Some(current) = self.read(platform)? {
+                let now = now_seconds()?;
+                let active = |c: &CookieRecord| {
+                    is_login_key(platform, &c.name)
+                        && !c.value.is_empty()
+                        && c.expires_at.is_none_or(|t| t > now)
+                };
+                let same = |a: &CookieRecord, b: &CookieRecord| {
+                    a.name == b.name
+                        && a.value == b.value
+                        && a.domain == b.domain
+                        && a.path == b.path
+                        && a.host_only == b.host_only
+                        && a.secure == b.secure
+                };
+                let saved: Vec<_> = current.cookies.iter().filter(|c| active(c)).collect();
+                if !saved.is_empty() {
+                    let next: Vec<_> = incoming.iter().filter(|c| active(c)).collect();
+                    if saved.len() != next.len()
+                        || saved.iter().any(|a| !next.iter().any(|b| same(a, b)))
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(!cancelled())
+        })
     }
 
     fn store_records(&self, platform: Platform, cookies: Vec<CookieRecord>) -> Result<()> {
+        self.store_records_if(platform, cookies, |_| Ok(true))
+            .map(|_| ())
+    }
+
+    fn store_records_if(
+        &self,
+        platform: Platform,
+        cookies: Vec<CookieRecord>,
+        allow: impl FnOnce(&[CookieRecord]) -> Result<bool>,
+    ) -> Result<bool> {
         let payload = VaultData {
             version: 1,
             platform,
@@ -221,6 +281,9 @@ impl CookieVault {
         let _lock = self.lock_login_epoch(platform)?;
         self.verify_login_epoch(platform)?;
         let mut epoch = self.read_login_epoch(platform)?;
+        if !allow(&payload.cookies)? {
+            return Ok(false);
+        }
         self.atomic_write_to(&self.path(platform), &bytes)?;
         if epoch.logged_out {
             epoch.logged_out = false;
@@ -235,7 +298,7 @@ impl CookieVault {
             // lookup can never reuse a page parsed under the old credential.
             crate::platforms::note_douyin_verification_success();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A convenience for the fixed HTTPS live-room origin only. Callers making

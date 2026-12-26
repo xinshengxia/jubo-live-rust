@@ -99,6 +99,7 @@ unsafe extern "system" {
     fn TranslateMessage(message: *const HotkeyMessage) -> i32;
     fn DispatchMessageW(message: *const HotkeyMessage) -> isize;
     fn SetCapture(window: Hwnd) -> Hwnd;
+    fn GetCapture() -> Hwnd;
     fn ReleaseCapture() -> i32;
     fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
     fn CombineRgn(dst: *mut c_void, first: *mut c_void, second: *mut c_void, mode: i32) -> i32;
@@ -157,7 +158,9 @@ unsafe extern "system" fn overlay_window_proc(
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
         WM_NCHITTEST => {
             let point = screen_message_to_client(window, lparam);
-            return if super::interaction_contains(point.x as f32, point.y as f32) {
+            return if super::interaction_contains(point.x as f32, point.y as f32)
+                || super::interaction_bar_hit(point.x as f32, point.y as f32)
+            {
                 HTCLIENT
             } else {
                 HTTRANSPARENT
@@ -165,10 +168,9 @@ unsafe extern "system" fn overlay_window_proc(
         }
         WM_LBUTTONDOWN => {
             let point = message_point(lparam);
-            if let Some(offset) = super::interaction_bar_grab(point.x as f32, point.y as f32) {
+            if super::begin_native_bar_drag(point.x as f32, point.y as f32) {
                 // The scrollbar starts a drag; never treat it as a card click.
-                super::begin_native_bar_drag(offset);
-                super::move_native_bar_drag(point.y as f32);
+                unsafe { SetCapture(window) };
                 return 0;
             }
             if super::interaction_contains(point.x as f32, point.y as f32) {
@@ -186,7 +188,11 @@ unsafe extern "system" fn overlay_window_proc(
         WM_LBUTTONUP => {
             let point = message_point(lparam);
             // Finishing a scrollbar drag must not trigger the card click.
-            if super::end_native_bar_drag() {
+            let dragged = super::end_native_bar_drag(point.y as f32);
+            if unsafe { GetCapture() } == window {
+                unsafe { ReleaseCapture() };
+            }
+            if dragged {
                 return 0;
             }
             if super::interaction_contains(point.x as f32, point.y as f32) {
@@ -195,12 +201,15 @@ unsafe extern "system" fn overlay_window_proc(
         }
         WM_MOUSEWHEEL => {
             let point = screen_message_to_client(window, lparam);
-            if super::interaction_contains(point.x as f32, point.y as f32) {
+            if super::interaction_contains(point.x as f32, point.y as f32)
+                || super::interaction_bar_hit(point.x as f32, point.y as f32)
+            {
                 let notches = ((wparam >> 16) & 0xffff) as u16 as i16 as f32 / 120.0;
                 super::record_native_wheel(notches);
                 return 0;
             }
         }
+        0x0215 => super::cancel_native_bar_drag(), // WM_CAPTURECHANGED
         _ => {}
     }
     let previous = ORIGINAL_WNDPROC.load(AtomicOrdering::Acquire);
@@ -351,9 +360,7 @@ unsafe extern "system" fn sc_input_proc(
         }
         WM_LBUTTONDOWN => {
             let point = message_point(lparam);
-            if let Some(offset) = super::interaction_bar_grab(point.x as f32, point.y as f32) {
-                super::begin_native_bar_drag(offset);
-                super::move_native_bar_drag(point.y as f32);
+            if super::begin_native_bar_drag(point.x as f32, point.y as f32) {
                 unsafe { SetCapture(window) };
                 return 0;
             }
@@ -372,8 +379,11 @@ unsafe extern "system" fn sc_input_proc(
         }
         WM_LBUTTONUP => {
             let point = message_point(lparam);
-            unsafe { ReleaseCapture() };
-            if super::end_native_bar_drag() {
+            let dragged = super::end_native_bar_drag(point.y as f32);
+            if unsafe { GetCapture() } == window {
+                unsafe { ReleaseCapture() };
+            }
+            if dragged {
                 return 0;
             }
             if super::interaction_contains(point.x as f32, point.y as f32) {
@@ -390,6 +400,7 @@ unsafe extern "system" fn sc_input_proc(
                 return 0;
             }
         }
+        0x0215 => super::cancel_native_bar_drag(), // WM_CAPTURECHANGED
         0x0010 => {
             // WM_CLOSE: end the message loop through DestroyWindow.
             unsafe { DestroyWindow(window) };
@@ -612,8 +623,17 @@ impl Drop for PlayerProcess {
 }
 
 pub fn shutdown_guard(process: PlayerProcess, cancel: Cancellation) {
+    let state = std::env::var_os(ENV_MPV_STATE).map(std::path::PathBuf::from);
+    let mut next_media_check = Instant::now();
     loop {
-        if !process.alive() {
+        let detached = state.as_deref().is_some_and(|path| {
+            if Instant::now() < next_media_check {
+                return false;
+            }
+            next_media_check = Instant::now() + Duration::from_millis(500);
+            mpv_overlay_detached(path, process.pid)
+        });
+        if detached || !process.alive() {
             cancel.cancel();
             thread::sleep(Duration::from_secs(2));
             std::process::exit(0);

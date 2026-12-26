@@ -286,7 +286,7 @@ impl Launcher {
             ("有未保存的更改。".to_owned(), pal.accent)
         } else {
             (
-                "保存后用于新启动的覆盖层；旧配置字段自动兼容。".to_owned(),
+                "保存后，已打开的覆盖层会自动更新字号、过滤规则和 SC 显示。".to_owned(),
                 pal.text_secondary,
             )
         };
@@ -298,7 +298,16 @@ impl Launcher {
             color,
             Align2::LEFT_CENTER,
         );
-        if button(ui, reload_rect, "重新读取", Btn::Secondary, pal, true).clicked() {
+        if button(
+            ui,
+            reload_rect,
+            "重新读取",
+            Btn::Secondary,
+            pal,
+            self.storage_pending == 0,
+        )
+        .clicked()
+        {
             self.danmaku_reload();
         }
         if button(
@@ -320,12 +329,16 @@ impl Launcher {
         if &self.overlay_draft != saved {
             return true;
         }
-        if self.blocked_keyword_text != saved.behavior.blocked_keywords.join("\n") {
-            return true;
-        }
-        if self.blocked_user_text != saved.behavior.blocked_users.join("\n")
-            || self.highlight_keyword_text != saved.behavior.highlight_keywords.join("\n")
-            || self.pin_keyword_text != saved.behavior.pin_keywords.join("\n")
+        let changed = |raw: &str, stored: &[String]| {
+            !rule_line_iter(raw).eq(stored.iter().map(String::as_str))
+        };
+        if changed(&self.blocked_keyword_text, &saved.behavior.blocked_keywords)
+            || changed(&self.blocked_user_text, &saved.behavior.blocked_users)
+            || changed(
+                &self.highlight_keyword_text,
+                &saved.behavior.highlight_keywords,
+            )
+            || changed(&self.pin_keyword_text, &saved.behavior.pin_keywords)
         {
             return true;
         }
@@ -374,18 +387,78 @@ impl Launcher {
             self.set_status(format!("弹幕设置未保存：{error}"), true);
             return;
         }
-        self.send_store(StoreAction::SaveOverlay(self.overlay_draft.clone()));
-        self.set_status("已提交保存：弹幕与 SC 设置。", false);
+        if self.send_store(StoreAction::SaveOverlay(self.overlay_draft.clone())) {
+            self.set_status("正在保存弹幕与 SC 设置。", false);
+        }
     }
 
     fn danmaku_reload(&mut self) {
-        self.overlay_draft = self.snapshot.settings.overlay.clone();
-        self.blocked_keyword_text = self.overlay_draft.behavior.blocked_keywords.join("\n");
-        self.blocked_user_text = self.overlay_draft.behavior.blocked_users.join("\n");
-        self.highlight_keyword_text = self.overlay_draft.behavior.highlight_keywords.join("\n");
-        self.pin_keyword_text = self.overlay_draft.behavior.pin_keywords.join("\n");
-        self.reserved_areas_text = reserved_areas_text(&self.overlay_draft.reserved_areas);
-        self.set_status("已重新读取已保存的弹幕设置。", false);
+        // The store has one FIFO worker. With no preceding job its next reply
+        // belongs to this reload. Preserve edits made after the click.
+        if self.storage_pending == 0 && self.send_store(StoreAction::ReloadOverlay) {
+            self.overlay_reload_pending = Some((
+                self.overlay_draft.clone(),
+                [
+                    self.blocked_keyword_text.clone(),
+                    self.blocked_user_text.clone(),
+                    self.highlight_keyword_text.clone(),
+                    self.pin_keyword_text.clone(),
+                    self.reserved_areas_text.clone(),
+                ],
+            ));
+            self.set_status("正在重新读取弹幕与 SC 设置。", false);
+        }
+    }
+
+    pub(in crate::gui) fn sync_overlay_draft(&mut self, latest: &OverlaySettings, success: bool) {
+        let reload = self.overlay_reload_pending.take();
+        if reload.is_some() && !success {
+            return;
+        }
+        if reload.is_none() && latest == &self.snapshot.settings.overlay {
+            return;
+        }
+        let before = reload
+            .as_ref()
+            .map(|r| &r.0)
+            .unwrap_or(&self.snapshot.settings.overlay);
+        let Ok(merged) = self.overlay_draft.rebase_draft(before, latest) else {
+            return;
+        };
+        let text = |draft: &OverlaySettings| {
+            [
+                draft.behavior.blocked_keywords.join("\n"),
+                draft.behavior.blocked_users.join("\n"),
+                draft.behavior.highlight_keywords.join("\n"),
+                draft.behavior.pin_keywords.join("\n"),
+                reserved_areas_text(&draft.reserved_areas),
+            ]
+        };
+        let requested = reload.is_some();
+        let prior = reload
+            .map(|r| r.1)
+            .unwrap_or_else(|| text(&self.overlay_draft));
+        let editors = [
+            &mut self.blocked_keyword_text,
+            &mut self.blocked_user_text,
+            &mut self.highlight_keyword_text,
+            &mut self.pin_keyword_text,
+            &mut self.reserved_areas_text,
+        ];
+        for (index, ((editor, old), new)) in editors
+            .into_iter()
+            .zip(prior)
+            .zip(text(&merged))
+            .enumerate()
+        {
+            if old != new
+                && (*editor == old
+                    || (!requested && index < 4 && rule_lines(editor).join("\n") == old))
+            {
+                *editor = new;
+            }
+        }
+        self.overlay_draft = merged;
     }
 }
 
@@ -455,13 +528,15 @@ const MAX_RULE_LINES: usize = 200;
 /// blank lines, keeps `uid:`/`name:`/`re:` prefixes and the expression body
 /// exactly as typed, and caps the list one past the limit so the normal settings
 /// validation reports "too many entries" instead of silently dropping lines.
-fn rule_lines(text: &str) -> Vec<String> {
+fn rule_line_iter(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .take(MAX_RULE_LINES + 1)
-        .map(str::to_owned)
-        .collect()
+}
+
+fn rule_lines(text: &str) -> Vec<String> {
+    rule_line_iter(text).map(str::to_owned).collect()
 }
 
 /// Numeric preset dropdown that also shows a custom current value instead of
@@ -1467,6 +1542,89 @@ fn hotkey_error_text(error: &HotkeyConfigError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for_overlay_store(app: &mut Launcher) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.storage_pending != 0 && std::time::Instant::now() < deadline {
+            app.poll_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.storage_pending, 0);
+    }
+
+    #[test]
+    fn overlay_editor_preserves_external_shortcuts_and_later_unsaved_input() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("synthetic-ui");
+        let mut player = Store::open(root.clone()).unwrap();
+        let mut app = Launcher::from_context(&egui::Context::default(), Store::open(root).unwrap());
+        app.overlay_draft.sc_mode = ScMode::Compact;
+        app.overlay_draft.behavior.show_reverse = false;
+        app.blocked_user_text = "  name:viewer \r\n".into();
+        let mut saved = OverlaySettings::default();
+        saved.speed_percent = 130;
+        saved.behavior.delay_ms = 2500;
+        saved.behavior.blocked_keywords = vec!["external".into()];
+        player.save_overlay_settings(saved.clone()).unwrap();
+
+        app.danmaku_save();
+        assert_eq!(app.storage_pending, 1);
+        app.pin_keyword_text = "later".into();
+        app.overlay_draft.sc_scale_percent = 150;
+        wait_for_overlay_store(&mut app);
+        assert!(!app.status_error, "{}", app.status);
+        saved.sc_mode = ScMode::Compact;
+        saved.behavior.show_reverse = false;
+        saved.behavior.blocked_users = vec!["name:viewer".into()];
+        player.reload().unwrap();
+        assert_eq!(player.settings().overlay, saved);
+        assert_eq!(app.snapshot.settings.overlay, saved);
+        assert_eq!(app.overlay_draft.sc_scale_percent, 150);
+        assert_eq!(app.overlay_draft.speed_percent, 130);
+        assert_eq!(app.blocked_keyword_text, "external");
+        assert_eq!(app.pin_keyword_text, "later");
+        assert!(app.danmaku_dirty());
+        app.danmaku_save();
+        wait_for_overlay_store(&mut app);
+        assert!(!app.danmaku_dirty());
+        assert_eq!(
+            app.snapshot.settings.overlay.behavior.pin_keywords,
+            ["later"]
+        );
+    }
+
+    #[test]
+    fn overlay_reload_reads_disk_and_retains_new_input_or_the_entire_draft_on_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("synthetic-ui");
+        let mut player = Store::open(root.clone()).unwrap();
+        let mut app = Launcher::from_context(
+            &egui::Context::default(),
+            Store::open(root.clone()).unwrap(),
+        );
+        let mut external = OverlaySettings::default();
+        external.speed_percent = 170;
+        external.behavior.blocked_keywords = vec!["updated".into()];
+        player.save_overlay_settings(external.clone()).unwrap();
+        app.overlay_draft.speed_percent = 60;
+        app.blocked_keyword_text = "discard on reload".into();
+        app.danmaku_reload();
+        app.highlight_keyword_text = "typed after click".into();
+        app.overlay_draft.sc_scale_percent = 150;
+        wait_for_overlay_store(&mut app);
+        assert_eq!(app.snapshot.settings.overlay, external);
+        assert_eq!(app.overlay_draft.speed_percent, 170);
+        assert_eq!(app.overlay_draft.sc_scale_percent, 150);
+        assert_eq!(app.blocked_keyword_text, "updated");
+        assert_eq!(app.highlight_keyword_text, "typed after click");
+        let draft = app.overlay_draft.clone();
+        std::fs::write(root.join("state.json"), b"invalid").unwrap();
+        app.danmaku_reload();
+        wait_for_overlay_store(&mut app);
+        assert!(app.status_error);
+        assert_eq!(app.overlay_draft, draft);
+        assert_eq!(app.highlight_keyword_text, "typed after click");
+    }
 
     #[test]
     fn hotkey_error_rows_map_to_editor_rows() {

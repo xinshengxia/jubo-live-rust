@@ -44,6 +44,7 @@ pub enum SessionPhase {
     WaitingBroadcast,
     WaitingVerification,
     Interrupted,
+    Detached,
     Stopping,
     Failed,
     Cancelled,
@@ -64,6 +65,7 @@ impl SessionPhase {
             Self::AwaitingMedia => "播放器已启动",
             Self::Playing => "播放中",
             Self::Interrupted => "中转已中断",
+            Self::Detached => "已切换媒体",
             Self::WaitingBroadcast => "等待重开",
             Self::WaitingVerification => "等待网页验证",
             Self::Stopping => "正在停止",
@@ -76,7 +78,7 @@ impl SessionPhase {
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Failed | Self::Cancelled | Self::Ended | Self::Stopped
+            Self::Failed | Self::Cancelled | Self::Ended | Self::Stopped | Self::Detached
         )
     }
     pub const fn can_cancel(self) -> bool {
@@ -302,6 +304,22 @@ impl SessionManager {
         };
         pid.map(|p| control.player_metrics(p, force, player))
             .unwrap_or_else(|| "等待播放器采样".into())
+    }
+
+    /// Only the overlay for this exact active mpv instance may use its hints.
+    pub fn overlay_state_path(&self, id: &str, player_pid: u32) -> Option<std::path::PathBuf> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get(id)?;
+        let snapshot = &entry.snapshot;
+        if snapshot.player != Player::Mpv
+            || snapshot.player_pid != Some(player_pid)
+            || !snapshot.phase.can_stop()
+            || !entry.control.is_running()
+            || entry.control.is_stop_requested()
+        {
+            return None;
+        }
+        entry.control.mpv_state_path()
     }
 
     /// Only a fresh, launcher-owned mpv session can receive this request.
@@ -586,7 +604,9 @@ impl SessionManager {
                     thread::sleep(RESYNC_STOP_POLL);
                 }
                 let stopped = stop_complete();
-                let result = if stopped {
+                let result = if manager.snapshot(&old_id).is_some_and(|s| s.phase == SessionPhase::Detached) {
+                    Err(anyhow!("播放器已切换媒体，已取消重新同步"))
+                } else if stopped {
                     manager.start_owned(target, player, settings, vault, Some(requested))
                 } else {
                     Err(anyhow!(
@@ -703,7 +723,12 @@ impl SessionManager {
         // Only the owner completion event may leave Stopping; stale telemetry
         // must not re-enable Stop/Resync or replace the pending-operation note.
         if entry.snapshot.phase == SessionPhase::Stopping
-            && !matches!(&event, PlaybackEvent::Stopped | PlaybackEvent::Ended { .. })
+            && !matches!(
+                &event,
+                PlaybackEvent::Stopped
+                    | PlaybackEvent::Ended { .. }
+                    | PlaybackEvent::Detached { .. }
+            )
         {
             return;
         }
@@ -747,6 +772,18 @@ impl SessionManager {
                 entry.snapshot.phase = SessionPhase::AwaitingMedia;
                 entry.snapshot.player_pid = Some(player_pid);
                 entry.snapshot.title = bounded_text(&title, 512);
+            }
+            PlaybackEvent::Detached { player_pid } => {
+                if entry.snapshot.player != Player::Mpv
+                    || entry.snapshot.player_pid != Some(player_pid)
+                {
+                    return;
+                }
+                entry.snapshot.phase = SessionPhase::Detached;
+                entry.snapshot.error = None;
+                entry.snapshot.relay = None;
+                entry.snapshot.room_state = SessionRoomState::Unknown;
+                entry.snapshot.room_note = "播放器已切换媒体，原直播会话结束".into();
             }
             PlaybackEvent::PlayerTitle { title } => {
                 entry.snapshot.title = bounded_text(&title, 512);

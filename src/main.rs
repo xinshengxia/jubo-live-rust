@@ -1106,10 +1106,28 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                 anyhow::ensure!(player == Player::Mpv, "跟紧直播仅适用于 mpv");
                 settings.playback.buffer_mode = live_hub_rust::core::BufferMode::FollowLive;
             }
-            let outcome = playback::launch_authenticated(&target, player, &settings, &vault)?;
+            let control = playback::PlaybackControl::default();
+            let outcome = playback::launch_controlled(
+                &target,
+                player,
+                &settings,
+                Some(&vault),
+                &control,
+                Arc::new(|_| {}),
+            )?;
             let mut output = serde_json::to_value(&outcome)?;
+            #[cfg(not(feature = "gui"))]
+            if with_overlay {
+                output["overlay_error"] = serde_json::json!("此构建不含弹幕覆盖层，播放器仍运行");
+            }
+            #[cfg(feature = "gui")]
             if with_overlay {
                 let mut command = std::process::Command::new(std::env::current_exe()?);
+                live_hub_rust::gui::configure_overlay_mpv_state(
+                    &mut command,
+                    player,
+                    control.mpv_state_path().as_deref(),
+                );
                 command.arg("--data-dir").arg(&root).args([
                     "overlay",
                     &target.to_string(),

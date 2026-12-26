@@ -68,7 +68,10 @@ impl Warmup {
                     let Ok(stream) = resolver.resolve() else {
                         return;
                     };
-                    let result = open_upstream(&stream, &config);
+                    // The player can disconnect or miss the warmup window.
+                    // Evict a failed address even if no one claims the error.
+                    let result = open_upstream(&stream, &config)
+                        .inspect_err(|_| resolver.discard_failed_stream(&stream));
                     if mode == PrefetchMode::FollowLive {
                         match result {
                             Ok(response) => {
@@ -240,12 +243,41 @@ impl Drop for Probe {
         }
         let mut slot = warm.slot.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*slot, Slot::Probing) {
-            let body = Cursor::new(prefix).chain(self.source.take().unwrap());
+            let body = PrefixReader::new(prefix, self.source.take().unwrap());
             *slot = Slot::Returned(Prepared {
                 stream: self.stream.clone(),
                 body: Ok(Box::new(body)),
             });
         }
+    }
+}
+
+// Read::chain keeps its exhausted first reader until the CDN response ends.
+// Release the probe buffer as soon as its last byte has been handed over.
+struct PrefixReader<R> {
+    prefix: Cursor<Vec<u8>>,
+    rest: R,
+}
+
+impl<R: Read> PrefixReader<R> {
+    fn new(bytes: Vec<u8>, rest: R) -> Self {
+        Self {
+            prefix: Cursor::new(bytes),
+            rest,
+        }
+    }
+}
+
+impl<R: Read> Read for PrefixReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.prefix.get_ref().is_empty() {
+            return self.rest.read(buf);
+        }
+        let n = self.prefix.read(buf)?;
+        if self.prefix.position() == self.prefix.get_ref().len() as u64 {
+            self.prefix = Cursor::default();
+        }
+        Ok(n)
     }
 }
 
@@ -276,7 +308,7 @@ fn collect(mut response: impl Read + Send + 'static, tx: mpsc::Sender<Part>) {
                 let now = Instant::now();
                 if first.is_some_and(|at| now.duration_since(at) >= EDGE_WINDOW) {
                     buffer.truncate(n);
-                    let _ = tx.send(Part::Rest(Box::new(Cursor::new(buffer).chain(response))));
+                    let _ = tx.send(Part::Rest(Box::new(PrefixReader::new(buffer, response))));
                     return;
                 }
                 first.get_or_insert(now);
@@ -410,6 +442,53 @@ mod tests {
             start: Instant::now(),
         };
         (warm, stats, source)
+    }
+
+    #[test]
+    fn replay_prefix_releases_its_capacity_before_waiting_for_live_bytes() {
+        let mut prefix = Vec::with_capacity(PROBE_BYTES);
+        prefix.extend_from_slice(&[10, 20, 30]);
+        let mut source = PrefixReader::new(prefix, Cursor::new([40, 50]));
+        let mut buf = [0; 8];
+        source.read_exact(&mut buf[..1]).unwrap();
+        assert_eq!(source.read(&mut []).unwrap(), 0);
+        assert!(source.prefix.get_ref().capacity() >= PROBE_BYTES);
+        assert_eq!(source.read(&mut buf[1..]).unwrap(), 2);
+        assert_eq!(source.rest.position(), 0);
+        assert_eq!(source.prefix.get_ref().capacity(), 0);
+        source.read_exact(&mut buf[3..5]).unwrap();
+        assert_eq!(&buf[..5], &[10, 20, 30, 40, 50]);
+        assert_eq!(source.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_warmup_discards_address_before_a_player_claims_it() {
+        struct InvalidAddress(mpsc::Sender<String>);
+        impl StreamResolver for InvalidAddress {
+            fn resolve(&self) -> Result<ResolvedStream> {
+                Ok(ResolvedStream {
+                    url: "invalid-media-url".into(),
+                    title: String::new(),
+                    headers: Default::default(),
+                })
+            }
+
+            fn discard_failed_stream(&self, failed: &ResolvedStream) {
+                let _ = self.0.send(failed.url.clone());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let _warmup = Warmup::start(
+            &RelayConfig {
+                prefetch: Some(PrefetchMode::Mpv),
+                ..RelayConfig::default()
+            },
+            Arc::new(InvalidAddress(tx)),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "invalid-media-url"
+        );
     }
 
     #[test]

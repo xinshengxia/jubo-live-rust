@@ -367,9 +367,10 @@ pub fn playback_state(phase: SessionPhase) -> ObservationState {
         SessionPhase::WaitingBroadcast => ObservationState::Retrying,
         SessionPhase::WaitingVerification => ObservationState::AuthRequired,
         SessionPhase::Interrupted => ObservationState::NetworkError,
-        SessionPhase::Stopping | SessionPhase::Ended | SessionPhase::Stopped => {
-            ObservationState::Stopped
-        }
+        SessionPhase::Stopping
+        | SessionPhase::Ended
+        | SessionPhase::Stopped
+        | SessionPhase::Detached => ObservationState::Stopped,
         SessionPhase::Failed => ObservationState::Failed,
         SessionPhase::Cancelled => ObservationState::Stopped,
     }

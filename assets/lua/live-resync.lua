@@ -39,14 +39,14 @@ local function install_recovery(resolve_source)
         end
     end
 
-    local function cancel()
+    local function cancel(closing)
         if stopped then return end
         pending = nil
         busy, stopped, failed = false, true, false
         due, next_path = nil, nil
         if recovery_timer then recovery_timer:kill() end
         if enabled and detach_edge then detach_edge() end
-        report_retry("detached")
+        if not closing then report_retry("detached") end
         if enabled and mp.remove_key_binding then
             mp.remove_key_binding("reload")
         end
@@ -146,7 +146,7 @@ local function install_recovery(resolve_source)
     mp.register_event("end-file", function(event)
         if stopped then return end
         if event.reason == "quit" then
-            cancel()
+            cancel(true)
         elseif event.reason == "stop" and not next_path then
             cancel()
         elseif event.reason == "error" or event.reason == "eof" then
@@ -154,7 +154,7 @@ local function install_recovery(resolve_source)
             report_retry("busy")
         end
     end)
-    mp.register_event("shutdown", cancel)
+    mp.register_event("shutdown", function() cancel(true) end)
     mp.add_key_binding("Ctrl+r", "reload", function() reload(true) end)
     if not enabled then return end
 
@@ -207,13 +207,16 @@ install_recovery(function(path, load, fail)
     end
     -- Direct Bilibili HLS/FLV URLs expire. Resolve the original room again;
     -- relay sessions keep the same authenticated loopback input instead.
-    mp.command_native_async({
+    local dispatched, id, err = pcall(mp.command_native_async, {
         name = "subprocess", args = {options.live_resync_binary, "mpv-helper", "--refresh-request", options.live_resync_request},
         capture_stdout = true, capture_size = 65536, playback_only = false,
     }, function(ok, result)
-        local url = ok and result and result.status == 0 and utils.parse_json(result.stdout)
-        if type(url) == "string" and url:match("^https?://") then load(url) else fail() end
+        local url = ok and result and result.status == 0 and type(result.stdout) == "string"
+            and utils.parse_json(result.stdout)
+        if type(url) == "string" and url:match("^https?://%S+$") then load(url) else fail() end
     end)
+    -- accept_result also rejects any late callback after a dispatch error.
+    if not dispatched or (id == nil and err) then fail() end
 end)
 
 -- This controller only runs on a launcher-owned relay. Neither the player's
@@ -226,6 +229,7 @@ local function install_edge()
     local managed = state and state ~= "" and pid and (mode == "follow" or mode == "manual")
     local automatic, held, started = mode == "follow", false, nil
     local generation, seek_until, cool_until = 0, 0, 0
+    local pending_seek = false
     local owned_speed, since, began, last_tick, last_pos
     local stamp, clock, observed, last_pts, gap
     local buffer, last_starved
@@ -256,6 +260,7 @@ local function install_edge()
     local function reset()
         release(mp.get_time())
         restore_buffer()
+        seek_until, pending_seek = 0, false
         stamp, clock, observed, last_pts, gap = nil, nil, nil, nil, nil
         last_tick, last_pos, started, last_starved = nil, nil, nil, nil
     end
@@ -264,7 +269,8 @@ local function install_edge()
             or mp.get_property_native("paused-for-cache")
     end
     local function jump()
-        if detached then return end
+        -- Keyboard and launcher requests can arrive before mpv reports seeking.
+        if detached or mp.get_time() < seek_until then return end
         if (managed and (not started or not session_ready())) or blocked() then
             mp.osd_message("请先恢复正常播放，再追到直播", 2)
             return
@@ -289,12 +295,13 @@ local function install_edge()
         else
             local now = mp.get_time()
             release(now)
-            seek_until = now + 1
+            seek_until, pending_seek = now + 1, true
             if mp.commandv("seek", target, "absolute", "exact") then
                 held = false
                 cool_until = math.max(cool_until, now + 5)
                 mp.osd_message("已快进到直播缓存末端附近", 2)
             else
+                seek_until, pending_seek = 0, false
                 mp.osd_message("无法快进，可按 Ctrl+R 刷新", 3)
             end
         end
@@ -374,7 +381,11 @@ local function install_edge()
     mp.register_event("end-file", reset)
     mp.register_event("shutdown", reset)
     mp.register_event("seek", function()
-        if started and mp.get_time() > seek_until then user_hold() end
+        -- Only the first matching event belongs to our own command. A user
+        -- dragging the playhead immediately afterwards still takes control.
+        local our_seek = pending_seek and mp.get_time() <= seek_until
+        pending_seek = false
+        if started and not our_seek then user_hold() end
     end)
     mp.observe_property("pause", "bool", function(_, paused)
         if started and paused then user_hold() end

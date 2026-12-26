@@ -147,13 +147,30 @@ impl ChatPipeline {
         max_visible: u16,
         duration_secs: f64,
     ) -> Self {
+        Self::build(settings, Self::display_rate(max_visible, duration_secs))
+    }
+
+    fn display_rate(max_visible: u16, duration_secs: f64) -> f32 {
         let duration = if duration_secs.is_finite() {
             duration_secs.max(2.0)
         } else {
             8.0
         };
-        let derived = (f32::from(max_visible.max(1)) / duration as f32).clamp(1.0, 120.0);
-        Self::build(settings, derived)
+        (f32::from(max_visible.max(1)) / duration as f32).clamp(1.0, 120.0)
+    }
+
+    pub(crate) fn update_display_rate(&mut self, max_visible: u16, duration_secs: f64) {
+        if self.settings.admission_per_second == 0
+            && let Some(gate) = &mut self.gate
+        {
+            let rate = Self::display_rate(max_visible, duration_secs);
+            // Negative tokens represent time already promised to queued chat.
+            // Keep that delay while spacing the following messages at the new rate.
+            if gate.tokens < 0.0 {
+                gate.tokens *= rate / gate.rate;
+            }
+            gate.rate = rate;
+        }
     }
 
     fn build(settings: DanmakuBehavior, derived_rate: f32) -> Self {
@@ -362,6 +379,10 @@ impl ChatPipeline {
     }
     pub fn retain<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
         let keep: BTreeSet<_> = ids.collect();
+        self.retain_ids(&keep);
+    }
+
+    pub(crate) fn retain_ids(&mut self, keep: &BTreeSet<&str>) {
         self.counts.retain(|id, _| keep.contains(id.as_str()));
         self.groups
             .retain(|_, group| keep.contains(group.id.as_str()));

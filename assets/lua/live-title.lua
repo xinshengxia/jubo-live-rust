@@ -211,8 +211,10 @@ local last = nil          -- 基础标题（不含状态后缀）
 local suffix = ""         -- 状态后缀：[已下播] / [重连中]
 
 local function applyTitle()
-    if not last and suffix == "" then return end
-    local full = last or readText(baseFile, 512) or "直播间"
+    -- Reconnection and offline notices can both begin and end before
+    -- the video dimensions are available, including on audio-only streams.
+    local full = last or readText(baseFile) or readText(mediaFile) or "直播间"
+    full = full:match("^[^\r\n]*")
     if suffix ~= "" then full = full .. "  " .. suffix end
     if mp.get_property("title") ~= full then
         mp.set_property("title", full)

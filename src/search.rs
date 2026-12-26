@@ -831,18 +831,20 @@ pub(crate) fn pasted_room_links(text: &str) -> impl Iterator<Item = (&str, url::
     })
 }
 
-/// Extract the first Douyin short link in the order it appears in the copy.
-pub fn douyin_share_link(text: &str) -> Option<String> {
+fn douyin_share_url(mut url: url::Url) -> Option<String> {
     static SHORT_PATH: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^/[A-Za-z0-9_-]{1,128}/?$").unwrap());
-    for (_, mut url) in pasted_room_links(text) {
-        if url.host_str().is_some_and(is_douyin_share_host) && SHORT_PATH.is_match(url.path()) {
-            url.set_scheme("https").ok()?;
-            url.set_fragment(None);
-            return Some(url.to_string());
-        }
+    if !url.host_str().is_some_and(is_douyin_share_host) || !SHORT_PATH.is_match(url.path()) {
+        return None;
     }
-    None
+    url.set_scheme("https").ok()?;
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// Extract the first Douyin short link in the order it appears in the copy.
+pub fn douyin_share_link(text: &str) -> Option<String> {
+    pasted_room_links(text).find_map(|(_, url)| douyin_share_url(url))
 }
 
 /// Classify a "查找主播" input before the nickname search. None means the text is
@@ -861,9 +863,39 @@ pub fn classify_lookup_input(
         "查找输入应为1–512字；粘贴分享文案时请只保留链接"
     );
 
-    // A Douyin short share link can be embedded in share copy and must win over
-    // the generic URL handling below (the short host is not a live-room host).
-    if let Some(link) = douyin_share_link(text) {
+    // Extract complete official links before interpreting a leading @ as a handle.
+    // Keep just the canonical room when the link is embedded in share copy.
+    let mut share = None;
+    let mut pasted: Option<(Target, &str)> = None;
+    for (link, url) in pasted_room_links(text) {
+        if let Some(short) = douyin_share_url(url) {
+            ensure!(
+                pasted.is_none() && share.as_ref().is_none_or(|old| old == &short),
+                "文案包含多个分享链接，请只粘贴要查找的链接。"
+            );
+            share = Some(short);
+            continue;
+        }
+        let Ok(next) = Target::parse(link) else {
+            continue;
+        };
+        ensure!(
+            share.is_none()
+                && pasted.as_ref().is_none_or(|(room, _)| {
+                    room.platform == next.platform && room.room == next.room
+                }),
+            "文案包含多个链接，请只粘贴要查找的链接。"
+        );
+        pasted = Some((next, link));
+    }
+    if let Some((target, link)) = pasted {
+        return Ok(Some(LookupInput::Room(direct_room_candidate(
+            target.platform,
+            &target.room,
+            (link == text).then_some(link),
+        )?)));
+    }
+    if let Some(link) = share {
         return Ok(Some(LookupInput::Share(link)));
     }
 
@@ -1682,6 +1714,35 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pasted_long_room_copy_stays_local_and_requires_a_single_target() {
+        for all in [false, true] {
+            let Some(LookupInput::Room(room)) = classify_lookup_input(
+                "@主播 正在直播！\r\nhttps://live.bilibili.com/7777?from=copy，点击观看",
+                Platform::Douyin,
+                all,
+            )
+            .unwrap() else {
+                panic!("expected a room");
+            };
+            assert_eq!(room.platform, Platform::Bili);
+            assert_eq!(room.room, "7777");
+            assert_eq!(room.verified_at, 0);
+            assert_eq!(room.sources.len(), 1);
+            assert_eq!(room.sources[0].url, "https://live.bilibili.com/7777");
+        }
+        for input in [
+            "分享 https://other.invalid/?next=https://live.douyin.com/7777",
+            "分享 https://live.douyin.com:444/7777",
+            "分享 https://a@live.douyin.com/7777",
+            "分享 https://live.douyin.com/7777 和 https://live.bilibili.com/7777",
+            "https://live.douyin.com/7777?foo=1 https://v.douyin.com/Fixture/",
+            "分享 https://v.douyin.com/One/ 和 https://v.douyin.com/Two/",
+        ] {
+            assert!(classify_lookup_input(input, Platform::Douyin, true).is_err());
+        }
     }
 
     #[test]

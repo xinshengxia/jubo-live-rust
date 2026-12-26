@@ -172,7 +172,23 @@ assert(#requests==4,"a failed resolver must allow another retry")
 requests[4](true,{status=0,stdout=next_url})
 assert(#loads==2,"a later successful retry should resume the session")
 loaded(next_url)
+local async = mp.command_native_async
+local delayed
+function mp.command_native_async(_,callback)
+    delayed=callback
+    return nil,"synthetic launch failure"
+end
 bindings.reload()
+function mp.command_native_async(_,callback)
+    callback(true,{status=0,stdout=next_url.."\ntrailer"})
+end
+bindings.reload()
+assert(#loads==2,"never forward helper diagnostics as a media address")
+mp.command_native_async = async
+bindings.reload()
+assert(#requests==5,"a dispatch error or invalid response must not leave the helper busy")
+delayed(true,{status=0,stdout=next_url})
+assert(#loads==2,"a rejected request may not load over a newer request")
 loaded("another-file")
 requests[5](true,{status=0,stdout=next_url})
 assert(#loads==2,"a late address must not replace a different playlist entry")
@@ -199,9 +215,22 @@ for _,custom in ipairs({false,true}) do
         if messages[name] then messages[name](value) end
     end
     mp.msg={info=function() end}
+    local state="OFFLINE"
+    props["options/script-opts"].live_title_base_file="base"
+    io.open=function(name,mode)
+        assert(mode=="rb")
+        local value = name=="base" and "anchor - stream" or state
+        return {read=function() return value end,seek=function() return #value end,close=function() end}
+    end
     title()
     reload()
     loaded("synthetic-stream")
+    props.width,props.height=nil,nil
+    timers[2]()
+    assert(props.title=="anchor - stream  [已下播]","waiting for video still shows the room status")
+    state="LIVE";timers[2]()
+    assert(props.title=="anchor - stream","clear stale offline text before the first video frame")
+    props.width,props.height=640,360
     timers[1]()
     assert(props.title:find("640x360",1,true))
     if custom then props.title,props["force-media-title"]="custom","external" end

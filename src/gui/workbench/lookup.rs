@@ -701,7 +701,19 @@ impl Launcher {
                     origin + vec2(2.0, 2.0 + position as f32 * CANDIDATE_ROW_PITCH),
                     vec2(rect.width() - 8.0, CANDIDATE_ROW_H),
                 );
-                let id = ui.id().with(("lookup-candidate", index));
+                // A refresh can replace this index between press and release,
+                // even with a different account sharing the same display name.
+                let id = ui.id().with((
+                    "lookup-candidate",
+                    index,
+                    candidate.platform,
+                    &candidate.room,
+                    &candidate.account_id,
+                    &candidate.account_handle,
+                    &candidate.sec_uid,
+                    &candidate.profile_url,
+                    &candidate.name,
+                ));
                 let response = ui.interact(row, id, Sense::click());
                 let selected = self.lookup_selected == Some(*index);
                 rounded(
@@ -787,19 +799,16 @@ impl Launcher {
                     pal.text_secondary,
                     Align2::LEFT_CENTER,
                 );
-                if response.clicked() {
+                if clicked_in_place(&response) {
                     select = Some(*index);
                     // Remember the platform avatar URL for this room so favourites
                     // and later launches reuse it instead of re-resolving.
                     self.remember_candidate_avatar(candidate);
                     // The original workbench resolves the account and room as soon
                     // as a candidate is selected ("候选主播 · 选择后核验").
-                    if self.lookup_selected != Some(*index) {
+                    if self.lookup_selected != Some(*index) || response.double_clicked() {
                         verify = Some(candidate.clone());
                     }
-                }
-                if response.double_clicked() {
-                    verify = Some(candidate.clone());
                 }
             }
             ui.allocate_space(vec2(
@@ -1070,6 +1079,46 @@ mod tests {
             events,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn replacing_a_pressed_lookup_row_does_not_verify_the_new_account() {
+        let (mut app, _dir, ctx) = synthetic_launcher();
+        app.search_results.push(platforms::LookupCandidate {
+            platform: Platform::Huya,
+            name: "同名主播".into(),
+            account_handle: Some("111".into()),
+            ..Default::default()
+        });
+        let pos = egui::pos2(70.0, 28.0);
+        for (frame, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+            if pressed == Some(false) {
+                app.search_results[0].account_handle = Some("222".into());
+            }
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let _ = ctx.run(frame_input_at(frame as f64 * 0.1, events), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        app.lookup_candidates(
+                            ui,
+                            Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 260.0)),
+                            ctx,
+                            &Pal::of(theme::ThemeMode::Dark),
+                        );
+                    });
+            });
+        }
+        assert_eq!(app.lookup_selected, None);
+        assert!(!app.verification_pending);
     }
 
     #[test]

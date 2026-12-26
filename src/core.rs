@@ -506,6 +506,32 @@ impl PercentRect {
     }
 }
 
+/// A change to one launcher control must not overwrite another window's
+/// preferences or advanced player arguments entered through the CLI.
+#[derive(Clone, Copy)]
+pub(crate) enum PlaybackChange {
+    Appearance(Player, bool),
+    Buffer(BufferMode),
+    WaitForLive(bool),
+    MonitorRoomState(bool),
+    RelayBili(bool),
+}
+
+impl PlaybackChange {
+    pub(crate) fn apply(self, preferences: &mut PlaybackPreferences) {
+        match self {
+            Self::Appearance(Player::Mpv, value) => preferences.custom_mpv_style = value,
+            Self::Appearance(Player::PotPlayer, value) => {
+                preferences.custom_potplayer_style = value
+            }
+            Self::Buffer(value) => preferences.buffer_mode = value,
+            Self::WaitForLive(value) => preferences.wait_for_live = value,
+            Self::MonitorRoomState(value) => preferences.monitor_room_state = value,
+            Self::RelayBili(value) => preferences.relay_bili = value,
+        }
+    }
+}
+
 /// Playback controls use their own persisted group, independent of credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -934,6 +960,38 @@ impl Default for OverlaySettings {
 }
 
 impl OverlaySettings {
+    /// Keep local edits, but take untouched controls from the newest snapshot.
+    /// Objects contain independent controls, arrays are one list editor each.
+    #[cfg(feature = "gui")]
+    pub(crate) fn rebase_draft(&self, before: &Self, latest: &Self) -> Result<Self> {
+        use serde_json::Value;
+        fn merge(before: &Value, draft: Value, latest: &mut Value) {
+            if before == &draft {
+                return;
+            }
+            if let Value::Object(fields) = draft {
+                for (key, value) in fields {
+                    merge(&before[&key], value, &mut latest[&key]);
+                }
+            } else {
+                *latest = draft;
+            }
+        }
+        if self == before {
+            return Ok(latest.clone());
+        }
+        if before == latest || self == latest {
+            return Ok(self.clone());
+        }
+        let mut merged = serde_json::to_value(latest)?;
+        merge(
+            &serde_json::to_value(before)?,
+            serde_json::to_value(self)?,
+            &mut merged,
+        );
+        Ok(serde_json::from_value(merged)?)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.behavior.validate()?;
         ensure!(
@@ -1216,8 +1274,16 @@ impl Store {
     }
 
     pub fn save_sc_mode(&mut self, mode: ScMode) -> Result<()> {
+        self.update_overlay_settings(|overlay| overlay.sc_mode = mode)
+    }
+
+    /// Apply one editor's changes to the latest overlay settings while locked.
+    pub(crate) fn update_overlay_settings(
+        &mut self,
+        update: impl FnOnce(&mut OverlaySettings),
+    ) -> Result<()> {
         self.transaction(|state| {
-            state.settings.overlay.sc_mode = mode;
+            update(&mut state.settings.overlay);
             Ok(())
         })
     }
@@ -1229,12 +1295,36 @@ impl Store {
         })
     }
 
+    pub(crate) fn save_playback_change(&mut self, change: PlaybackChange) -> Result<()> {
+        self.transaction(|state| {
+            change.apply(&mut state.settings.playback);
+            Ok(())
+        })
+    }
+
     /// Update only overlay preferences after reloading under the write lock.
     /// A stale settings editor cannot replace another instance's player paths.
     pub fn save_overlay_settings(&mut self, overlay: OverlaySettings) -> Result<()> {
         overlay.validate()?;
         self.transaction(move |state| {
             state.settings.overlay = overlay;
+            Ok(())
+        })
+    }
+
+    /// The GUI enables Save only after acknowledging the previous store job.
+    /// Its baseline is therefore this worker's last committed snapshot.
+    #[cfg(feature = "gui")]
+    pub(crate) fn save_overlay_draft(&mut self, draft: OverlaySettings) -> Result<()> {
+        draft.validate()?;
+        let before = self.state.settings.overlay.clone();
+        self.transaction(move |state| {
+            let merged = draft.rebase_draft(&before, &state.settings.overlay)?;
+            merged
+                .hotkeys
+                .parse_all()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            state.settings.overlay = merged;
             Ok(())
         })
     }
@@ -1392,7 +1482,13 @@ impl Store {
         let mut value: serde_json::Value =
             serde_json::from_str(json).context("Invalid import JSON")?;
         let mut skipped = 0;
-        let import = if value.get("favorites").is_some() || value.get("history").is_some() {
+        // A legacy map can contain a streamer named "favorites" or "history".
+        // Its values are room strings. Keep validating structured (including
+        // malformed or mixed) exports as a whole before opening a transaction.
+        let structured = ["favorites", "history"]
+            .iter()
+            .any(|key| value.get(*key).is_some_and(|item| !item.is_string()));
+        let import = if structured {
             let favorites = value
                 .as_object_mut()
                 .and_then(|map| map.remove("favorites"));
@@ -1857,6 +1953,53 @@ impl Drop for StoreLock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_favorite_names_can_match_structured_import_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let mut store = Store::open(root.clone()).unwrap();
+        let summary = store
+            .import_json(r#"{"history":"123456","favorites":"huya:456789","正常":"douyu:45"}"#)
+            .unwrap();
+        assert_eq!((summary.favorites_added, summary.favorites_skipped), (3, 0));
+        assert!(store.history().is_empty());
+        for (name, room) in [
+            ("history", "bili:123456"),
+            ("favorites", "huya:456789"),
+            ("正常", "douyu:45"),
+        ] {
+            assert!(store.favorites().iter().any(|entry| {
+                entry.name == name && entry.target == Target::parse(room).unwrap()
+            }));
+        }
+        let update = store.import_json(r#"{"history":"bili:123456"}"#).unwrap();
+        assert_eq!(update.favorites_updated, 1);
+        let structured = store
+            .import_json(r#"{"favorites":[{"name":"history","room":"huya:7"}],"history":[]}"#)
+            .unwrap();
+        assert_eq!(structured.favorites_added, 1);
+        assert_eq!(Store::open(root).unwrap().favorites().len(), 4);
+    }
+
+    #[test]
+    fn mixed_or_malformed_structured_favorites_do_not_partially_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let mut store = Store::open(root.clone()).unwrap();
+        store.import_json(r#"{"Favorites":"bili:1"}"#).unwrap();
+        let before = store.favorites().to_vec();
+        for json in [
+            r#"{"history":[],"favorites":"bili:2"}"#,
+            r#"{"favorites":[{"name":"new","room":"bili:3"}],"history":"bili:4"}"#,
+            r#"{"favorites":false,"valid":"bili:5"}"#,
+            r#"{"history":{},"valid":"bili:6"}"#,
+            r#"{"favorites":null,"valid":"bili:7"}"#,
+        ] {
+            assert!(store.import_json(json).is_err(), "{json}");
+        }
+        assert_eq!(Store::open(root).unwrap().favorites(), before);
+    }
 
     #[test]
     fn stale_favorite_delete_and_undo_preserve_another_windows_changes() {

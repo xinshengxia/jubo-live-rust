@@ -6,6 +6,7 @@
 
 | 版本说明 | 日期 | 官方页面 |
 | --- | --- | --- |
+| [1.1.25](release-notes-1.1.25.md) | 2026-12-26 | [Release](https://github.com/xinshengxia/jubo-live-rust/releases/tag/v1.1.25) |
 | [1.1.24](release-notes-1.1.24.md) | 2026-12-26 | [Release](https://github.com/xinshengxia/jubo-live-rust/releases/tag/v1.1.24) |
 | [1.1.23](release-notes-1.1.23.md) | 2026-12-25 | [Release](https://github.com/xinshengxia/jubo-live-rust/releases/tag/v1.1.23) |
 | [1.1.21](release-notes-1.1.21.md) | 2026-12-23 | [Release](https://github.com/xinshengxia/jubo-live-rust/releases/tag/v1.1.21) |

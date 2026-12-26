@@ -213,14 +213,13 @@ impl Launcher {
                     self.logout_confirm = None;
                     match action_index {
                         0 | 1 => {
-                            self.platform = platform;
-                            let kind = match (action_index, platform) {
-                                (1, _) => 2,
-                                (_, Platform::Bili) => 0,
-                                (_, Platform::Douyin) => 3,
-                                (_, Platform::Huya | Platform::Douyu) => 1,
+                            let action = match (action_index, platform) {
+                                (1, _) => LoginAction::Check,
+                                (_, Platform::Bili) => LoginAction::BiliQr,
+                                (_, Platform::Douyin) => LoginAction::DouyinLogin,
+                                (_, Platform::Huya | Platform::Douyu) => LoginAction::Browser,
                             };
-                            self.start_login(context, kind);
+                            self.start_login(context, platform, action);
                         }
                         2 => {
                             self.account_details = Some(platform);
@@ -344,7 +343,8 @@ impl Launcher {
                     pos2(panel.right() - 16.0 - 220.0, panel.top() + 16.0),
                     vec2(220.0, 34.0),
                 );
-                if self.login_active != Some(Platform::Bili)
+                let action = self.login_active.map(|(_, action)| action);
+                if action.is_some_and(LoginAction::allows_capture)
                     && button(ui, capture, "立即重新检测", Btn::Secondary, &pal, true).clicked()
                 {
                     self.login_capture.store(true, Ordering::Release);
@@ -353,7 +353,8 @@ impl Launcher {
                     pos2(panel.right() - 16.0 - 220.0, panel.top() + 58.0),
                     vec2(220.0, 34.0),
                 );
-                if button(ui, cancel, "取消本次登录", Btn::Secondary, &pal, true).clicked() {
+                let cancel_label = action.map_or("取消", LoginAction::cancel_label);
+                if button(ui, cancel, cancel_label, Btn::Secondary, &pal, true).clicked() {
                     self.cancel_login();
                 }
             }
@@ -426,6 +427,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_polling_login_offers_manual_capture() {
+        assert!(LoginAction::Browser.allows_capture());
+        assert!(LoginAction::DouyinLogin.allows_capture());
+        for action in [
+            LoginAction::BiliQr,
+            LoginAction::Check,
+            LoginAction::WebAssist,
+        ] {
+            assert!(!action.allows_capture());
+        }
+        assert_eq!(LoginAction::Check.cancel_label(), "取消检测");
+        assert_eq!(LoginAction::WebAssist.cancel_label(), "取消网页查询");
+    }
+
+    #[test]
     fn inspecting_another_account_keeps_login_active_and_displays_the_full_detail() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
@@ -433,7 +449,7 @@ mod tests {
         app.show_page(Page::Accounts);
         let cancel = login::Cancellation::new();
         app.login_busy = true;
-        app.login_active = Some(Platform::Bili);
+        app.login_active = Some((Platform::Bili, LoginAction::BiliQr));
         app.login_cancel = Some(cancel.clone());
         app.login_message = "合成操作进行中".into();
         let card_width = (DESIGN_SIZE[0] - SIDEBAR_W - 2.0 * CONTENT_PAD - CARD_GAP) / 2.0;
@@ -477,5 +493,17 @@ mod tests {
         app.show_page(Page::Favorites);
         assert!(app.logout_confirm.is_none() && app.account_details.is_none());
         assert_eq!(app.storage_pending, 0);
+
+        // A recently checked account takes the cooldown path without any network
+        // access. Checking it must keep the room entry on the user's platform.
+        app.cancel_login();
+        app.show_page(Page::Accounts);
+        app.health_attempts.insert(Platform::Huya, health_now());
+        let _ = draw(&mut app, None);
+        let _ = draw(&mut app, Some((1.0, true)));
+        let _ = draw(&mut app, Some((1.0, false)));
+        assert!(app.login_message.contains("刚刚检查过"));
+        assert!(!app.login_busy);
+        assert_eq!(app.platform, Platform::Bili);
     }
 }

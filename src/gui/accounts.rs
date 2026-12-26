@@ -88,40 +88,32 @@ fn await_browser_login(
 }
 
 impl Launcher {
-    pub(super) fn start_login(&mut self, context: &egui::Context, kind: u8) {
+    pub(super) fn start_login(
+        &mut self,
+        context: &egui::Context,
+        platform: Platform,
+        action: LoginAction,
+    ) {
         if self.login_busy {
             return;
         }
-        let platform = if kind == 4 {
-            Platform::Douyin
-        } else {
-            self.platform
-        };
         if self.account_exit_pending.contains(&platform) {
             self.login_message = "该平台正在退出，请完成后重新登录。".into();
             return;
         }
-        if kind == 2 {
-            let now = health_now();
-            if !login::check_allowed(
-                self.health_attempts.get(&self.platform).copied(),
-                now,
+        if action == LoginAction::Check
+            && !login::check_allowed(
+                self.health_attempts.get(&platform).copied(),
+                health_now(),
                 login::MANUAL_CHECK_MIN_SECS,
-            ) {
-                self.login_message = format!(
-                    "{} 刚刚检查过，请 {} 秒后再试；避免连续请求同一平台。",
-                    self.platform.label(),
-                    login::MANUAL_CHECK_MIN_SECS
-                );
-                return;
-            }
-            // A manual check supersedes a running automatic one: only one request
-            // per platform may be in flight.
-            self.health_generation = self.health_generation.wrapping_add(1);
-            if let Some(cancel) = self.health_cancel.take() {
-                cancel.cancel();
-            }
-            self.health_busy = false;
+            )
+        {
+            self.login_message = format!(
+                "{} 刚刚检查过，请 {} 秒后再试，避免连续请求同一平台。",
+                platform.label(),
+                login::MANUAL_CHECK_MIN_SECS
+            );
+            return;
         }
         // A user-started login supersedes any automatic check: its result could
         // describe the credential being replaced right now.
@@ -130,10 +122,10 @@ impl Launcher {
             cancel.cancel();
         }
         self.health_busy = false;
-        if kind == 2 {
+        if action == LoginAction::Check {
             // The user just asked for this platform's check; do not repeat the same
             // request automatically the moment the login flow finishes.
-            self.health_attempts.insert(self.platform, health_now());
+            self.health_attempts.insert(platform, health_now());
         }
         self.login_generation = self.login_generation.wrapping_add(1);
         let id = self.login_generation;
@@ -144,10 +136,15 @@ impl Launcher {
         let capture = Arc::new(AtomicBool::new(false));
         self.login_capture = capture.clone();
         self.login_busy = true;
-        self.login_active = Some(platform);
+        self.login_active = Some((platform, action));
+        self.web_assist_pending = action == LoginAction::WebAssist;
         self.login_qr = None;
         self.login_image = None;
-        self.login_message = "正在准备登录流程…".into();
+        self.login_message = match action {
+            LoginAction::Check => format!("正在检测{}登录状态…", platform.label()),
+            LoginAction::WebAssist => "正在准备抖音网页搜索…".into(),
+            _ => "正在准备登录流程…".into(),
+        };
         let root = self.snapshot.root.clone();
         let browser = PathBuf::from(self.browser_path.trim());
         let sender = self.event_sender.clone();
@@ -163,12 +160,12 @@ impl Launcher {
             };
             let result = (|| -> Result<String> {
                 let vault = CookieVault::open(root.join("credentials"))?;
-                let vault = if kind == 2 {
+                let vault = if action == LoginAction::Check {
                     vault
                 } else {
                     vault.for_login(platform)?
                 };
-                if kind == 3 {
+                if action == LoginAction::DouyinLogin {
                     ensure!(platform == Platform::Douyin, "抖音网页验证入口仅支持抖音");
                     // The explicit window and the silent refresh share the same
                     // dedicated profile; reserve the one in-flight slot so two
@@ -206,13 +203,17 @@ impl Launcher {
                     permit.finish(saved, crate::douyin_guard::now_ms());
                     return outcome;
                 }
-                if kind == 2 {
+                if action == LoginAction::Check {
+                    let stamp = vault.credential_stamp(platform)?;
                     let status = login::check_health(platform, &vault, &cancel)?;
                     let message = format!("{}：{}", platform.label(), status.label());
-                    send(LoginUpdate::Health(status));
+                    send(LoginUpdate::Health {
+                        health: status,
+                        stamp,
+                    });
                     return Ok(message);
                 }
-                if kind == 0 {
+                if action == LoginAction::BiliQr {
                     ensure!(
                         platform == Platform::Bili,
                         "此二维码入口仅支持B站，其他平台请使用网页登录"
@@ -256,7 +257,7 @@ impl Launcher {
                     &root.join("browser-login"),
                     &cancel,
                 )?;
-                if kind == 4 {
+                if action == LoginAction::WebAssist {
                     send(LoginUpdate::Progress(
                         "正在抖音专属窗口搜索，网页如有提示，请完成验证或登录。".into(),
                     ));
@@ -306,7 +307,11 @@ impl Launcher {
                     message: if cancel.is_cancelled() {
                         "登录操作已取消。".into()
                     } else {
-                        format!("登录未完成：{error}")
+                        match action {
+                            LoginAction::Check => format!("检测未完成：{error}"),
+                            LoginAction::WebAssist => format!("网页查询未完成：{error}"),
+                            _ => format!("登录未完成：{error}"),
+                        }
                     },
                     error: !cancel.is_cancelled(),
                 }),
@@ -322,17 +327,26 @@ impl Launcher {
         }
         self.login_generation = self.login_generation.wrapping_add(1);
         self.login_busy = false;
-        self.login_active = None;
+        let action = self.login_active.take().map(|(_, action)| action);
         self.web_assist_pending = false;
         self.login_qr = None;
         self.login_image = None;
-        self.login_message = "已请求取消登录。".into();
+        self.login_message = match action {
+            Some(LoginAction::Check) => "已取消检测。",
+            Some(LoginAction::WebAssist) => "已取消网页查询。",
+            _ => "已请求取消登录。",
+        }
+        .into();
     }
 
     /// Starts the Douyin page assist from the search page: a dedicated browser
     /// profile opens the official Douyin page, the user completes login/verification,
     /// then existing CDP capture + DPAPI save is reused. Only Douyin is accepted.
     pub(super) fn start_douyin_web_assist(&mut self, context: &egui::Context) {
+        if self.account_exit_pending.contains(&Platform::Douyin) {
+            self.set_status("抖音正在退出，请稍后再使用网页辅助。", true);
+            return;
+        }
         if self.login_busy {
             self.login_message = "已有登录或网页辅助窗口进行中，请先完成或取消。".into();
             return;
@@ -363,9 +377,8 @@ impl Launcher {
             self.search_next_pages.clear();
             self.search_has_more = false;
         }
-        self.web_assist_pending = true;
         self.search_caption = "正在等待抖音网页搜索结果；可在专属窗口完成平台提示的操作。".into();
-        self.start_login(context, 4);
+        self.start_login(context, Platform::Douyin, LoginAction::WebAssist);
     }
 
     /// Confirms saved logins with the platform's own endpoint, one platform at a
@@ -440,13 +453,13 @@ impl Launcher {
                     )
                     .clicked()
                 {
-                    self.start_login(context, 0);
+                    self.start_login(context, Platform::Bili, LoginAction::BiliQr);
                 }
                 if ui
                     .add_enabled(!self.login_busy, egui::Button::new("打开网页登录"))
                     .clicked()
                 {
-                    self.start_login(context, 1);
+                    self.start_login(context, self.platform, LoginAction::Browser);
                 }
                 let manual_allowed = login::check_allowed(
                     self.health_attempts.get(&self.platform).copied(),
@@ -464,7 +477,7 @@ impl Launcher {
                     ))
                     .clicked()
                 {
-                    self.start_login(context, 2);
+                    self.start_login(context, self.platform, LoginAction::Check);
                 }
                 if ui
                     .add_enabled(
@@ -500,12 +513,16 @@ impl Launcher {
             if self.login_busy {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    if self.login_active != Some(Platform::Bili)
+                    let action = self.login_active.map(|(_, action)| action);
+                    if action.is_some_and(LoginAction::allows_capture)
                         && ui.button("立即重新检测").clicked()
                     {
                         self.login_capture.store(true, Ordering::Release);
                     }
-                    if ui.button("取消本次登录").clicked() {
+                    if ui
+                        .button(action.map_or("取消", LoginAction::cancel_label))
+                        .clicked()
+                    {
                         self.cancel_login();
                     }
                 });
@@ -661,7 +678,7 @@ mod tests {
         let mut app = Launcher::from_context(&ctx, Store::open(root.clone()).unwrap());
         app.show_page(Page::Accounts);
         app.platform = Platform::Douyin;
-        app.start_login(&ctx, 3);
+        app.start_login(&ctx, Platform::Douyin, LoginAction::DouyinLogin);
         assert!(app.login_busy);
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut previous = "";

@@ -2602,6 +2602,7 @@ use huya::{extract_object, resolve_huya};
 pub use huya::{huya_signed_url, parse_huya_candidates, parse_huya_page};
 
 mod douyu;
+pub(crate) use douyu::douyu_room_id;
 use douyu::resolve_douyu;
 pub use douyu::{douyu_auth, pick_douyu_rate};
 
@@ -2885,7 +2886,7 @@ pub fn parse_search(platform: Platform, root: &Value) -> Result<Vec<LookupCandid
 
 fn valid_room(value: &str) -> Option<String> {
     (!value.is_empty()
-        && value != "0"
+        && value.bytes().any(|b| b != b'0')
         && value.len() <= 24
         && value.bytes().all(|byte| byte.is_ascii_digit()))
     .then(|| value.to_owned())
@@ -3713,8 +3714,55 @@ fn bili_room_identity(candidate: &LookupCandidate, root: &Value) -> Result<(Stri
     Ok((canonical, owner))
 }
 
+// On a second verification the candidate already carries the numeric room.
+// Revisit its original official alias and compare the owner again.
+fn original_room_alias(candidate: &LookupCandidate) -> Option<Target> {
+    if candidate.provider != "platform_verify"
+        || candidate.account_id.is_none()
+        || !matches!(candidate.platform, Platform::Huya | Platform::Douyu)
+    {
+        return None;
+    }
+    let url = candidate.profile_url.as_deref()?;
+    let alias = Target::parse(url).ok()?;
+    (alias.platform == candidate.platform
+        && !alias.room.bytes().all(|b| b.is_ascii_digit())
+        && platform_room_page(alias.platform, &alias.room).as_deref() == Some(url)
+        && candidate.sources.iter().any(|source| source.url == url))
+    .then_some(alias)
+}
+
+#[test]
+fn verifying_again_uses_the_confirmed_input_alias_and_rejects_placeholder_ids() {
+    assert!(valid_room("000").is_none());
+    for platform in [Platform::Huya, Platform::Douyu] {
+        let url = platform_room_page(platform, "fixture_1").unwrap();
+        let mut candidate = LookupCandidate {
+            platform,
+            provider: "platform_verify".into(),
+            room: "456".into(),
+            account_id: Some("999".into()),
+            profile_url: Some(url.clone()),
+            sources: vec![LookupSource {
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(original_room_alias(&candidate).unwrap().room, "fixture_1");
+        candidate.sources.clear();
+        assert!(original_room_alias(&candidate).is_none());
+    }
+}
+
 fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
-    let target = Target::new(candidate.platform, candidate.room.clone())?;
+    let alias = original_room_alias(candidate);
+    let direct = candidate.provider == "input" || alias.is_some();
+    let target = match alias {
+        Some(target) => target,
+        None => Target::new(candidate.platform, candidate.room.clone())?,
+    };
+    ensure!(!target.room.bytes().all(|b| b == b'0'), "房间号不能为零");
     let (row, name, room, owner) = match target.platform {
         Platform::Bili => {
             let root = json_get(
@@ -3777,8 +3825,7 @@ fn verify_native_room(candidate: &LookupCandidate) -> Result<LookupCandidate> {
                 "https://www.douyu.com/",
             )?;
             let row = &root["room"];
-            let room = valid_room(&str_field(row, "room_id")).context("斗鱼未返回有效房号")?;
-            ensure!(target.room == room, "斗鱼返回了不同房间");
+            let room = douyu::verified_douyu_room(&target.room, direct, &root)?;
             let owner = valid_room(&str_field(row, "owner_uid")).context("斗鱼未返回房主账号")?;
             let name = row["nickname"]
                 .as_str()

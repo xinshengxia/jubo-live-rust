@@ -50,6 +50,9 @@ impl PlayerMetrics {
 
 pub(crate) fn latest_mpv_sample(path: &Path, pid: u32) -> Option<String> {
     let (_, mut text, _, activity) = mpv_sample(path, pid)?;
+    if activity.is_some_and(|sample| sample.mode == Mode::Detached) {
+        return Some("mpv 已切换媒体".into());
+    }
     if let Some(sample) = activity
         && sample.mode == Mode::Running
         && let Some(gap) = local_gap(path, pid, sample.generation)
@@ -81,8 +84,23 @@ fn local_gap(path: &Path, pid: u32, generation: u64) -> Option<u32> {
     (ms <= 120_000 && words.next().is_none()).then_some(ms)
 }
 
-pub(crate) fn mpv_playback_started(path: &Path, pid: u32) -> bool {
-    mpv_sample(path, pid).is_some_and(|(_, _, started, _)| started)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MpvPhase {
+    Waiting,
+    Playing,
+    Detached,
+}
+
+pub(crate) fn mpv_phase(path: &Path, pid: u32) -> MpvPhase {
+    match mpv_sample(path, pid) {
+        Some((_, _, _, Some(s))) if s.mode == Mode::Detached => MpvPhase::Detached,
+        Some((_, _, true, _)) => MpvPhase::Playing,
+        _ => MpvPhase::Waiting,
+    }
+}
+
+pub(crate) fn mpv_detached(path: &Path, pid: u32) -> bool {
+    mpv_phase(path, pid) == MpvPhase::Detached
 }
 
 pub(crate) fn pot_playback_started(pid: u32) -> bool {
@@ -315,6 +333,29 @@ fn pot_snapshot(_: u32, _: bool) -> Option<PotSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mpv_detachment_requires_a_complete_fresh_owned_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let slot = temp.path().join("state.metrics0");
+        let now = Timestamp::now().as_second();
+        let line = format!("v3 {now} 11 - - - - waiting - detached 2");
+        std::fs::write(&slot, &line).unwrap();
+        assert!(!mpv_detached(&state, 11));
+        std::fs::write(&slot, format!("{line}\n")).unwrap();
+        assert!(mpv_detached(&state, 11));
+        assert!(!mpv_detached(&state, 12));
+        assert_eq!(latest_mpv_sample(&state, 11).unwrap(), "mpv 已切换媒体");
+        std::fs::write(
+            &slot,
+            format!("v3 {} 11 - - - - waiting - detached 2\n", now - 10),
+        )
+        .unwrap();
+        assert!(!mpv_detached(&state, 11));
+        std::fs::write(&slot, format!("v2 {now} 11 - - - - playing\n")).unwrap();
+        assert_eq!(mpv_phase(&state, 11), MpvPhase::Playing);
+    }
+
     #[test]
     fn metrics_v3_reject_partial_stale_and_unowned_activity() {
         let sample = "v3 100 9 0 0 7 1.300 playing 23456 buffering 3";

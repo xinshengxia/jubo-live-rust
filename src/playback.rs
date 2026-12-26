@@ -46,6 +46,7 @@ const RESYNC_SCRIPT_RELATIVE: &str = "assets/lua/live-resync.lua";
 /// Per-session hint files live in the temp root; bound the directory name so a
 /// stale entry is harmless. mpv receives UTF-8 paths as distinct options.
 const TITLE_HINT_DIR: &str = "live-hub-rust-title";
+pub(crate) const RELAY_MPV_SESSION: &str = "LIVE_HUB_MPV_SESSION";
 const TITLE_HINT_MAX_CHARS: usize = 512;
 /// Prune abandoned hint directories once they reach this age.
 const TITLE_HINT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -55,6 +56,9 @@ const ROOM_STATE_POLL: Duration = Duration::from_secs(10);
 const ROOM_STATE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How often the room watcher re-checks its stop flag while sleeping.
 const ROOM_STATE_STOP_CHECK: Duration = Duration::from_millis(250);
+// Independent overlay processes read the final, PID-bound detachment state.
+// Retain the hint files briefly after publishing the terminal UI event.
+const DETACHED_HINT_GRACE: Duration = Duration::from_secs(2);
 
 pub struct PlaybackPlan {
     pub player: Player,
@@ -87,6 +91,9 @@ pub enum PlaybackEvent {
     RegisteringPlayer,
     PlayerStarted {
         title: String,
+        player_pid: u32,
+    },
+    Detached {
         player_pid: u32,
     },
     PlayerTitle {
@@ -249,12 +256,9 @@ impl RelayTelemetry {
             total_streams: statistics.total_streams,
             reconnects: statistics.reconnects,
             failures: statistics.failures,
-            consecutive_failures: statistics
-                .connections
-                .iter()
-                .map(|connection| connection.consecutive_failures)
-                .max()
-                .unwrap_or(0),
+            // The counter describes the same stream as state. Failed probes
+            // remain in the cumulative total, including after disconnection.
+            consecutive_failures: selected.map_or(0, |connection| connection.consecutive_failures),
             stable_segments: statistics.stable_segments,
             forwarded_bytes: statistics.forwarded_bytes,
             forwarded_tags: statistics.forwarded_tags,
@@ -312,16 +316,20 @@ struct ControlState {
 pub struct PlaybackControl(Arc<ControlState>);
 
 impl PlaybackControl {
-    pub(crate) fn jump_live(&self, pid: u32) -> Result<()> {
-        ensure!(self.is_running() && !self.is_stop_requested(), "本场已结束");
-        let path = self
-            .0
+    /// Private session path for the matching overlay child. Never include it
+    /// in the public launch result or logs.
+    pub fn mpv_state_path(&self) -> Option<PathBuf> {
+        self.0
             .metrics
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .state_file
             .clone()
-            .context("当前播放器不支持追到直播")?;
+    }
+
+    pub(crate) fn jump_live(&self, pid: u32) -> Result<()> {
+        ensure!(self.is_running() && !self.is_stop_requested(), "本场已结束");
+        let path = self.mpv_state_path().context("当前播放器不支持追到直播")?;
         let sample = crate::player_metrics::activity(Player::Mpv, Some(&path), pid)
             .context("播放器正在准备，请稍后再试")?;
         ensure!(
@@ -1219,6 +1227,7 @@ fn start_relay_controlled(
     initial: &ResolvedStream,
     credential_root: Option<&Path>,
     control: &PlaybackControl,
+    hint_session: uuid::Uuid,
 ) -> Result<(Child, String)> {
     control.check_start()?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -1232,6 +1241,13 @@ fn start_relay_controlled(
         credential_root,
     )?;
     control.0.startup.attach(&mut relay);
+    // Only the random, session-local identifier crosses this boundary.
+    // The HTTP token, the player PID and media credentials remain independent.
+    if player == Player::Mpv {
+        relay.env(RELAY_MPV_SESSION, hint_session.simple().to_string());
+    } else {
+        relay.env_remove(RELAY_MPV_SESSION);
+    }
     relay.env(
         "LIVE_HUB_PREFETCH",
         match player {
@@ -1254,6 +1270,32 @@ struct Children {
     relay: Option<Child>,
 }
 
+impl Children {
+    // The player can already accept local files while registration or
+    // supervisor setup is pending. Stop only the original subscription.
+    fn abort_start(mut self, kind: Player, control: &PlaybackControl) {
+        let detached = kind == Player::Mpv
+            && control
+                .mpv_state_path()
+                .is_some_and(|path| crate::player_metrics::mpv_detached(&path, self.player.id()));
+        if !detached {
+            terminate(&mut self.player);
+        }
+        if let Some(mut relay) = self.relay {
+            terminate(&mut relay);
+        }
+        control.finish();
+        #[cfg(not(windows))]
+        if detached {
+            let _ = thread::Builder::new()
+                .name("detached-player-reaper".into())
+                .spawn(move || {
+                    let _ = self.player.wait();
+                });
+        }
+    }
+}
+
 /// Watches the player for the whole session. When it exits the relay is killed,
 /// and a relay that died on its own is reaped as soon as it is noticed.
 fn supervise_controlled(
@@ -1269,13 +1311,7 @@ fn supervise_controlled(
     let telemetry_stop = Arc::new(AtomicBool::new(false));
     // Keep pre-incident player counters alongside the overlay's window events.
     // The two live metric slots are overwritten every second.
-    let display_metrics = control
-        .0
-        .metrics
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .state_file
-        .clone();
+    let display_metrics = control.mpv_state_path();
     let mut next_display_sample = Instant::now();
     let mut next_readiness_sample = Instant::now();
     let mut playback_reported = false;
@@ -1337,7 +1373,43 @@ fn supervise_controlled(
             });
     }
     loop {
-        if control.is_stop_requested() {
+        let stopping = control.is_stop_requested();
+        let player_status = player.try_wait();
+        let player_exited = matches!(player_status, Ok(Some(_)) | Err(_));
+        let due = Instant::now() >= next_readiness_sample;
+        // A stop can arrive between periodic samples. Recheck media ownership
+        // before terminating a window the user may now use for another file.
+        let mpv = if player_kind == Player::Mpv && !player_exited && (due || stopping) {
+            display_metrics
+                .as_deref()
+                .map(|path| crate::player_metrics::mpv_phase(path, player.id()))
+        } else {
+            None
+        };
+        if mpv == Some(crate::player_metrics::MpvPhase::Detached) {
+            telemetry_stop.store(true, Ordering::Release);
+            room_watch_stop.store(true, Ordering::Release);
+            if let Some(mut child) = relay.take() {
+                terminate(&mut child);
+            }
+            control.finish();
+            notify(
+                &observer,
+                PlaybackEvent::Detached {
+                    player_pid: player.id(),
+                },
+            );
+            thread::sleep(DETACHED_HINT_GRACE);
+            // Dropping the Windows child handle preserves the user's player.
+            // Elsewhere reap the child when it eventually exits.
+            #[cfg(not(windows))]
+            {
+                drop(observer);
+                let _ = player.wait();
+            }
+            return;
+        }
+        if stopping {
             telemetry_stop.store(true, Ordering::Release);
             terminate(&mut player);
             if let Some(mut child) = relay.take() {
@@ -1348,15 +1420,18 @@ fn supervise_controlled(
             notify(&observer, PlaybackEvent::Stopped);
             return;
         }
-        let player_status = player.try_wait();
-        let player_exited = matches!(player_status, Ok(Some(_)) | Err(_));
-        if !player_exited && !playback_reported && Instant::now() >= next_readiness_sample {
-            next_readiness_sample = Instant::now() + Duration::from_millis(250);
+        if !player_exited && due {
+            next_readiness_sample = Instant::now()
+                + if playback_reported {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_millis(250)
+                };
+        }
+        if !player_exited && !playback_reported && due {
             let player_pid = player.id();
             let playing = match player_kind {
-                Player::Mpv => display_metrics.as_deref().is_some_and(|path| {
-                    crate::player_metrics::mpv_playback_started(path, player_pid)
-                }),
+                Player::Mpv => mpv == Some(crate::player_metrics::MpvPhase::Playing),
                 Player::PotPlayer => crate::player_metrics::pot_playback_started(player_pid),
             };
             if playing {
@@ -1448,7 +1523,7 @@ where
         None,
         None,
         &crate::platforms::StreamHints::default(),
-        start_relay,
+        |initial, _| start_relay(initial),
         bind_player,
         &direct_compatibility,
         &PlaybackControl::default(),
@@ -1591,6 +1666,22 @@ pub struct HintPaths {
 }
 
 impl HintPaths {
+    fn state_file(root: &Path, session: uuid::Uuid) -> PathBuf {
+        let name = session.simple().to_string();
+        root.join(&name).join(format!("session-{name}.state.txt"))
+    }
+
+    pub(crate) fn relay_mpv_state(value: &str) -> Option<PathBuf> {
+        let session = uuid::Uuid::parse_str(value).ok()?;
+        if session.simple().to_string() != value {
+            return None;
+        }
+        Some(Self::state_file(
+            &std::env::temp_dir().join(TITLE_HINT_DIR),
+            session,
+        ))
+    }
+
     fn for_session(
         root: &Path,
         session: uuid::Uuid,
@@ -1598,6 +1689,7 @@ impl HintPaths {
         room: &str,
         relay: bool,
     ) -> Self {
+        let state = Self::state_file(root, session);
         let session = session.simple().to_string();
         let directory = root.join(&session);
         let platform = platform_slug(platform);
@@ -1606,7 +1698,7 @@ impl HintPaths {
             base: directory.join(format!("{platform}-{room}.anchor.txt")),
             media: directory.join(format!("session-{session}.media-title.txt")),
             bitrate: directory.join(format!("{platform}-{room}.bitrate.txt")),
-            state: directory.join(format!("session-{session}.state.txt")),
+            state,
             relay: relay.then(|| directory.join(format!("session-{session}.relay.txt"))),
             directory,
         }
@@ -1686,14 +1778,12 @@ impl SessionHints {
 
     /// Prepare hint files in an explicit root (contract tests and diagnostics).
     pub fn prepare_in(root: &Path, spec: HintSpec<'_>) -> Option<Self> {
+        Self::prepare_session(root, uuid::Uuid::new_v4(), spec)
+    }
+
+    fn prepare_session(root: &Path, id: uuid::Uuid, spec: HintSpec<'_>) -> Option<Self> {
         prune_stale_hint_directories(root, TITLE_HINT_STALE_AFTER);
-        let paths = HintPaths::for_session(
-            root,
-            uuid::Uuid::new_v4(),
-            spec.platform,
-            spec.room,
-            spec.relay,
-        );
+        let paths = HintPaths::for_session(root, id, spec.platform, spec.room, spec.relay);
         fs::create_dir_all(&paths.directory).ok()?;
         let lease = hint_lease(&paths.directory).ok()?;
         let fallback = title_hint_texts(spec.platform, spec.base);
@@ -2221,10 +2311,25 @@ impl HintFollower {
                     track_presentation(&path, pid, trace);
                 });
         }
+        let mut next_check = Instant::now();
         while owner.is_running() && player.is_running() {
+            // The launcher owns cleanup while it is alive.
+            if Instant::now() >= next_check {
+                if !paths.directory.is_dir()
+                    || crate::player_metrics::mpv_detached(&paths.state, self.player_pid)
+                {
+                    return Ok(());
+                }
+                next_check = Instant::now() + Duration::from_secs(1);
+            }
             thread::sleep(ROOM_STATE_STOP_CHECK);
         }
-        if !player.is_running() {
+        if !player.is_running()
+            || crate::player_metrics::mpv_detached(&paths.state, self.player_pid)
+        {
+            if player.is_running() {
+                thread::sleep(DETACHED_HINT_GRACE);
+            }
             drop(lease);
             let _ = fs::remove_dir_all(paths.directory);
             return Ok(());
@@ -2258,7 +2363,9 @@ impl HintFollower {
             };
             spawn_room_state_watcher(hints.clone(), watch, stop.clone());
         }
-        while player.is_running() {
+        while player.is_running()
+            && !crate::player_metrics::mpv_detached(&hints.paths().state, self.player_pid)
+        {
             if let Some(url) = &self.relay {
                 let requested = Instant::now();
                 match crate::relay::query_statistics(url) {
@@ -2278,6 +2385,9 @@ impl HintFollower {
             }
         }
         stop.store(true, Ordering::Release);
+        if player.is_running() {
+            thread::sleep(DETACHED_HINT_GRACE);
+        }
         // The background room monitor can be in a bounded HTTP request as this
         // process exits. Remove the finished session even if it still holds a clone.
         let _ = fs::remove_dir_all(&hints.paths().directory);
@@ -2603,15 +2713,16 @@ fn launch_resolved_controlled<F, B>(
     observer: PlaybackObserver,
 ) -> Result<LaunchOutcome>
 where
-    F: FnOnce(&ResolvedStream) -> Result<(Child, String)>,
+    F: FnOnce(&ResolvedStream, uuid::Uuid) -> Result<(Child, String)>,
     B: FnOnce(&str, u32) -> Result<()> + Send + 'static,
 {
     control.check_start()?;
     let mut relay = None;
+    let hint_session = uuid::Uuid::new_v4();
     let relayed = uses_relay(target, resolved, preferences);
     let mut playable = if relayed {
         notify(&observer, PlaybackEvent::WaitingRelay);
-        let (child, mut url) = start_relay(resolved)?;
+        let (child, mut url) = start_relay(resolved, hint_session)?;
         control.0.startup.mark("relay_ready");
         if player == Player::PotPlayer {
             url.push_str("&player=potplayer");
@@ -2660,16 +2771,20 @@ where
                 (None, None) => fallback.base,
             };
             let media = stream_hints.room_title.clone().unwrap_or(fallback.media);
-            SessionHints::prepare(HintSpec {
-                platform: target.platform,
-                room: &target.room,
-                base: &base,
-                media: &media,
-                relay: relayed,
-                wait_for_live: preferences.wait_for_live,
-                bitrate_kbps: stream_hints.bitrate_kbps,
-                room_observation: initial_room.as_ref(),
-            })
+            SessionHints::prepare_session(
+                &std::env::temp_dir().join(TITLE_HINT_DIR),
+                hint_session,
+                HintSpec {
+                    platform: target.platform,
+                    room: &target.room,
+                    base: &base,
+                    media: &media,
+                    relay: relayed,
+                    wait_for_live: preferences.wait_for_live,
+                    bitrate_kbps: stream_hints.bitrate_kbps,
+                    room_observation: initial_room.as_ref(),
+                },
+            )
             .map(|hints| {
                 hints.apply_to(&mut plan, &scripts.title, scripts.resync.as_deref());
                 if relayed && scripts.resync.is_some() {
@@ -2731,7 +2846,7 @@ where
     };
     let observer = observer_with_hints(observer, title_hints.clone());
     notify(&observer, PlaybackEvent::StartingPlayer);
-    let mut player_child = match spawn_plan_checked(&plan, || control.check_start()) {
+    let player_child = match spawn_plan_checked(&plan, || control.check_start()) {
         Ok(child) => child,
         Err(error) => {
             if let Some(mut child) = relay.take() {
@@ -2745,7 +2860,8 @@ where
     #[cfg(windows)]
     if player == Player::Mpv
         && let Some(hints) = &title_hints
-        && let Err(error) = crate::audio_route::start(&player_child, &hints.paths().state)
+        && let Err(error) =
+            crate::audio_route::start(&player_child, &hints.paths().state, control.clone())
     {
         crate::diag::log(
             "playback",
@@ -2753,31 +2869,29 @@ where
             &format!("无法监测默认音频设备：{error}"),
         );
     }
+    let children = Children {
+        player: player_child,
+        relay,
+    };
     if let Err(error) = control.check_start() {
-        terminate(&mut player_child);
-        if let Some(mut child) = relay.take() {
-            terminate(&mut child);
-        }
+        children.abort_start(player, control);
         return Err(error);
     }
-    if relay.is_some() {
+    if children.relay.is_some() {
         notify(&observer, PlaybackEvent::RegisteringPlayer);
         let relay_url = playable.url.clone();
         if let Err(error) =
             cancellable_request(control, move || bind_player(&relay_url, player_pid))
         {
-            terminate(&mut player_child);
-            if let Some(mut child) = relay.take() {
-                terminate(&mut child);
-            }
+            children.abort_start(player, control);
             return Err(error).context("无法绑定播放器生命周期，已停止本次播放");
         }
     }
     #[cfg(windows)]
     if player == Player::PotPlayer
         && let Err(error) = potplayer_reload::start(
-            &player_child,
-            (preferences.pot_resume && relay.is_some()).then_some(playable.url.as_str()),
+            &children.player,
+            (preferences.pot_resume && children.relay.is_some()).then_some(playable.url.as_str()),
             &control.0.startup,
         )
     {
@@ -2788,7 +2902,7 @@ where
         );
     }
     let title = resolved.title.clone();
-    let telemetry_url = relay.is_some().then(|| playable.url.clone());
+    let telemetry_url = children.relay.is_some().then(|| playable.url.clone());
     if let (Some(hints), Some(watch)) = (&title_hints, &room_watch)
         && (telemetry_url.is_some() || watch.monitor)
         && let Err(error) = HintFollower::start(
@@ -2806,12 +2920,8 @@ where
         );
     }
     // The children move into a supervisor thread. The shared slot keeps them
-    // recoverable if that thread cannot be created, so no child outlives launch
-    // and no process handle is leaked.
-    let slot = Arc::new(Mutex::new(Some(Children {
-        player: player_child,
-        relay,
-    })));
+    // recoverable if that thread cannot be created.
+    let slot = Arc::new(Mutex::new(Some(children)));
     let worker = Arc::clone(&slot);
     let (start_sender, start_receiver) = mpsc::sync_channel(1);
     let supervisor_control = control.clone();
@@ -2823,7 +2933,7 @@ where
     let spawned = thread::Builder::new()
         .name("playback-supervisor".into())
         .spawn(move || {
-            let Some(Children { player, relay }) = worker
+            let Some(children) = worker
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take()
@@ -2831,13 +2941,10 @@ where
                 return;
             };
             if start_receiver.recv() != Ok(true) {
-                let mut player = player;
-                terminate(&mut player);
-                if let Some(mut relay) = relay {
-                    terminate(&mut relay);
-                }
+                children.abort_start(player_kind, &supervisor_control);
                 return;
             }
+            let Children { player, relay } = children;
             // The helper takes over after this launcher's exit. Until then the
             // supervisor owns the single room watcher and its stop flag.
             let room_watch_stop = Arc::new(AtomicBool::new(false));
@@ -2865,15 +2972,12 @@ where
             );
         });
     if let Err(error) = spawned {
-        if let Some(Children { mut player, relay }) = slot
+        if let Some(children) = slot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
-            terminate(&mut player);
-            if let Some(mut child) = relay {
-                terminate(&mut child);
-            }
+            children.abort_start(player_kind, control);
         }
         bail!("无法启动播放监管线程，已终止本次播放：{error}");
     }
@@ -3064,7 +3168,7 @@ pub fn launch_controlled(
         initial_room,
         room_watch,
         &stream_hints,
-        move |initial| {
+        move |initial, hint_session| {
             start_relay_controlled(
                 target,
                 player,
@@ -3072,6 +3176,7 @@ pub fn launch_controlled(
                 initial,
                 credential_root.as_deref(),
                 control,
+                hint_session,
             )
         },
         crate::relay::register_player,
@@ -3255,6 +3360,23 @@ mod tests {
     }
 
     #[test]
+    fn relay_hint_identifier_never_accepts_a_path_or_another_session() {
+        let uuid = uuid::Uuid::new_v4();
+        let name = uuid.simple().to_string();
+        let root = std::env::temp_dir().join(TITLE_HINT_DIR);
+        let expected = HintPaths::for_session(&root, uuid, Platform::Bili, "123", true);
+        assert_eq!(HintPaths::relay_mpv_state(&name).unwrap(), expected.state);
+        for invalid in ["", "../state", "room.xml", &uuid.to_string()] {
+            assert!(HintPaths::relay_mpv_state(invalid).is_none());
+        }
+        let other = uuid::Uuid::new_v4().simple().to_string();
+        assert_ne!(
+            HintPaths::relay_mpv_state(&name),
+            HintPaths::relay_mpv_state(&other)
+        );
+    }
+
+    #[test]
     fn relay_command_carries_target_quality_token_and_serialized_inputs() {
         let target = Target::new(Platform::Huya, "synthetic-room").unwrap();
         let initial = ResolvedStream {
@@ -3330,6 +3452,20 @@ mod tests {
                 block_forever(lock);
             }
             "no_ready_lock" => block_forever(lock),
+            "detachable" => {
+                let lock = lock.unwrap();
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&lock)
+                    .unwrap();
+                fs2::FileExt::lock_exclusive(&file).unwrap();
+                let until = Instant::now() + Duration::from_secs(20);
+                while !lock.with_extension("release").exists() && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             "exit_no_ready" => {}
             _ => {}
         }
@@ -3704,7 +3840,7 @@ mod tests {
             None,
             None,
             &Default::default(),
-            |_| Ok((relay, "http://127.0.0.1:45678/live.flv?t=synthetic".into())),
+            |_, _| Ok((relay, "http://127.0.0.1:45678/live.flv?t=synthetic".into())),
             |_, _| panic!("a cancelled player must not register"),
             &PlaybackPreferences::default(),
             &control,
@@ -3920,6 +4056,106 @@ mod tests {
         assert!(error.downcast_ref::<LaunchCancelled>().is_some());
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(wait_for_lock(&lock, false, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn early_launch_cleanup_preserves_only_a_verified_media_switch() {
+        for (cancel, matches_pid) in [(true, true), (false, true), (true, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let player_lock = directory.path().join("pending-player.lock");
+            let relay_lock = directory.path().join("pending-relay.lock");
+            let player = synthetic_child_command("detachable", &player_lock)
+                .spawn()
+                .unwrap();
+            let relay = synthetic_child_command("detachable", &relay_lock)
+                .spawn()
+                .unwrap();
+            assert!(wait_for_lock(&player_lock, true, Duration::from_secs(8)));
+            assert!(wait_for_lock(&relay_lock, true, Duration::from_secs(8)));
+            let control = PlaybackControl::default();
+            control.0.metrics.lock().unwrap().state_file = Some(directory.path().join("session"));
+            let pid = if matches_pid { player.id() } else { relay.id() };
+            let now = jiff::Timestamp::now().as_second();
+            fs::write(
+                directory.path().join("session.metrics0"),
+                format!("v3 {now} {pid} - - - - waiting - detached 2\n"),
+            )
+            .unwrap();
+            if cancel {
+                assert!(control.cancel_start());
+            }
+            Children {
+                player,
+                relay: Some(relay),
+            }
+            .abort_start(Player::Mpv, &control);
+            assert_eq!(control.is_start_cancelled(), cancel);
+            assert_eq!(control.has_finished(), !cancel);
+            assert!(wait_for_lock(&relay_lock, false, Duration::from_secs(2)));
+            assert!(wait_for_lock(
+                &player_lock,
+                matches_pid,
+                Duration::from_secs(2)
+            ));
+            if matches_pid {
+                fs::write(player_lock.with_extension("release"), "").unwrap();
+                assert!(wait_for_lock(&player_lock, false, Duration::from_secs(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn detached_media_survives_even_a_queued_stop_and_releases_the_relay() {
+        let directory = tempfile::tempdir().unwrap();
+        let player_lock = directory.path().join("media.lock");
+        let relay_lock = directory.path().join("relay.lock");
+        let player = synthetic_child_command("detachable", &player_lock)
+            .spawn()
+            .unwrap();
+        let relay = synthetic_child_command("detachable", &relay_lock)
+            .spawn()
+            .unwrap();
+        assert!(wait_for_lock(&player_lock, true, Duration::from_secs(8)));
+        assert!(wait_for_lock(&relay_lock, true, Duration::from_secs(8)));
+        let player_pid = player.id();
+        let now = jiff::Timestamp::now().as_second();
+        let control = PlaybackControl::default();
+        let room_stop = Arc::new(AtomicBool::new(false));
+        control.0.metrics.lock().unwrap().state_file = Some(directory.path().join("session"));
+        fs::write(
+            directory.path().join("session.metrics0"),
+            format!("v3 {now} {player_pid} - - - - waiting - detached 2\n"),
+        )
+        .unwrap();
+        control.commit_running().unwrap();
+        control.stop();
+        let (tx, rx) = mpsc::channel();
+        let owner = control.clone();
+        let state = room_stop.clone();
+        let worker = thread::spawn(move || {
+            supervise_controlled(
+                player,
+                Player::Mpv,
+                "synthetic".into(),
+                Some(relay),
+                None,
+                owner,
+                Arc::new(move |event| {
+                    let _ = tx.send(event);
+                }),
+                state,
+            );
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PlaybackEvent::Detached { player_pid }
+        );
+        assert!(control.has_finished() && room_stop.load(Ordering::Acquire));
+        assert!(wait_for_lock(&relay_lock, false, Duration::from_secs(2)));
+        assert!(wait_for_lock(&player_lock, true, Duration::from_secs(2)));
+        fs::write(player_lock.with_extension("release"), "").unwrap();
+        assert!(wait_for_lock(&player_lock, false, Duration::from_secs(2)));
+        worker.join().unwrap();
     }
 
     #[test]

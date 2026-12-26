@@ -6,8 +6,8 @@
 use crate::auth::CookieVault;
 use crate::core::{
     BufferMode, EmoteSizeMode, Enhancement, Favorite, HistoryEntry, OverlaySettings, PercentRect,
-    Platform, PlaybackPreferences, Player, Quality, ScCorner, ScMode, Settings, Store, Target,
-    TextBorderStyle,
+    Platform, PlaybackChange, PlaybackPreferences, Player, Quality, ScCorner, ScMode, Settings,
+    Store, Target, TextBorderStyle,
 };
 use crate::{
     login, platforms, playback,
@@ -834,7 +834,8 @@ enum StoreAction {
     SaveScMode(ScMode),
     SaveEnhancement(Enhancement),
     SaveOverlay(OverlaySettings),
-    SavePlayback(PlaybackPreferences),
+    ReloadOverlay,
+    SavePlayback(PlaybackChange),
     SaveAi(crate::ai::AiConfig, String),
     ClearAi,
     Import(PathBuf, ImportKind),
@@ -981,10 +982,36 @@ struct SearchBatch {
     fresh: BTreeMap<Platform, crate::search::PlatformSearchResult>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginAction {
+    BiliQr,
+    Browser,
+    Check,
+    DouyinLogin,
+    WebAssist,
+}
+
+impl LoginAction {
+    fn allows_capture(self) -> bool {
+        matches!(self, Self::Browser | Self::DouyinLogin)
+    }
+
+    fn cancel_label(self) -> &'static str {
+        match self {
+            Self::Check => "取消检测",
+            Self::WebAssist => "取消网页查询",
+            _ => "取消本次登录",
+        }
+    }
+}
+
 enum LoginUpdate {
     Qr(String),
     Progress(String),
-    Health(login::LoginHealth),
+    Health {
+        health: login::LoginHealth,
+        stamp: Option<String>,
+    },
     Saved(login::LoginHealth),
     BrowserRows {
         search_id: u64,
@@ -1069,7 +1096,10 @@ struct Launcher {
     status_error: bool,
     playing: bool,
     overlay_draft: OverlaySettings,
+    overlay_reload_pending: Option<(OverlaySettings, [String; 5])>,
+    quick_sc_pending: Option<ScMode>,
     storage_pending: usize,
+    close_after_save: bool,
     events: Receiver<Event>,
     event_sender: Sender<Event>,
     store_sender: Sender<StoreAction>,
@@ -1097,7 +1127,7 @@ struct Launcher {
     verification_pending: bool,
     tool_feedback_kind: Option<file_dialog::ToolKind>,
     players_tools_open: bool,
-    players_path_dialog: Option<file_dialog::ToolKind>,
+    players_path_dialog: Option<(file_dialog::ToolKind, String)>,
     players_recovery_open: bool,
     tool_choices: Vec<(file_dialog::ToolKind, PathBuf)>,
     tool_setup_generation: u64,
@@ -1120,13 +1150,11 @@ struct Launcher {
     session_launch: BTreeMap<String, SessionLaunch>,
     recent_start: Option<(std::time::Instant, String)>,
     playback_draft: PlaybackPreferences,
-    mpv_args_text: String,
-    potplayer_args_text: String,
     login_generation: u64,
     login_cancel: Option<login::Cancellation>,
     login_capture: Arc<AtomicBool>,
     login_busy: bool,
-    login_active: Option<Platform>,
+    login_active: Option<(Platform, LoginAction)>,
     login_message: String,
     login_qr: Option<egui::TextureHandle>,
     login_image: Option<egui::ColorImage>,
@@ -1164,6 +1192,7 @@ struct Launcher {
     data_tab: data_page::DataTab,
     data_category: data_page::DataCategory,
     data_detail: bool,
+    reveal_data_detail: bool,
     data_platform_detail: bool,
     data_snapshot: Option<Arc<data_page::DataSnapshot>>,
     data_snapshot_revision: u64,
@@ -1192,6 +1221,7 @@ struct Launcher {
     badge_notes: BTreeMap<String, badges::BadgeNote>,
     badge_times: BTreeMap<String, u64>,
     badge_pending: BTreeSet<String>,
+    visible_badges: BTreeMap<String, Target>,
     /// Test seam: headless constructors keep this off so no platform request is
     /// ever made by a test; the native launcher turns it on.
     badge_networking: bool,
@@ -1295,6 +1325,8 @@ impl Launcher {
             status_error: false,
             playing: false,
             overlay_draft: snapshot.settings.overlay.clone(),
+            overlay_reload_pending: None,
+            quick_sc_pending: None,
             ai_model: snapshot.ai_config.clone().unwrap_or_default().model,
             ai_max_tokens: snapshot.ai_config.clone().unwrap_or_default().max_tokens,
             ai_key_input: String::new(),
@@ -1312,8 +1344,6 @@ impl Launcher {
             pin_keyword_text: snapshot.settings.overlay.behavior.pin_keywords.join("\n"),
             reserved_areas_text: reserved_areas_text(&snapshot.settings.overlay.reserved_areas),
             playback_draft: snapshot.settings.playback.clone(),
-            mpv_args_text: snapshot.settings.playback.mpv_extra_args.join("\n"),
-            potplayer_args_text: snapshot.settings.playback.potplayer_extra_args.join("\n"),
             sessions,
             session_events,
             session_effects: SessionEffects::default(),
@@ -1337,6 +1367,7 @@ impl Launcher {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             storage_pending: 0,
+            close_after_save: false,
             tool_feedback_kind: None,
             players_tools_open: false,
             players_path_dialog: None,
@@ -1356,6 +1387,7 @@ impl Launcher {
             data_tab: data_page::DataTab::default(),
             data_category: data_page::DataCategory::default(),
             data_detail: false,
+            reveal_data_detail: false,
             data_platform_detail: false,
             data_snapshot: None,
             data_snapshot_revision: 0,
@@ -1384,6 +1416,7 @@ impl Launcher {
             badge_notes: BTreeMap::new(),
             badge_times: BTreeMap::new(),
             badge_pending: BTreeSet::new(),
+            visible_badges: BTreeMap::new(),
             badge_networking: false,
             web_assist_pending: false,
             search_refresh_after_login: false,
@@ -1479,6 +1512,7 @@ impl Launcher {
         }
         self.page = page;
         self.cleanup_confirm = false;
+        self.reveal_data_detail = false;
         self.favorite_editor = None;
         self.format_help_open = false;
         self.ai_settings_open = false;
@@ -1545,7 +1579,14 @@ impl Launcher {
                     self.snapshot.settings.overlay.enabled && self.snapshot.settings.auto_start,
                 );
                 let overlay = if enabled {
-                    launch_overlay(&snapshot.target, snapshot.player, pid, &self.snapshot.root)
+                    let state = self.sessions.overlay_state_path(&snapshot.id, pid);
+                    launch_overlay(
+                        &snapshot.target,
+                        snapshot.player,
+                        pid,
+                        &self.snapshot.root,
+                        state.as_deref(),
+                    )
                 } else {
                     OverlayLaunch::Disabled
                 };
@@ -1713,7 +1754,9 @@ impl Launcher {
                             }
                             self.tool_feedback =
                                 Some((format!("{report}。正在保存真实程序路径…"), false));
-                            self.send_store(StoreAction::SavePlayerPath(tool, path, None));
+                            if !self.send_store(StoreAction::SavePlayerPath(tool, path, None)) {
+                                self.tool_feedback = Some((self.status.clone(), true));
+                            }
                         }
                         Err(error) => {
                             self.tool_feedback = Some((
@@ -1753,6 +1796,9 @@ impl Launcher {
                 }
                 Event::DataCleanup(result) => {
                     self.data_cleanup_pending = false;
+                    if result.is_err() {
+                        self.close_after_save = false;
+                    }
                     // Even a partial cleanup can change the files being previewed.
                     self.invalidate_data_snapshot();
                     self.data_log_preview = None;
@@ -1771,6 +1817,9 @@ impl Launcher {
                 }
                 Event::FavoritesExport(result) => {
                     self.favorites_export_pending = false;
+                    if result.is_err() {
+                        self.close_after_save = false;
+                    }
                     match result {
                         Ok((path, count)) => {
                             self.set_status(
@@ -1791,6 +1840,9 @@ impl Launcher {
                     resume_room,
                 } => {
                     self.storage_pending = self.storage_pending.saturating_sub(1);
+                    if message.is_err() {
+                        self.close_after_save = false;
+                    }
                     match &message {
                         Ok(text) if text.starts_with("播放器路径已保存") => {
                             if let Some((text, false)) = &mut self.tool_feedback {
@@ -1809,78 +1861,22 @@ impl Launcher {
                         _ => (),
                     }
 
-                    if self.overlay_draft == self.snapshot.settings.overlay
-                        && self.blocked_keyword_text
-                            == self
-                                .snapshot
-                                .settings
-                                .overlay
-                                .behavior
-                                .blocked_keywords
-                                .join("\n")
-                        && self.blocked_user_text
-                            == self
-                                .snapshot
-                                .settings
-                                .overlay
-                                .behavior
-                                .blocked_users
-                                .join("\n")
-                        && self.highlight_keyword_text
-                            == self
-                                .snapshot
-                                .settings
-                                .overlay
-                                .behavior
-                                .highlight_keywords
-                                .join("\n")
-                        && self.pin_keyword_text
-                            == self
-                                .snapshot
-                                .settings
-                                .overlay
-                                .behavior
-                                .pin_keywords
-                                .join("\n")
-                        && self.reserved_areas_text
-                            == reserved_areas_text(&self.snapshot.settings.overlay.reserved_areas)
-                    {
-                        self.overlay_draft = snapshot.settings.overlay.clone();
-                        self.blocked_keyword_text = snapshot
-                            .settings
-                            .overlay
-                            .behavior
-                            .blocked_keywords
-                            .join("\n");
-                        self.blocked_user_text =
-                            snapshot.settings.overlay.behavior.blocked_users.join("\n");
-                        self.highlight_keyword_text = snapshot
-                            .settings
-                            .overlay
-                            .behavior
-                            .highlight_keywords
-                            .join("\n");
-                        self.pin_keyword_text =
-                            snapshot.settings.overlay.behavior.pin_keywords.join("\n");
-                        self.reserved_areas_text =
-                            reserved_areas_text(&snapshot.settings.overlay.reserved_areas);
-                    }
-                    if self.playback_draft == self.snapshot.settings.playback
-                        && self.mpv_args_text
-                            == self.snapshot.settings.playback.mpv_extra_args.join("\n")
-                        && self.potplayer_args_text
-                            == self
-                                .snapshot
-                                .settings
-                                .playback
-                                .potplayer_extra_args
-                                .join("\n")
-                    {
+                    self.sync_overlay_draft(&snapshot.settings.overlay, message.is_ok());
+                    // All playback controls save immediately. Keep later edits
+                    // visible until the last acknowledgement, then reconcile
+                    // failures and changes picked up from another launcher.
+                    if self.storage_pending == 0 {
                         self.playback_draft = snapshot.settings.playback.clone();
-                        self.mpv_args_text = snapshot.settings.playback.mpv_extra_args.join("\n");
-                        self.potplayer_args_text =
-                            snapshot.settings.playback.potplayer_extra_args.join("\n");
+                        if !self.shot_mode {
+                            self.dark = snapshot.settings.dark_mode;
+                        }
+                        // Only reconcile the quick control if the user hasn't
+                        // subsequently edited it in the overlay settings page.
+                        if self.quick_sc_pending.take() == Some(self.overlay_draft.sc_mode) {
+                            self.overlay_draft.sc_mode = snapshot.settings.overlay.sc_mode;
+                        }
                     }
+                    self.sync_saved_tool_paths(&snapshot.settings);
                     for platform in Platform::ALL {
                         if self.snapshot.credentials.imported_for(platform)
                             != snapshot.credentials.imported_for(platform)
@@ -2356,7 +2352,22 @@ impl Launcher {
                             self.health_attempts.insert(platform, health.checked_at);
                             self.send_store(StoreAction::Refresh);
                         }
-                        LoginUpdate::Health(health) => {
+                        LoginUpdate::Health { health, stamp } => {
+                            if stamp != credential_stamp(&self.snapshot.root, platform) {
+                                // Discard the following Done as well. Its text reports
+                                // the previous account's result, even after logout.
+                                self.cancel_login();
+                                self.login_health.remove(&platform);
+                                self.health_attempts.remove(&platform);
+                                self.login_message = format!(
+                                    "{} 的凭据已更换或移除，已丢弃旧检查结果。",
+                                    platform.label()
+                                );
+                                self.set_status(self.login_message.clone(), false);
+                                self.send_store(StoreAction::Refresh);
+                                continue;
+                            }
+                            let health = health.carry_verified(self.login_health.get(&platform));
                             self.login_message =
                                 format!("{}：{}", platform.label(), health.label());
                             self.health_attempts.insert(platform, health.checked_at);
@@ -2415,11 +2426,13 @@ impl Launcher {
                     // this request was in flight; its answer describes the old login
                     // and must never revive an outdated status.
                     let current_stamp = credential_stamp(&self.snapshot.root, platform);
-                    let credentials_changed = stamp.is_some() && stamp != current_stamp;
+                    let credentials_changed = stamp != current_stamp;
                     let credentials_removed =
                         stamp.is_some() && !self.snapshot.credentials.imported_for(platform);
                     if credentials_changed || credentials_removed {
                         self.login_health.remove(&platform);
+                        self.health_attempts.remove(&platform);
+                        self.send_store(StoreAction::Refresh);
                         if !self.login_busy && !cancelled {
                             self.login_message = format!(
                                 "{} 的凭据已更换或移除，已丢弃旧检查结果。",
@@ -2479,7 +2492,10 @@ impl Launcher {
                 self.set_status("该平台的退出操作正在进行。", false);
                 return false;
             }
-            if self.login_active == Some(*platform) {
+            if self
+                .login_active
+                .is_some_and(|(active, _)| active == *platform)
+            {
                 self.cancel_login();
             }
             Some(*platform)
@@ -3641,6 +3657,7 @@ fn launch_overlay(
     player: Player,
     player_pid: u32,
     data_root: &Path,
+    mpv_state: Option<&Path>,
 ) -> OverlayLaunch {
     if !cfg!(windows) {
         return OverlayLaunch::UnsupportedSystem;
@@ -3656,18 +3673,36 @@ fn launch_overlay(
         Ok(executable) => executable,
         Err(error) => return OverlayLaunch::Failed(format!("无法定位当前程序：{error}")),
     };
-    spawn_overlay_child(&executable, &arguments, player)
+    spawn_overlay_child(&executable, &arguments, player, mpv_state)
+}
+
+/// Attach this mpv session's state to the overlay child without publishing
+/// its path in CLI arguments, logs or serialized playback outcomes.
+pub fn configure_overlay_mpv_state(
+    command: &mut std::process::Command,
+    player: Player,
+    state: Option<&Path>,
+) {
+    // Never inherit a different player's session from the parent environment.
+    command.env_remove(crate::overlay::ENV_MPV_STATE);
+    if player == Player::Mpv
+        && let Some(path) = state.filter(|path| path.is_absolute())
+    {
+        command.env(crate::overlay::ENV_MPV_STATE, path);
+    }
 }
 
 #[cfg(windows)]
 fn spawn_overlay_child(
     executable: &Path,
     arguments: &[OsString],
-    _player: Player,
+    player: Player,
+    mpv_state: Option<&Path>,
 ) -> OverlayLaunch {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut command = Command::new(executable);
+    configure_overlay_mpv_state(&mut command, player, mpv_state);
     command
         .args(arguments)
         .stdin(Stdio::null())
@@ -3687,6 +3722,7 @@ fn spawn_overlay_child(
     _executable: &Path,
     _arguments: &[OsString],
     _player: Player,
+    _mpv_state: Option<&Path>,
 ) -> OverlayLaunch {
     OverlayLaunch::UnsupportedSystem
 }
@@ -3773,14 +3809,18 @@ fn spawn_store_worker(
                 StoreAction::SaveEnhancement(value) => store.save_enhancement(value)
                     .map(|_| "mpv 画质增强已保存。".to_owned())
                     .map_err(|error| format!("保存画质增强失败：{error:#}")),
-                StoreAction::SavePlayback(settings) => store
-                    .save_playback_preferences(settings)
+                StoreAction::SavePlayback(change) => store
+                    .save_playback_change(change)
                     .map(|()| "播放设置已保存，将用于新会话。".to_owned())
                     .map_err(|error| format!("播放设置保存失败：{error:#}")),
                 StoreAction::SaveOverlay(settings) => store
-                    .save_overlay_settings(settings)
-                    .map(|_| "弹幕设置已保存，将用于新启动的覆盖层。".to_owned())
+                    .save_overlay_draft(settings)
+                    .map(|_| "弹幕设置已保存。".to_owned())
                     .map_err(|error| format!("弹幕设置保存失败；仍使用已保存配置：{error:#}")),
+                StoreAction::ReloadOverlay => store
+                    .reload()
+                    .map(|_| "已重新读取弹幕与 SC 设置。".to_owned())
+                    .map_err(|error| format!("弹幕设置读取失败，已保留当前编辑。{error:#}")),
                 StoreAction::Import(path, kind) => read_import(&path)
                     .and_then(|json| match kind {
                         ImportKind::FavoritesOrExport => store.import_json(&json),
@@ -4632,6 +4672,31 @@ mod tests {
     }
 
     #[test]
+    fn overlay_state_environment_is_scoped_to_its_mpv_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::overlay::ENV_MPV_STATE;
+        let id = "1234567890abcdef1234567890abcdef";
+        let state = dir.path().join(id).join(format!("session-{id}.state.txt"));
+        for (player, candidate, expected) in [
+            (Player::Mpv, Some(state.as_path()), Some(state.as_os_str())),
+            (Player::Mpv, None, None),
+            (Player::Mpv, Some(Path::new("relative.state.txt")), None),
+            (Player::PotPlayer, Some(state.as_path()), None),
+        ] {
+            let mut command = std::process::Command::new("synthetic-overlay");
+            command.env(key, "stale");
+            configure_overlay_mpv_state(&mut command, player, candidate);
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn overlay_command_plan_is_platform_scoped_and_requires_a_player_pid() {
         let bili = Target::new(Platform::Bili, "123").unwrap();
         assert_eq!(
@@ -4935,6 +5000,80 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_check_preserves_last_verified_time_on_network_failure() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        let platform = Platform::Bili;
+        app.login_health.insert(
+            platform,
+            login::LoginHealth {
+                platform,
+                state: login::HealthState::Valid,
+                reason: "合成有效".into(),
+                checked_at: 1000,
+                verified_at: 1000,
+            },
+        );
+        app.event_sender
+            .send(Event::Login {
+                id: app.login_generation,
+                platform,
+                update: LoginUpdate::Health {
+                    health: login::LoginHealth {
+                        platform,
+                        state: login::HealthState::NetworkUnknown,
+                        reason: "合成网络失败".into(),
+                        checked_at: 2000,
+                        verified_at: 0,
+                    },
+                    stamp: None,
+                },
+            })
+            .unwrap();
+        app.poll_events();
+        let health = &app.login_health[&platform];
+        assert_eq!(health.state, login::HealthState::NetworkUnknown);
+        assert_eq!(health.verified_at, 1000);
+    }
+
+    #[test]
+    fn replacing_credentials_suppresses_manual_status_and_completion() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        let platform = Platform::Bili;
+        app.login_busy = true;
+        app.login_active = Some((platform, LoginAction::Check));
+        app.health_attempts.insert(platform, health_now());
+        for update in [
+            LoginUpdate::Health {
+                stamp: Some("synthetic-old".into()),
+                health: login::LoginHealth {
+                    platform,
+                    state: login::HealthState::Valid,
+                    reason: "合成旧结果".into(),
+                    checked_at: 2000,
+                    verified_at: 2000,
+                },
+            },
+            LoginUpdate::Done {
+                message: "旧账号有效".into(),
+                error: false,
+            },
+        ] {
+            app.event_sender
+                .send(Event::Login {
+                    id: app.login_generation,
+                    platform,
+                    update,
+                })
+                .unwrap();
+        }
+        app.poll_events();
+        assert!(!app.login_busy);
+        assert!(!app.login_health.contains_key(&platform));
+        assert!(!app.health_attempts.contains_key(&platform));
+        assert!(app.login_message.contains("已丢弃旧检查结果"));
+    }
+
+    #[test]
     fn a_health_result_for_replaced_credentials_is_discarded() {
         let (mut app, _directory) = synthetic_context_launcher();
         app.login_health.insert(
@@ -4962,6 +5101,7 @@ mod tests {
             })
             .unwrap();
         app.poll_events();
+        assert!(!app.health_attempts.contains_key(&Platform::Bili));
         assert!(
             app.login_health.is_empty(),
             "a result describing an older credential must not revive a status"
@@ -5238,6 +5378,21 @@ mod tests {
         app.poll_events();
         assert!(!app.searching);
         assert_eq!(app.search_results, before);
+    }
+
+    #[test]
+    fn web_assist_during_logout_does_not_cancel_a_running_lookup() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        app.account_exit_pending.insert(Platform::Douyin);
+        app.search_all = true;
+        app.search_input = "合成查询".into();
+        app.searching = true;
+        app.search_caption = "正在搜索".into();
+        let generation = app.search_generation;
+        app.start_douyin_web_assist(&egui::Context::default());
+        assert_eq!(generation, app.search_generation);
+        assert_eq!(app.search_caption, "正在搜索");
+        assert!(app.searching && !app.web_assist_pending && !app.login_busy);
     }
 
     #[test]

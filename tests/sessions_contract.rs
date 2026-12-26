@@ -24,6 +24,7 @@ enum Mode {
     StaleAfterCancel,
     DelayedStop,
     StartedOnly,
+    DetachOnStop,
 }
 struct SyntheticLauncher {
     mode: Mode,
@@ -77,6 +78,11 @@ impl SessionLauncher for SyntheticLauncher {
         let control = control.clone();
         let mode = self.mode;
         thread::spawn(move || {
+            if matches!(mode, Mode::DetachOnStop) {
+                observer(PlaybackEvent::Detached {
+                    player_pid: player_pid + 1,
+                });
+            }
             if matches!(mode, Mode::RelayFails) {
                 thread::sleep(Duration::from_millis(10));
                 observer(PlaybackEvent::RelayExited { exit_code: Some(7) });
@@ -97,6 +103,11 @@ impl SessionLauncher for SyntheticLauncher {
                 thread::sleep(Duration::from_millis(150));
             }
             control.finish();
+            if matches!(mode, Mode::DetachOnStop) {
+                observer(PlaybackEvent::Detached { player_pid });
+                observer(PlaybackEvent::RelayExited { exit_code: Some(0) });
+                return;
+            }
             observer(PlaybackEvent::Stopped);
         });
         Ok(LaunchOutcome {
@@ -141,6 +152,28 @@ fn started_player_can_be_stopped_and_a_relay_tag_does_not_confirm_playback() {
     assert_eq!(manager.snapshot(&id).unwrap().player_pid, Some(1000));
     manager.stop(&id).unwrap();
     wait(&manager, &id, SessionPhase::Stopped);
+}
+
+#[test]
+fn resync_does_not_reopen_a_player_that_changed_media_before_stop() {
+    let manager = manager(Mode::DetachOnStop);
+    let id = manager
+        .start(target(), Player::Mpv, settings(), None)
+        .unwrap();
+    wait(&manager, &id, SessionPhase::Playing);
+    manager.resync(&id).unwrap();
+    wait(&manager, &id, SessionPhase::Detached);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while manager.clear_finished() == 0 {
+        assert!(Instant::now() < deadline, "pending resync must finish");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        manager.snapshots().is_empty(),
+        "a detached session must not be reopened"
+    );
+    assert!(!SessionPhase::Detached.can_stop() && !SessionPhase::Detached.can_cancel());
+    assert!(manager.overlay_state_path(&id, 1000).is_none());
 }
 
 #[test]

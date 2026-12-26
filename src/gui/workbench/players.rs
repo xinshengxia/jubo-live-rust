@@ -8,6 +8,91 @@ use crate::gui::{
 use eframe::egui::Pos2;
 
 impl Launcher {
+    // Another launcher can save a path while this one is open. Update only
+    // unchanged fields; keep choices being verified or waiting for a retry.
+    pub(in crate::gui) fn sync_saved_tool_paths(&mut self, settings: &Settings) {
+        let old = &self.snapshot.settings;
+        for (kind, field, previous, next) in [
+            (ToolKind::Mpv, &mut self.mpv_path, &old.mpv, &settings.mpv),
+            (
+                ToolKind::PotPlayer,
+                &mut self.potplayer_path,
+                &old.potplayer,
+                &settings.potplayer,
+            ),
+            (
+                ToolKind::YtDlp,
+                &mut self.ytdlp_path,
+                &old.yt_dlp,
+                &settings.yt_dlp,
+            ),
+        ] {
+            if previous != next
+                && *field == path_text(previous)
+                && !(self.tool_setup_busy && self.tool_feedback_kind == Some(kind))
+            {
+                *field = path_text(next);
+                if self.tool_feedback_kind == Some(kind) {
+                    self.tool_feedback = None;
+                    self.tool_feedback_kind = None;
+                }
+            }
+        }
+    }
+
+    fn change_playback(&mut self, change: PlaybackChange) {
+        if self.send_store(StoreAction::SavePlayback(change)) {
+            change.apply(&mut self.playback_draft);
+        }
+    }
+
+    pub(super) fn launch_buffer_mode(&self) -> BufferMode {
+        self.launch_buffer
+            .unwrap_or(self.playback_draft.buffer_mode)
+    }
+
+    fn change_enhancement(&mut self, value: Enhancement) {
+        if value != self.playback_draft.enhancement
+            && self.send_store(StoreAction::SaveEnhancement(value))
+        {
+            self.playback_draft.enhancement = value;
+        }
+    }
+
+    pub(super) fn enhancement_dropdown(&mut self, ui: &mut Ui, rect: Rect, id: &str, pal: &Pal) {
+        let mut selected = if self.launch_economical {
+            3
+        } else {
+            match self.playback_draft.enhancement {
+                Enhancement::Off => 0,
+                Enhancement::Light => 1,
+                Enhancement::High => 2,
+            }
+        };
+        if dropdown(
+            ui,
+            rect,
+            id,
+            &mut selected,
+            &["无", "轻度", "高质量", "多开省资源"],
+            pal,
+        )
+        .changed()
+        {
+            self.launch_economical = selected == 3;
+            if self.launch_economical {
+                self.set_status(
+                    "已启用 mpv 多开省资源，缩放画质会降低。仅本次运行有效。",
+                    false,
+                );
+            } else {
+                self.change_enhancement(
+                    [Enhancement::Off, Enhancement::Light, Enhancement::High][selected],
+                );
+            }
+        }
+    }
+
     fn tool_value(&self, tool: ToolKind) -> String {
         match tool {
             ToolKind::Mpv => self.mpv_path.clone(),
@@ -22,6 +107,17 @@ impl Launcher {
             ToolKind::YtDlp => self.ytdlp_path = value,
         }
     }
+    fn edit_tool_path(&mut self, tool: ToolKind) {
+        self.players_path_dialog = Some((tool, self.tool_value(tool)));
+    }
+
+    pub(super) fn cancel_tool_setup(&mut self) {
+        if self.tool_setup_busy {
+            self.tool_cancel.store(true, Ordering::Release);
+            self.tool_feedback = Some(("正在取消，原有配置保持不变…".into(), false));
+        }
+    }
+
     pub(super) fn start_tool_setup(
         &mut self,
         tool: ToolKind,
@@ -90,6 +186,10 @@ impl Launcher {
     }
 
     pub(super) fn discover_tool(&mut self, tool: ToolKind, context: &egui::Context) {
+        if self.tool_setup_busy || self.storage_pending > 0 {
+            self.set_status("请在当前检测或保存结束后重新查找。", false);
+            return;
+        }
         let current = self.tool_value(tool);
         self.tool_feedback_kind = Some(tool);
         if !current.trim().is_empty() && PathBuf::from(current.trim_matches('"')).is_file() {
@@ -165,8 +265,17 @@ impl Launcher {
                 pos2(rect.right() - 84.0, rect.top() + 10.0),
                 vec2(68.0, 30.0),
             );
-            if button(ui, cancel, "取消", Btn::Secondary, pal, true).clicked() {
-                self.tool_cancel.store(true, Ordering::Release);
+            if button(
+                ui,
+                cancel,
+                "取消",
+                Btn::Secondary,
+                pal,
+                !self.tool_cancel.load(Ordering::Acquire),
+            )
+            .clicked()
+            {
+                self.cancel_tool_setup();
             }
             let bytes = self.tool_progress.load(Ordering::Acquire);
             if bytes > 0 {
@@ -341,7 +450,7 @@ impl Launcher {
             )
             .clicked()
             {
-                self.players_path_dialog = Some(tool);
+                self.edit_tool_path(tool);
             }
             if button(
                 ui,
@@ -357,7 +466,7 @@ impl Launcher {
                 },
                 Btn::Subtle,
                 pal,
-                true,
+                tool == ToolKind::PotPlayer || enabled,
             )
             .clicked()
             {
@@ -380,10 +489,10 @@ impl Launcher {
                 Align2::LEFT_CENTER,
             );
             let style = match self.player_edit {
-                Player::Mpv => &mut self.playback_draft.custom_mpv_style,
-                Player::PotPlayer => &mut self.playback_draft.custom_potplayer_style,
+                Player::Mpv => self.playback_draft.custom_mpv_style,
+                Player::PotPlayer => self.playback_draft.custom_potplayer_style,
             };
-            let mut index = usize::from(*style);
+            let mut index = usize::from(style);
             let custom = if self.player_edit == Player::Mpv {
                 "ModernZ ＋ 缩略图"
             } else {
@@ -411,8 +520,7 @@ impl Launcher {
             )
             .changed()
             {
-                *style = index == 1;
-                self.send_store(StoreAction::SavePlayback(self.playback_draft.clone()));
+                self.change_playback(PlaybackChange::Appearance(self.player_edit, index == 1));
             }
             let hint = if index == 1 && self.player_edit == Player::PotPlayer {
                 "首次生成需要 64 位 Python 3.10+ 和联网安装依赖"
@@ -564,7 +672,7 @@ impl Launcher {
                 let manual =
                     Rect::from_min_size(tools_card.min + vec2(pad, 174.0), vec2(90.0, 22.0));
                 if button(ui, manual, "手动填写路径", Btn::Subtle, pal, enabled).clicked() {
-                    self.players_path_dialog = Some(ToolKind::YtDlp);
+                    self.edit_tool_path(ToolKind::YtDlp);
                 }
                 text_in(
                     ui.painter(),
@@ -602,12 +710,11 @@ impl Launcher {
                     prefs.min + vec2(pad + 100.0, 14.0),
                     vec2(inner - 100.0, 26.0),
                 ),
-                "用于下一次播放",
+                "下次播放 · 跟紧直播、多开省资源仅本次运行有效",
                 font(11.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
             );
-            let old = self.playback_draft.clone();
             let cell = (inner - 16.0 * (columns as f32 - 1.0)) / columns as f32;
             for (index, label) in ["画质", "mpv 缓冲", "弹幕", "mpv 画质增强"]
                 .iter()
@@ -634,25 +741,14 @@ impl Launcher {
                             Quality::High => 1,
                             Quality::Low => 2,
                         };
-                        if dropdown(
-                            ui,
-                            rect,
-                            "players-quality",
-                            &mut value,
-                            &["原画优先", "高画质", "流畅"],
-                            pal,
-                        )
-                        .changed()
+                        if dropdown(ui, rect, "players-quality", &mut value, &QUALITY_ITEMS, pal)
+                            .changed()
                         {
                             self.quality = [Quality::Best, Quality::High, Quality::Low][value];
                         }
                     }
                     1 => {
-                        let mut value = if self.launch_buffer == Some(BufferMode::FollowLive) {
-                            BufferMode::FollowLive.index()
-                        } else {
-                            self.playback_draft.buffer_mode.index()
-                        };
+                        let mut value = self.launch_buffer_mode().index();
                         if dropdown(
                             ui,
                             rect,
@@ -669,51 +765,23 @@ impl Launcher {
                             if BufferMode::ALL[value] == BufferMode::FollowLive {
                                 self.launch_buffer = Some(BufferMode::FollowLive);
                             } else {
-                                self.playback_draft.buffer_mode = BufferMode::ALL[value];
+                                self.change_playback(PlaybackChange::Buffer(
+                                    BufferMode::ALL[value],
+                                ));
                                 self.launch_buffer = None;
                             }
                         }
                     }
                     2 => {
                         let mut value = self.launch_danmaku.min(2) as usize;
-                        if dropdown(
-                            ui,
-                            rect,
-                            "players-danmaku",
-                            &mut value,
-                            &["跟随设置", "开启", "关闭"],
-                            pal,
-                        )
-                        .changed()
+                        if dropdown(ui, rect, "players-danmaku", &mut value, &DANMAKU_ITEMS, pal)
+                            .changed()
                         {
                             self.launch_danmaku = value as u8;
                         }
                     }
-                    _ => {
-                        let mut value = match self.playback_draft.enhancement {
-                            Enhancement::Off => 0,
-                            Enhancement::Light => 1,
-                            Enhancement::High => 2,
-                        };
-                        if dropdown(
-                            ui,
-                            rect,
-                            "players-enhance",
-                            &mut value,
-                            &["无", "轻度", "高质量"],
-                            pal,
-                        )
-                        .changed()
-                        {
-                            self.launch_economical = false;
-                            self.playback_draft.enhancement =
-                                [Enhancement::Off, Enhancement::Light, Enhancement::High][value];
-                        }
-                    }
+                    _ => self.enhancement_dropdown(ui, rect, "players-enhance", pal),
                 }
-            }
-            if old != self.playback_draft {
-                self.send_store(StoreAction::SavePlayback(self.playback_draft.clone()));
             }
             y += prefs.height() + 16.0;
 
@@ -757,23 +825,28 @@ impl Launcher {
                 self.players_recovery_open = !self.players_recovery_open;
             }
             if self.players_recovery_open {
-                let old = self.playback_draft.clone();
                 let mut body = child(
                     ui,
                     Rect::from_min_size(advanced.min + vec2(pad, 54.0), vec2(inner, 152.0)),
                 );
-                body.checkbox(
-                    &mut self.playback_draft.wait_for_live,
-                    "未开播时等待，重新开播后继续尝试",
-                );
-                body.checkbox(
-                    &mut self.playback_draft.monitor_room_state,
-                    "显示直播间状态变化",
-                );
-                body.checkbox(
-                    &mut self.playback_draft.relay_bili,
-                    "为 B站 FLV 启用断流恢复",
-                );
+                let mut wait = self.playback_draft.wait_for_live;
+                let mut monitor = self.playback_draft.monitor_room_state;
+                let mut relay = self.playback_draft.relay_bili;
+                if body
+                    .checkbox(&mut wait, "未开播时等待，重新开播后继续尝试")
+                    .changed()
+                {
+                    self.change_playback(PlaybackChange::WaitForLive(wait));
+                }
+                if body.checkbox(&mut monitor, "显示直播间状态变化").changed() {
+                    self.change_playback(PlaybackChange::MonitorRoomState(monitor));
+                }
+                if body
+                    .checkbox(&mut relay, "为 B站 FLV 启用断流恢复")
+                    .changed()
+                {
+                    self.change_playback(PlaybackChange::RelayBili(relay));
+                }
                 body.checkbox(&mut self.launch_pot_resume,
                     "PotPlayer 无人值守断流恢复（仅本次运行新开的直播）")
                     .on_hover_text("复流后仍停在时移末端并且没有近期输入，尝试重新打开当前直播。可能跳过部分内容。回看或需要保持暂停时请关闭。");
@@ -786,15 +859,19 @@ impl Launcher {
                 body.add(
                     egui::TextEdit::singleline(&mut self.browser_path).desired_width(f32::INFINITY),
                 );
-                if old != self.playback_draft {
-                    self.send_store(StoreAction::SavePlayback(self.playback_draft.clone()));
-                }
             }
             y += advanced.height() + 8.0;
 
-            if !self.tool_setup_busy {
-                let dropped = context.input(|i| i.raw.dropped_files.clone());
-                if !dropped.is_empty() {
+            let dropped = context.input(|i| i.raw.dropped_files.clone());
+            if !dropped.is_empty() {
+                if self.tool_setup_busy
+                    || self.storage_pending > 0
+                    || self.players_path_dialog.is_some()
+                    || self.tool_download_confirm
+                    || !self.tool_choices.is_empty()
+                {
+                    self.set_status("本次拖入未生效，请先完成当前操作后再拖入程序。", false);
+                } else {
                     let position = context.input(|i| i.pointer.latest_pos());
                     let target = position.and_then(|p| {
                         if player_card.contains(p) {
@@ -844,9 +921,11 @@ impl Launcher {
     }
 
     fn setup_dialogs(&mut self, context: &egui::Context, pal: &Pal) {
-        if let Some(tool) = self.players_path_dialog {
+        let enabled = !self.tool_setup_busy && self.storage_pending == 0;
+        if let Some((tool, mut value)) = self.players_path_dialog.take() {
             let mut open = true;
-            let mut close = false;
+            let mut close = context.input(|input| input.key_pressed(egui::Key::Escape));
+            let mut submit = false;
             egui::Window::new(format!("填写 {} 程序位置", tool.label()))
                 .id(Id::new("tool-path-dialog"))
                 .open(&mut open)
@@ -857,33 +936,32 @@ impl Launcher {
                     ui.add_space(6.0);
                     ui.label("可粘贴程序或 .lnk 快捷方式的完整路径。");
                     ui.add_space(10.0);
-                    let mut value = self.tool_value(tool);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::TextEdit::singleline(&mut value),
-                        )
-                        .changed()
-                    {
-                        self.set_tool_value(tool, value);
-                    }
+                    let field = ui.add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::TextEdit::singleline(&mut value)
+                            .id(Id::new(("manual-tool-path", tool.label())))
+                            .return_key(None),
+                    );
+                    let can_submit = enabled && !value.trim().is_empty();
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.tool_setup_busy, egui::Button::new("检测并保存"))
+                        submit = ui
+                            .add_enabled(can_submit, egui::Button::new("检测并保存"))
                             .clicked()
-                        {
-                            self.start_tool_setup(tool, false, context);
-                            close = true;
-                        }
+                            || (can_submit && field.has_focus() && ui.input(fresh_enter));
                         if ui.button("取消").clicked() {
                             close = true;
                         }
                     });
                     ui.add_space(6.0);
                 });
-            if !open || close {
-                self.players_path_dialog = None;
+            if open && !close {
+                if submit {
+                    self.set_tool_value(tool, value);
+                    self.start_tool_setup(tool, false, context);
+                } else {
+                    self.players_path_dialog = Some((tool, value));
+                }
             }
         }
         if self.tool_download_confirm {
@@ -898,11 +976,11 @@ impl Launcher {
                 ui.colored_label(pal.text_secondary, "如果已经安装，返回选择已有程序即可。");
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if ui.button("开始官方下载").clicked() { self.players_tools_open = true; self.start_tool_setup(ToolKind::YtDlp, true, context); close = true; }
+                    if ui.add_enabled(enabled, egui::Button::new("开始官方下载")).clicked() { self.players_tools_open = true; self.start_tool_setup(ToolKind::YtDlp, true, context); close = true; }
                     if ui.button("取消").clicked() { close = true; }
                 });
             });
-            if !open || close {
+            if !open || close || context.input(|input| input.key_pressed(egui::Key::Escape)) {
                 self.tool_download_confirm = false;
             }
         }
@@ -917,14 +995,17 @@ impl Launcher {
                     ui.label("找到多个位置，请选择要使用的程序。");
                     ui.add_space(10.0);
                     for (tool, path) in self.tool_choices.clone() {
-                        if ui.button(path.display().to_string()).clicked() {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new(path.display().to_string()))
+                            .clicked()
+                        {
                             self.tool_choices.clear();
                             self.set_tool_value(tool, path.display().to_string());
                             self.start_tool_setup(tool, false, context);
                         }
                     }
                 });
-            if !open {
+            if !open || context.input(|input| input.key_pressed(egui::Key::Escape)) {
                 self.tool_choices.clear();
             }
         }
@@ -996,4 +1077,174 @@ fn setup_file_summary(
     } else {
         value
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launcher() -> (Launcher, tempfile::TempDir, egui::Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("store")).unwrap());
+        app.show_page(Page::Players);
+        app.mpv_path = "synthetic-original".into();
+        (app, dir, ctx)
+    }
+
+    fn input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into())),
+            time: Some(time),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn favorites_and_player_controls_show_the_effective_next_launch_without_saving_overrides() {
+        let (mut app, _dir, ctx) = launcher();
+        let saved = app.snapshot.settings.playback.clone();
+        app.launch_buffer = Some(BufferMode::Stable);
+        app.launch_economical = true;
+        app.quality = Quality::High;
+        app.launch_danmaku = 2;
+        for (step, page) in [Page::Favorites, Page::Players, Page::Favorites]
+            .into_iter()
+            .enumerate()
+        {
+            app.show_page(page);
+            let mut raw = input(step as f64, vec![]);
+            raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1240.0, 980.0)));
+            let output = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+            for value in ["高画质", BufferMode::Stable.label(), "关闭", "多开省资源"] {
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                        if text.galley.text() == value && shape.clip_rect.is_positive())
+                    }),
+                    "missing {value} on {page:?}"
+                );
+            }
+            let next = app.launch_settings().playback;
+            assert_eq!(next.buffer_mode, BufferMode::Stable);
+            assert!(next.economical_render);
+            assert!(!app.launch_settings().overlay.enabled);
+            assert_eq!(app.storage_pending, 0);
+            assert_eq!(app.playback_draft, saved);
+            assert_eq!(app.snapshot.settings.playback, saved);
+        }
+    }
+
+    #[test]
+    fn playback_edits_preserve_another_windows_flags_and_advanced_arguments() {
+        let (mut app, dir, _ctx) = launcher();
+        let root = dir.path().join("store");
+        let mut another = Store::open(root.clone()).unwrap();
+        let mut expected = another.settings().playback.clone();
+        expected.custom_potplayer_style = true;
+        expected.monitor_room_state = false;
+        expected.mpv_extra_args = vec!["--volume=50".into()];
+        another.save_playback_preferences(expected.clone()).unwrap();
+
+        app.change_playback(PlaybackChange::Appearance(Player::Mpv, true));
+        app.change_playback(PlaybackChange::Buffer(BufferMode::Stable));
+        app.change_enhancement(Enhancement::High);
+        app.change_playback(PlaybackChange::WaitForLive(false));
+        app.change_playback(PlaybackChange::RelayBili(false));
+        expected.custom_mpv_style = true;
+        expected.buffer_mode = BufferMode::Stable;
+        expected.enhancement = Enhancement::High;
+        expected.wait_for_live = false;
+        expected.relay_bili = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.storage_pending > 0 && std::time::Instant::now() < deadline {
+            app.poll_events();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.storage_pending, 0);
+        assert_eq!(Store::open(root).unwrap().settings().playback, expected);
+        assert_eq!(app.playback_draft, expected);
+        assert_eq!(app.launch_settings().playback, expected);
+    }
+
+    #[test]
+    fn disconnected_playback_editor_keeps_the_committed_launch_settings() {
+        let (mut app, _dir, _ctx) = launcher();
+        let before = app.launch_settings().playback;
+        app.store_sender = mpsc::channel().0;
+        app.change_playback(PlaybackChange::Buffer(BufferMode::Stable));
+        app.change_enhancement(Enhancement::High);
+        assert!(app.status_error);
+        assert_eq!(app.storage_pending, 0);
+        assert_eq!(app.playback_draft, before);
+        assert_eq!(app.launch_settings().playback, before);
+    }
+
+    #[test]
+    fn manual_path_changes_stay_in_the_dialog_until_submitted() {
+        let (mut app, _dir, ctx) = launcher();
+        app.edit_tool_path(ToolKind::Mpv);
+        let _ = ctx.run_ui(input(0.0, vec![]), |ui| app.render(ui.ctx()));
+        let _ = ctx.run_ui(input(0.05, vec![]), |ui| app.render(ui.ctx()));
+        let field = Id::new(("manual-tool-path", ToolKind::Mpv.label()));
+        ctx.read_response(field).unwrap().request_focus();
+        let _ = ctx.run_ui(input(0.1, vec![egui::Event::Paste("draft".into())]), |ui| {
+            app.render(ui.ctx())
+        });
+        assert!(
+            app.players_path_dialog
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("draft")
+        );
+        assert_eq!(app.mpv_path, "synthetic-original");
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let _ = ctx.run_ui(input(0.2, vec![escape]), |ui| app.render(ui.ctx()));
+        assert!(app.players_path_dialog.is_none());
+        assert_eq!(app.mpv_path, "synthetic-original");
+        assert!(!app.tool_setup_busy && app.storage_pending == 0);
+    }
+
+    #[test]
+    fn a_drop_during_save_leaves_the_previous_tool_choice_untouched() {
+        let (mut app, dir, ctx) = launcher();
+        app.storage_pending = 1;
+        let mut raw = input(0.0, vec![egui::Event::PointerMoved(pos2(340.0, 180.0))]);
+        raw.dropped_files.push(egui::DroppedFile {
+            path: Some(dir.path().join("missing-mpv.exe")),
+            ..Default::default()
+        });
+        let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        assert_eq!(app.mpv_path, "synthetic-original");
+        assert!(!app.tool_setup_busy && app.status.contains("拖入未生效"));
+    }
+
+    #[test]
+    fn verified_tool_cannot_stay_in_saving_state_when_store_is_disconnected() {
+        let (mut app, dir, _ctx) = launcher();
+        app.store_sender = mpsc::channel().0;
+        app.tool_setup_busy = true;
+        app.event_sender
+            .send(Event::ToolSetup {
+                id: app.tool_setup_generation,
+                tool: ToolKind::Mpv,
+                original: app.mpv_path.clone(),
+                result: Ok((dir.path().join("mock-tool.exe"), "合成检测".into())),
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(!app.tool_setup_busy && app.storage_pending == 0);
+        assert!(
+            matches!(&app.tool_feedback, Some((message, true)) if message.contains("工作线程已退出"))
+        );
+        assert!(app.snapshot.settings.mpv.is_none());
+    }
 }

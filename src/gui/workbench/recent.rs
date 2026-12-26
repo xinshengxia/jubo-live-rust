@@ -273,20 +273,20 @@ impl Launcher {
                     ),
                 );
                 focus_outline(ui, &response, ROW_RADIUS, pal);
-                if response.clicked() {
+                if clicked_in_place(&response) {
                     select = Some(index);
-                }
-                if response.double_clicked() {
-                    open = Some((index, Player::Mpv));
-                } else if response.has_focus()
-                    && let Some(shift) = ui.input(fresh_enter_shift)
-                {
-                    let player = if shift {
-                        Player::PotPlayer
-                    } else {
-                        Player::Mpv
-                    };
-                    open = Some((index, player));
+                    if response.double_clicked() {
+                        open = Some((index, Player::Mpv));
+                    } else if response.has_focus()
+                        && let Some(shift) = ui.input(fresh_enter_shift)
+                    {
+                        let player = if shift {
+                            Player::PotPlayer
+                        } else {
+                            Player::Mpv
+                        };
+                        open = Some((index, player));
+                    }
                 }
                 let inner = 12.0;
                 let avatar_rect =
@@ -294,6 +294,7 @@ impl Launcher {
                 // A full history can contain 100 rooms. Leave off-screen rows
                 // keyboard accessible without queuing their avatar downloads.
                 if ui.is_rect_visible(avatar_rect) {
+                    self.track_visible_badge(target);
                     let texture =
                         self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
                     avatar(ui.painter(), avatar_rect, texture.as_ref(), name, pal);
@@ -400,7 +401,7 @@ impl Launcher {
                     if button.gained_focus() {
                         response.scroll_to_me(None);
                     }
-                    if button.clicked() {
+                    if clicked_in_place(&button) {
                         open = Some((index, player));
                     }
                 }

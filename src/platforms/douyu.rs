@@ -1,5 +1,101 @@
 use super::*;
 
+/// Numeric IDs go straight through. An alias must be matched by the official
+/// room object, never by a recommended room elsewhere in the same response.
+pub(crate) fn douyu_room_id(room: &str) -> Result<String> {
+    douyu_room_id_with(room, || {
+        public_json_get(
+            Url::parse(&format!("https://www.douyu.com/betard/{room}"))?,
+            "https://www.douyu.com/",
+        )
+    })
+}
+
+fn douyu_room_id_with(room: &str, fetch: impl FnOnce() -> Result<Value>) -> Result<String> {
+    let target = Target::new(Platform::Douyu, room)?;
+    ensure!(room == target.room, "斗鱼房间别名无效");
+    if room.bytes().all(|b| b.is_ascii_digit()) {
+        ensure!(room.bytes().any(|b| b != b'0'), "斗鱼房间号不能为零");
+        return Ok(room.to_owned());
+    }
+    douyu_id_from_reply(&fetch()?)
+}
+
+fn douyu_id_from_reply(root: &Value) -> Result<String> {
+    ensure!(
+        root.get("error").is_none() || int_field(root, "error") == Some(0),
+        "斗鱼房间接口未确认别名"
+    );
+    valid_room(&str_field(&root["room"], "room_id"))
+        .filter(|id| id.bytes().any(|b| b != b'0'))
+        .context("斗鱼未返回有效数字房间号")
+}
+
+pub(super) fn verified_douyu_room(input: &str, direct: bool, reply: &Value) -> Result<String> {
+    let room = douyu_id_from_reply(reply)?;
+    ensure!(
+        input == room || (direct && !input.bytes().all(|b| b.is_ascii_digit())),
+        "斗鱼返回了不同房间"
+    );
+    Ok(room)
+}
+
+#[test]
+fn only_direct_douyu_aliases_may_resolve_to_a_different_room_text() {
+    let response = serde_json::json!({"room":{"room_id":456}});
+    assert_eq!(
+        verified_douyu_room("fixture_1", true, &response).unwrap(),
+        "456"
+    );
+    assert_eq!(verified_douyu_room("456", false, &response).unwrap(), "456");
+    assert!(verified_douyu_room("fixture_1", false, &response).is_err());
+    assert!(verified_douyu_room("123", true, &response).is_err());
+    let blocked = serde_json::json!({"error":1, "room":{"room_id":456}});
+    assert!(verified_douyu_room("fixture_1", true, &blocked).is_err());
+}
+
+fn douyu_alias_retry(target: &Target, reply: &Value) -> Option<Target> {
+    if target.room.bytes().all(|b| b.is_ascii_digit())
+        || crate::room_state::parse_douyu(reply).state != crate::room_state::RoomState::Live
+    {
+        return None;
+    }
+    Some(Target {
+        room: douyu_id_from_reply(reply).ok()?,
+        ..target.clone()
+    })
+}
+
+#[test]
+fn douyu_alias_requires_the_official_room_id_and_numeric_input_is_local() {
+    let no_lookup = || -> Result<Value> { panic!("must not fetch") };
+    assert_eq!(douyu_room_id_with("123", no_lookup).unwrap(), "123");
+    for invalid in ["", "0", "000", "a/b", "foo?bar", " #"] {
+        assert!(douyu_room_id_with(invalid, no_lookup).is_err());
+    }
+    let resolve = |reply: Value| douyu_room_id_with("alias-1", || Ok(reply));
+    assert_eq!(
+        resolve(serde_json::json!({"related":{"room_id":456},"room":{"room_id":123}})).unwrap(),
+        "123"
+    );
+    for id in ["", "0", "000", "x", "12/3", "1234567890123456789012345"] {
+        assert!(resolve(serde_json::json!({"room":{"room_id":id}})).is_err());
+    }
+    assert!(resolve(serde_json::json!({"related":{"room_id":456}})).is_err());
+    assert!(resolve(serde_json::json!({"error":1,"room":{"room_id":"123"}})).is_err());
+    let mut alias = Target::parse("douyu:alias-1").unwrap();
+    alias.quality = Quality::Low;
+    let live = serde_json::json!({"room":{"room_id":"123","show_status":1}});
+    let retry = douyu_alias_retry(&alias, &live).unwrap();
+    assert_eq!(retry.room, "123");
+    assert_eq!(retry.quality, Quality::Low);
+    assert!(douyu_alias_retry(&retry, &live).is_none());
+    for state in [0, 2, 99] {
+        let unavailable = serde_json::json!({"room":{"room_id":"123","show_status":state}});
+        assert!(douyu_alias_retry(&alias, &unavailable).is_none());
+    }
+}
+
 pub fn douyu_auth(
     room: &str,
     timestamp: u64,
@@ -31,6 +127,7 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
     if matches!(quality, Quality::Best) {
         return 0;
     }
+    let mut seen = HashSet::new();
     let mut rates: Vec<(i64, i64)> = data
         .as_array()
         .into_iter()
@@ -38,7 +135,8 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
         .filter_map(|item| {
             let rate = int_field(item, "rate")?;
             let bit = int_field(item, "bit")?;
-            (rate > 0 && bit > 0 && u32::try_from(bit).is_ok()).then_some((bit, rate))
+            (rate > 0 && bit > 0 && u32::try_from(bit).is_ok() && seen.insert(rate))
+                .then_some((bit, rate))
         })
         .collect();
     rates.sort_unstable();
@@ -128,12 +226,23 @@ fn select_play(
         .filter(|r| *r >= 0)
         .unwrap_or(0);
     let original_kbps = bitrate_for_rate(&original["multirates"], original_rate);
-    if selected == 0 {
+    if selected == 0 || (original_rate == selected && valid_play_address(&original)) {
         return Ok((original, original_kbps));
     }
     // An empty second response must not discard a usable URL from this same
     // resolve. Explicit offline, replay and verification errors still propagate.
-    let play = fetch(selected)?;
+    let play = match fetch(selected) {
+        Ok(play) => play,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<AdapterError>(),
+                Some(AdapterError::Transport)
+            ) && valid_play_address(&original) =>
+        {
+            return Ok((original, original_kbps));
+        }
+        Err(error) => return Err(error),
+    };
     if !valid_play_address(&play) && valid_play_address(&original) {
         return Ok((original, original_kbps));
     }
@@ -165,6 +274,47 @@ fn select_play(
         });
     }
     Ok((play, kbps))
+}
+
+#[test]
+fn duplicate_douyu_rates_do_not_shift_quality_or_repeat_a_matching_request() {
+    let mut target = Target::parse("douyu:123").unwrap();
+    target.quality = Quality::High;
+    let original = serde_json::json!({
+        "rate": 2, "rtmp_url":"https://media.example.test/", "rtmp_live":"selected.flv",
+        "multirates":[{"rate":0,"bit":8000},{"rate":1,"bit":1000},{"rate":2,"bit":2000},
+            {"rate":3,"bit":4000},{"rate":3,"bit":4000}]
+    });
+    let (play, bitrate) = select_play(&target, &Mutex::new(Vec::new()), |rate| {
+        assert_eq!(rate, 0);
+        Ok(original.clone())
+    })
+    .unwrap();
+    assert_eq!(play, original);
+    assert_eq!(bitrate, Some(2000));
+
+    target.quality = Quality::Low;
+    for failure in [
+        AdapterError::Transport,
+        AdapterError::VerificationRequired,
+        AdapterError::RateLimited,
+        AdapterError::Offline,
+        AdapterError::ReplayUnavailable,
+    ] {
+        let result = select_play(&target, &Mutex::new(Vec::new()), |rate| match rate {
+            0 => Ok(original.clone()),
+            1 => Err(failure.clone().into()),
+            _ => panic!("unexpected rate"),
+        });
+        if failure == AdapterError::Transport {
+            assert_eq!(result.unwrap(), (original.clone(), Some(2000)));
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<AdapterError>(),
+                Some(&failure)
+            );
+        }
+    }
 }
 
 #[test]
@@ -316,13 +466,11 @@ pub(super) fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHi
     ))?;
     // Only used on the failure path: one official read decides whether the room is
     // a looping recording instead of an offline room.
-    let room_state = || -> crate::room_state::RoomState {
+    let room_info = || {
         Url::parse(&format!("https://www.douyu.com/betard/{}", target.room))
             .ok()
             .and_then(|url| public_json_get(url, "https://www.douyu.com/").ok())
-            .map_or(crate::room_state::RoomState::Unknown, |root| {
-                crate::room_state::parse_douyu(&root).state
-            })
+            .unwrap_or(Value::Null)
     };
     let fetch = |rate: i64| -> Result<Value> {
         let rate_text = rate.to_string();
@@ -344,12 +492,22 @@ pub(super) fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHi
         )?;
         match int_field(&root, "error") {
             Some(0) => Ok(root["data"].clone()),
-            Some(102) | Some(104) => Err(douyu_unavailable(room_state()).into()),
+            Some(102) | Some(104) => {
+                Err(douyu_unavailable(crate::room_state::parse_douyu(&room_info()).state).into())
+            }
             _ => Err(AdapterError::InvalidResponse("斗鱼取流失败，可能需要登录或网页验证").into()),
         }
     };
     let (play, bitrate_kbps) = select_play(target, &RATES, fetch)?;
-    let address = play_address(&play).ok_or_else(|| douyu_unavailable(room_state()))?;
+    let Some(address) = play_address(&play) else {
+        // Reuse the status read only after an empty successful response. A
+        // rejected request is never retried and numeric rooms cannot recurse.
+        let info = room_info();
+        if let Some(canonical) = douyu_alias_retry(target, &info) {
+            return resolve_douyu(&canonical);
+        }
+        return Err(douyu_unavailable(crate::room_state::parse_douyu(&info).state).into());
+    };
     let anchor = clean_title(&str_field(&play, "nickname"));
     let room_title = clean_title(&str_field(&play, "room_name"));
     let title = join_title(anchor.clone(), room_title.clone())

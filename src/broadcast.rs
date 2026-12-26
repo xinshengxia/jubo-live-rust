@@ -184,9 +184,8 @@ impl StreamResolver for BroadcastResolver {
     }
 
     fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
-        // Coalesce callers racing the same room's resolver. A zero-TTL room
-        // still consumes the launch snapshot exactly once in sequential use.
-        let mut joined = false;
+        // A waiting caller may reuse a room state or a reusable media URL.
+        // Contention must not turn a one-use address into a shared one.
         let mut cache = loop {
             anyhow::ensure!(
                 !cancelled.load(Ordering::Acquire),
@@ -196,15 +195,9 @@ impl StreamResolver for BroadcastResolver {
                 Ok(cache) => break cache,
                 Err(TryLockError::Poisoned(error)) => break error.into_inner(),
                 Err(TryLockError::WouldBlock) => {
-                    joined = true;
                     thread::sleep(Duration::from_millis(10));
                 }
             }
-        };
-        let reuse = if joined {
-            self.reuse.max(Duration::from_secs(1))
-        } else {
-            self.reuse
         };
         match cache.as_ref() {
             Some(CachedResolution::Media {
@@ -220,7 +213,7 @@ impl StreamResolver for BroadcastResolver {
                 stream,
                 resolved_at,
                 ..
-            }) if resolved_at.elapsed() < reuse => {
+            }) if resolved_at.elapsed() < self.reuse => {
                 return Ok(stream.clone());
             }
             Some(CachedResolution::Waiting { state, retry_at }) if *retry_at > Instant::now() => {
@@ -235,11 +228,13 @@ impl StreamResolver for BroadcastResolver {
         *cache = None;
         match self.backend.resolve_cancellable(cancelled) {
             Ok(stream) => {
-                *cache = Some(CachedResolution::Media {
-                    stream: stream.clone(),
-                    resolved_at: Instant::now(),
-                    initial: false,
-                });
+                if !self.reuse.is_zero() {
+                    *cache = Some(CachedResolution::Media {
+                        stream: stream.clone(),
+                        resolved_at: Instant::now(),
+                        initial: false,
+                    });
+                }
                 Ok(stream)
             }
             Err(error) => {
@@ -375,6 +370,74 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_resolutions_share_only_reusable_media() {
+        struct Issuer(AtomicUsize);
+        impl BroadcastBackend for Issuer {
+            fn resolve(&self) -> Result<ResolvedStream> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                let mut stream = media();
+                stream.url.push_str(&format!("?ticket={n}"));
+                Ok(stream)
+            }
+
+            fn observe(&self) -> Result<RoomObservation> {
+                panic!("successful media needs no room probe")
+            }
+        }
+
+        for reuse in [Duration::ZERO, Duration::from_secs(20)] {
+            let backend = Arc::new(Issuer(AtomicUsize::new(0)));
+            let resolver = BroadcastResolver::with_backend(backend.clone(), None, reuse, true);
+            let ready = std::sync::Barrier::new(4);
+            let urls = thread::scope(|scope| {
+                let workers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            ready.wait();
+                            resolver.resolve().unwrap().url
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect::<std::collections::HashSet<_>>()
+            });
+            let expected = if reuse.is_zero() { 4 } else { 1 };
+            assert_eq!(urls.len(), expected);
+            assert_eq!(backend.0.load(Ordering::SeqCst), expected);
+            assert_eq!(resolver.cache.lock().unwrap().is_none(), reuse.is_zero());
+        }
+    }
+
+    #[test]
+    fn cancelled_waiter_does_not_consume_the_launch_address() {
+        let backend = Arc::new(Backend {
+            calls: AtomicUsize::new(0),
+            state: RoomState::Live,
+            works: true,
+        });
+        let resolver =
+            BroadcastResolver::with_backend(backend.clone(), Some(media()), Duration::ZERO, true);
+        let cancelled = AtomicBool::new(false);
+        let (sent, received) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let held = resolver.cache.lock().unwrap();
+            scope.spawn(|| {
+                sent.send(resolver.resolve_cancellable(&cancelled).is_err())
+                    .unwrap();
+            });
+            cancelled.store(true, Ordering::Release);
+            let stopped = received.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            assert_eq!(stopped, Ok(true));
+        });
+        resolver.resolve().unwrap();
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn reopening_player_during_wait_reuses_authoritative_room_state() {
         let backend = Arc::new(Backend {
             calls: AtomicUsize::new(0),
@@ -391,6 +454,45 @@ mod tests {
             );
         }
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn expired_replay_wait_does_not_hide_a_network_error_or_reopening() {
+        struct Reopening(AtomicUsize);
+        impl BroadcastBackend for Reopening {
+            fn resolve(&self) -> Result<ResolvedStream> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(platforms::AdapterError::ReplayUnavailable.into()),
+                    1 => Err(platforms::AdapterError::Transport.into()),
+                    _ => Ok(media()),
+                }
+            }
+
+            fn observe(&self) -> Result<RoomObservation> {
+                Ok(RoomObservation::unknown("synthetic"))
+            }
+        }
+        let backend = Arc::new(Reopening(AtomicUsize::new(0)));
+        let resolver = BroadcastResolver::with_backend(backend.clone(), None, Duration::ZERO, true);
+        for _ in 0..2 {
+            let error = resolver.resolve().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ResolveWaiting>().unwrap().state,
+                "replay_unavailable"
+            );
+        }
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+        if let Some(CachedResolution::Waiting { retry_at, .. }) =
+            resolver.cache.lock().unwrap().as_mut()
+        {
+            *retry_at = Instant::now();
+        }
+        let error = resolver.resolve().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<platforms::AdapterError>(),
+            Some(&platforms::AdapterError::Transport)
+        );
+        assert_eq!(resolver.resolve().unwrap().url, media().url);
     }
 
     #[test]

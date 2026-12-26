@@ -131,6 +131,115 @@ mod tests {
         assert_eq!(app.storage_pending, 0);
     }
     #[test]
+    fn closing_waits_for_writes_and_a_failed_save_keeps_the_launcher_open() {
+        for success in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let root = temp.path().join("store");
+            let mut app = Launcher::from_context(&ctx, Store::open(root.clone()).unwrap());
+            app.storage_pending = 1;
+            let mut closing = egui::RawInput::default();
+            closing
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let output = ctx.run_ui(closing, |ui| app.render(ui.ctx()));
+            assert!(app.close_after_save);
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::CancelClose)
+            );
+            app.event_sender
+                .send(Event::Storage {
+                    snapshot: Snapshot::from_store(&Store::open(root).unwrap()),
+                    message: if success {
+                        Ok("合成保存完成".into())
+                    } else {
+                        Err("合成保存失败".into())
+                    },
+                    quiet: true,
+                    resume_room: None,
+                })
+                .unwrap();
+            let output = ctx.run_ui(Default::default(), |ui| app.render(ui.ctx()));
+            assert!(!app.close_after_save);
+            assert_eq!(app.status_error, !success);
+            assert_eq!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::Close),
+                success
+            );
+        }
+    }
+
+    #[test]
+    fn failed_theme_and_quick_sc_saves_can_be_retried_without_losing_drafts() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let root = temp.path().join("store");
+        let mut store = Store::open(root.clone()).unwrap();
+        store.save_dark_mode(true).unwrap();
+        let mut app = Launcher::from_context(&ctx, store);
+        app.blocked_keyword_text = "未提交的合成词".into();
+        let state = root.join("state.json");
+        let good = std::fs::read(&state).unwrap();
+        let broken = b"{broken";
+        std::fs::write(&state, broken).unwrap();
+        app.choose_theme(&ctx, false);
+        app.change_quick_sc(ScMode::Badge);
+        assert!(!app.dark);
+        assert_eq!(app.overlay_draft.sc_mode, ScMode::Badge);
+        settle(&mut app);
+        assert!(app.status_error && app.dark);
+        assert_eq!(app.launch_settings().overlay.sc_mode, ScMode::Full);
+        assert_eq!(app.blocked_keyword_text, "未提交的合成词");
+        assert_eq!(std::fs::read(&state).unwrap(), broken);
+
+        std::fs::write(&state, good).unwrap();
+        app.choose_theme(&ctx, false);
+        app.change_quick_sc(ScMode::Badge);
+        assert_eq!(app.storage_pending, 2);
+        settle(&mut app);
+        let reopened = Store::open(root).unwrap();
+        assert!(!app.dark && !reopened.settings().dark_mode);
+        assert_eq!(reopened.settings().overlay.sc_mode, ScMode::Badge);
+        assert_eq!(app.blocked_keyword_text, "未提交的合成词");
+    }
+
+    #[test]
+    fn storage_refresh_updates_saved_player_paths_but_keeps_unsubmitted_edits() {
+        use crate::core::PlayerTool;
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let root = temp.path().join("store");
+        let mut app = Launcher::from_context(&ctx, Store::open(root.clone()).unwrap());
+        app.potplayer_path = "pending-choice.exe".into();
+        app.players_path_dialog = Some((file_dialog::ToolKind::Mpv, "new-draft.exe".into()));
+        let mut other = Store::open(root).unwrap();
+        other
+            .save_tool_paths([
+                (PlayerTool::Mpv, "updated-mpv.exe".into()),
+                (PlayerTool::PotPlayer, "updated-pot.exe".into()),
+                (PlayerTool::YtDlp, "updated-helper.exe".into()),
+            ])
+            .unwrap();
+        app.send_store(StoreAction::Refresh);
+        settle(&mut app);
+        assert_eq!(app.mpv_path, "updated-mpv.exe");
+        assert_eq!(app.ytdlp_path, "updated-helper.exe");
+        assert_eq!(app.potplayer_path, "pending-choice.exe");
+        assert_eq!(app.players_path_dialog.unwrap().1, "new-draft.exe");
+        assert_eq!(
+            app.snapshot.settings.potplayer,
+            Some("updated-pot.exe".into())
+        );
+    }
+
+    #[test]
     fn both_theme_buttons_switch_in_place_save_and_ignore_the_selected_side() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();

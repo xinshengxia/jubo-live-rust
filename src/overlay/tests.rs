@@ -385,6 +385,41 @@ fn chat_overlay(
 }
 
 #[test]
+fn detached_overlay_requires_the_exact_session_path_and_pid() {
+    let folder = tempfile::tempdir().unwrap();
+    let session = "abc004b8000e4d09aa78d0d373c19a45";
+    let dir = folder.path().join(session);
+    std::fs::create_dir(&dir).unwrap();
+    let state = dir.join(format!("session-{session}.state.txt"));
+    let slot = dir.join(format!("session-{session}.state.txt.metrics1"));
+    let now = jiff::Timestamp::now().as_second();
+    assert!(!mpv_overlay_detached(&state, 123));
+    for (mode, stamp, detached) in [
+        ("retrying", now, false),
+        ("detached", now - 30, false),
+        ("detached", now, true),
+    ] {
+        std::fs::write(
+            &slot,
+            format!("v3 {stamp} 123 - - - - waiting - {mode} 2\n"),
+        )
+        .unwrap();
+        assert_eq!(mpv_overlay_detached(&state, 123), detached);
+        assert!(!mpv_overlay_detached(&state, 124));
+    }
+    let wrong_session = "00000000000000000000000000000001";
+    std::fs::copy(
+        &slot,
+        dir.join(format!("session-{wrong_session}.state.txt.metrics1")),
+    )
+    .unwrap();
+    assert!(!mpv_overlay_detached(
+        &dir.join(format!("session-{wrong_session}.state.txt")),
+        123
+    ));
+}
+
+#[test]
 fn hidden_overlay_discards_waiting_chat_but_keeps_sc_and_deletes() {
     let mut options = OverlaySettings::default();
     options.behavior.delay_ms = 2000;
@@ -423,6 +458,135 @@ fn hidden_overlay_discards_waiting_chat_but_keeps_sc_and_deletes() {
         assert_eq!(overlay.pending.len(), 1);
         assert_eq!(overlay.pipeline.count(&overlay.pending[0].message.id), 1);
         assert_eq!(overlay.pending[0].release_at, 2.2);
+    }
+}
+
+#[test]
+fn hotkeys_merge_only_their_field_across_two_players_and_launcher_edits() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut launcher = crate::core::Store::open(folder.path().to_owned()).unwrap();
+    let (mut left, _, _) = chat_overlay(OverlaySettings::default());
+    let (mut right, _, _) = chat_overlay(OverlaySettings::default());
+    left.state_dir = Some(folder.path().to_owned());
+    right.state_dir = left.state_dir.clone();
+    left.apply_extended_hotkey(OverlayHotkey::ToggleOverlay);
+    left.apply_extended_hotkey(OverlayHotkey::ToggleOverlay);
+    assert!(!folder.path().join("state.json").exists());
+    let mut edited = OverlaySettings::default();
+    edited.behavior.blocked_keywords = vec!["synthetic".into()];
+    edited.sc_scale_percent = 150;
+    edited.font_size = 32;
+    launcher.save_overlay_settings(edited.clone()).unwrap();
+
+    left.cycle_sc_mode(false);
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    left.apply_extended_hotkey(OverlayHotkey::SpeedFaster);
+    edited.speed_percent = 130;
+    assert_eq!(left.options, edited);
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    assert_eq!(left.settings.font_size, 32.0);
+
+    right.apply_extended_hotkey(OverlayHotkey::DelayMore);
+    edited.behavior.delay_ms += DELAY_STEP_MS;
+    assert_eq!(right.options, edited);
+    left.apply_extended_hotkey(OverlayHotkey::AreaSmaller);
+    edited.display_area_percent = 75;
+    launcher.reload().unwrap();
+    assert_eq!(launcher.settings().overlay, edited);
+    assert_eq!(left.options, edited);
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    left.apply_extended_hotkey(OverlayHotkey::CycleSuperChat);
+    edited.sc_mode = ScMode::Badge;
+    launcher.reload().unwrap();
+    assert_eq!(launcher.settings().overlay, edited);
+    right.last_config_poll = Instant::now() - Duration::from_secs(2);
+    right.poll_settings();
+    assert_eq!(right.options, edited);
+    assert_eq!(right.visible_sc_mode(), ScMode::Badge);
+}
+
+#[test]
+fn hotkey_save_failure_reports_the_temporary_change_without_replacing_bad_state() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("state.json");
+    std::fs::write(&path, b"invalid").unwrap();
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    overlay.state_dir = Some(folder.path().to_owned());
+    overlay.apply_extended_hotkey(OverlayHotkey::SpeedSlower);
+    assert_eq!(overlay.options.speed_percent, 80);
+    assert!(overlay.feedback.contains("保存失败"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+}
+
+#[test]
+fn area_and_speed_shortcuts_choose_the_next_preset_in_the_requested_direction() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    for area in 10..=100 {
+        for (key, direction) in [
+            (OverlayHotkey::AreaSmaller, -1),
+            (OverlayHotkey::AreaLarger, 1),
+        ] {
+            overlay.options.display_area_percent = area;
+            overlay.apply_extended_hotkey(key);
+            let target = overlay.options.display_area_percent;
+            let steps = DISPLAY_AREA_STEPS
+                .into_iter()
+                .filter(|&step| (i32::from(step) - i32::from(area)) * direction > 0);
+            assert_eq!(
+                target,
+                steps.min_by_key(|step| step.abs_diff(area)).unwrap_or(area)
+            );
+        }
+    }
+    for speed in 25..=400 {
+        assert_eq!(
+            adjacent_step(&SPEED_STEPS, speed, true),
+            SPEED_STEPS.into_iter().find(|&step| step > speed)
+        );
+        assert_eq!(
+            adjacent_step(&SPEED_STEPS, speed, false),
+            SPEED_STEPS.into_iter().rev().find(|&step| step < speed)
+        );
+    }
+    overlay.options.speed_percent = 215;
+    for (key, expected) in [
+        (OverlayHotkey::SpeedFaster, 215),
+        (OverlayHotkey::SpeedSlower, 170),
+        (OverlayHotkey::SpeedSlower, 130),
+    ] {
+        overlay.apply_extended_hotkey(key);
+        assert_eq!(overlay.options.speed_percent, expected);
+    }
+}
+
+#[test]
+fn speed_hotkey_retimes_new_chat_without_refunding_reserved_slots() {
+    for (rate, old_gap, next_gap) in [(0, 0.2, 0.2 / 1.3), (10, 0.1, 0.1)] {
+        let mut options = OverlaySettings {
+            max_visible: 40,
+            speed_percent: 100,
+            ..Default::default()
+        };
+        options.behavior.admission_per_second = rate;
+        let (mut overlay, tx, _) = chat_overlay(options);
+        for text in ["one", "two", "three"] {
+            if text == "three" {
+                overlay.apply_extended_hotkey(OverlayHotkey::SpeedFaster);
+            }
+            tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+                text: text.to_owned(),
+                ..rich_message()
+            }))
+            .unwrap();
+            overlay.drain_events(0.0);
+        }
+        assert_eq!(overlay.pending.len(), 3);
+        assert!(
+            (overlay.pending[1].release_at - overlay.pending[0].release_at - old_gap).abs() < 1e-5
+        );
+        assert!(
+            (overlay.pending[2].release_at - overlay.pending[1].release_at - next_gap).abs() < 1e-5
+        );
     }
 }
 
@@ -499,6 +663,48 @@ fn settings_reload_applies_filters_to_pending_and_active_chat_only() {
     assert_eq!(overlay.pending[0].message.text, "keep waiting");
     assert_eq!(overlay.highlighted_ids.len(), 2);
     assert_eq!(overlay.super_chats.len(), 1);
+}
+
+#[test]
+fn sc_cycle_after_f10_uses_the_visible_card_for_click_and_shortcut() {
+    for click in [true, false] {
+        let (mut overlay, _, keys) = chat_overlay(OverlaySettings {
+            sc_mode: ScMode::Off,
+            sc_clickable: true,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        assert!(!overlay.settings.super_chat_visible);
+        keys.send(OverlayHotkey::ToggleSuperChat).unwrap();
+        overlay.apply_hotkeys(&ctx);
+        assert!(overlay.settings.super_chat_visible);
+        assert_eq!(overlay.options.sc_mode, ScMode::Off);
+        assert!(overlay.sc_refresh.is_none());
+        assert!(overlay.last_sc_refresh.is_none());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        overlay.sc_area = rect;
+        overlay.sc_cards.push((
+            ScCardRect {
+                rect,
+                close: Rect::NOTHING,
+            },
+            1,
+        ));
+        for expected in [ScMode::Compact, ScMode::Badge, ScMode::Full] {
+            if click {
+                overlay.interaction.lock().unwrap().click = Some((10.0, 10.0));
+                overlay.drain_sc_interaction(1.0);
+            } else {
+                keys.send(OverlayHotkey::CycleSuperChat).unwrap();
+                overlay.apply_hotkeys(&ctx);
+            }
+            assert_eq!(overlay.visible_sc_mode(), expected);
+            assert_eq!(
+                overlay.options.sc_mode,
+                if click { ScMode::Off } else { expected }
+            );
+        }
+    }
 }
 
 #[test]
@@ -1039,6 +1245,53 @@ fn platform_large_marker_never_overrides_a_small_emote_choice() {
 }
 
 #[test]
+fn wide_fixed_messages_respect_the_scrolling_filter_when_measured_and_reflowed() {
+    use danmaku::DanmakuMode;
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 600.0));
+        for show in [true, false] {
+            let mut options = OverlaySettings::default();
+            options.behavior.show_scrolling = show;
+            options.behavior.fixed_overflow_to_scroll = true;
+            options.behavior.delay_ms = 0;
+            let (mut overlay, tx, _) = chat_overlay(options);
+            overlay.update_metrics(rect, 1.0, 0.0);
+            let message = DanmakuMessage {
+                mode: DanmakuMode::Top,
+                text: "W".repeat(80),
+                ..rich_message()
+            };
+            tx.try_send(DanmakuEvent::Message(message.clone())).unwrap();
+            overlay.drain_events(0.0);
+            assert_eq!(overlay.pending.len(), 1);
+            overlay.paint_danmaku(
+                &painter,
+                rect,
+                0.0,
+                #[cfg(windows)]
+                &mut None,
+            );
+            assert_eq!(overlay.scheduler.active().len(), show as usize);
+            let _ = overlay.scheduler.take_active();
+            overlay
+                .scheduler
+                .push_measured(message, 100.0, 0.0)
+                .unwrap();
+            overlay.reflow_active(&painter, 0.1);
+            assert_eq!(overlay.scheduler.active().len(), show as usize);
+            if show {
+                assert_eq!(
+                    overlay.scheduler.active()[0].message.mode,
+                    DanmakuMode::Scroll
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn wide_emote_uses_the_same_width_for_rendering_and_reflow() {
     const URL: &str = "https://i0.hdslb.com/synthetic-layout.png";
     let ctx = egui::Context::default();
@@ -1495,6 +1748,100 @@ fn crowded_scaling_and_fixed_overflow_policies_are_pure() {
 }
 
 #[test]
+fn full_sc_layout_cache_reuses_live_cards_and_rewraps_only_affected_text() {
+    const URL: &str = "https://i0.hdslb.com/synthetic-layout.png";
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+        overlay.options.behavior.show_images = true;
+        overlay.emoticons.clear();
+        assert!(overlay.emoticons.add("[x]", URL));
+        let mut message = super_chat("", "viewer", "original", 3000, 60);
+        message.message_trans = "[x]".repeat(16);
+        let image_id = overlay.super_chats.push(0.0, &message).unwrap().display_id;
+        for _ in 1..MAX_SC_CARDS {
+            overlay
+                .super_chats
+                .push(0.0, &super_chat("", "viewer", "plain", 3000, 60))
+                .unwrap();
+        }
+        let plain_id = overlay.super_chats.cards()[1].display_id;
+        let initial = overlay.sc_body_heights(&painter, 1.0, 270.0);
+        assert_eq!(initial.len(), MAX_SC_CARDS);
+        let image = overlay.sc_bodies[&image_id].body.clone();
+        let plain = overlay.sc_bodies[&plain_id].body.clone();
+        for _ in 0..10 {
+            assert_eq!(overlay.sc_body_heights(&painter, 1.0, 270.0), initial);
+            assert!(Arc::ptr_eq(&overlay.sc_bodies[&plain_id].body, &plain));
+            assert!(Arc::ptr_eq(&overlay.sc_bodies[&image_id].body, &image));
+        }
+        let wide = ctx.load_texture(
+            "synthetic-sc",
+            egui::ColorImage::filled([195, 60], Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        overlay.image_textures.insert(URL.into(), wide, false);
+        assert_eq!(overlay.sc_body_heights(&painter, 1.0, 270.0), initial);
+        assert!(overlay.image_textures.begin_frame());
+        let with_image = overlay.sc_body_heights(&painter, 1.0, 270.0);
+        assert_ne!(with_image, initial);
+        assert!(!Arc::ptr_eq(&overlay.sc_bodies[&image_id].body, &image));
+        assert!(Arc::ptr_eq(&overlay.sc_bodies[&plain_id].body, &plain));
+        overlay.emoticons.clear();
+        overlay.emoticons_version += 1;
+        assert_eq!(overlay.sc_body_heights(&painter, 1.0, 270.0), initial);
+        overlay.super_chats.dismiss(image_id);
+        overlay.sc_body_heights(&painter, 1.5, 405.0);
+        assert!(!overlay.sc_bodies.contains_key(&image_id));
+        assert!(!Arc::ptr_eq(&overlay.sc_bodies[&plain_id].body, &plain));
+        overlay.super_chats.prune(100.0);
+        overlay.sc_body_heights(&painter, 1.5, 405.0);
+        assert!(overlay.sc_bodies.is_empty());
+    });
+}
+
+#[test]
+fn paid_cards_fit_portrait_and_short_players_at_high_scale() {
+    for size in [
+        Vec2::new(240.0, 540.0),
+        Vec2::new(640.0, 64.0),
+        Vec2::new(96.0, 48.0),
+        Vec2::new(72.0, 35.0),
+    ] {
+        let area = Rect::from_min_size(Pos2::new(11.0, 23.0), size);
+        let bounds = area.expand(0.01);
+        for corner in [
+            ScCorner::TopLeft,
+            ScCorner::TopRight,
+            ScCorner::BottomLeft,
+            ScCorner::BottomRight,
+        ] {
+            for px in [0.5, 1.0] {
+                let scale = fitted_sc_scale(area, 4.0, px);
+                let heights = [108.0 * scale; 6];
+                let layout = sc_layout(area, corner, scale, &heights, 1, 0.0, px);
+                let card = layout.cards[0];
+                assert!(bounds.contains_rect(card.close));
+                assert!(bounds.contains_rect(card.rect.intersect(layout.view)));
+                assert_eq!(
+                    resolve_sc_click(&layout.cards, card.close.center(), layout.view),
+                    ScClick::Close(0)
+                );
+                let track = layout.scrollbar.unwrap();
+                let thumb = layout.thumb.unwrap();
+                assert!(bounds.contains_rect(track) && track.expand(0.01).contains_rect(thumb));
+                assert!(track.height() > thumb.height());
+                let badge = sc_badge_rect(area, corner, scale, 650.0, 20.0, px);
+                assert!(bounds.contains_rect(badge));
+            }
+        }
+    }
+    let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+    assert_eq!(fitted_sc_scale(wide, 4.0, 1.0), 4.0);
+}
+
+#[test]
 fn paid_message_layout_matches_the_legacy_corner_geometry() {
     let area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 300.0));
     let heights = [60.0, 50.0];
@@ -1730,6 +2077,77 @@ fn merged_growth_follows_the_legacy_heat_levels() {
     assert!((merge_scale(8, 140) - 1.24).abs() < 1e-6);
     assert!((merge_scale(32, 140) - 1.4).abs() < 1e-6);
     assert!((merge_scale(32, 999) - 1.8).abs() < 1e-6);
+}
+
+#[test]
+fn sc_track_click_and_fast_release_reach_the_expected_offset_at_double_dpi() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings {
+        sc_clickable: false,
+        ..Default::default()
+    });
+    overlay.sc_bar_track = Some(Rect::from_min_size(
+        Pos2::new(50.0, 100.0),
+        Vec2::new(8.0, 200.0),
+    ));
+    overlay.sc_bar_thumb = Some(Rect::from_min_size(
+        Pos2::new(50.0, 100.0),
+        Vec2::new(8.0, 60.0),
+    ));
+    overlay.sc_max_scroll = 240.0;
+    {
+        let mut input = overlay.interaction.lock().unwrap();
+        input.enabled = true;
+        input.bar_track = Some([100.0, 200.0, 116.0, 600.0]);
+        input.bar_thumb = Some([100.0, 200.0, 116.0, 320.0]);
+        assert!(!input.start_drag(80.0, 400.0));
+        assert!(input.start_drag(108.0, 400.0));
+        assert_eq!(input.bar_drag, Some((60.0, 400.0)));
+        assert!(input.finish_drag(400.0));
+    }
+    overlay.drain_sc_interaction(2.0);
+    assert_eq!(overlay.sc_scroll, 120.0);
+    {
+        let mut input = overlay.interaction.lock().unwrap();
+        assert!(input.bar_drag.is_none() && input.bar_release.is_none());
+        input.bar_thumb = Some([100.0, 340.0, 116.0, 460.0]);
+        assert!(input.start_drag(108.0, 350.0));
+        assert_eq!(input.bar_drag, Some((10.0, 350.0)));
+        assert!(input.finish_drag(490.0));
+    }
+    overlay.drain_sc_interaction(2.0);
+    assert_eq!(overlay.sc_scroll, 240.0);
+}
+
+#[test]
+fn sc_input_is_discarded_on_hide_even_when_restored_before_the_next_paint() {
+    for key in [OverlayHotkey::ToggleSuperChat, OverlayHotkey::ToggleOverlay] {
+        let (mut overlay, _, keys) = chat_overlay(OverlaySettings::default());
+        let ctx = egui::Context::default();
+        let card = overlay
+            .super_chats
+            .push(0.0, &super_chat("paid", "viewer", "body", 3000, 60))
+            .unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0));
+        overlay
+            .sc_cards
+            .push((ScCardRect { rect, close: rect }, card.display_id));
+        overlay.sc_area = rect;
+        {
+            let mut input = overlay.interaction.lock().unwrap();
+            input.click = Some((10.0, 10.0));
+            input.wheel = -1.0;
+            input.bar_release = Some((8.0, 110.0));
+        }
+        keys.send(key).unwrap();
+        keys.send(key).unwrap();
+        overlay.apply_hotkeys(&ctx);
+        let input = overlay.interaction.lock().unwrap();
+        assert!(input.click.is_none() && input.bar_release.is_none());
+        assert_eq!(input.wheel, 0.0);
+        drop(input);
+        overlay.drain_sc_interaction(1.0);
+        assert_eq!(overlay.super_chats.len(), 1);
+    }
 }
 
 #[test]

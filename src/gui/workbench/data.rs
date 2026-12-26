@@ -13,6 +13,18 @@ const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 52.0;
 
 impl Launcher {
+    pub(super) fn open_log_details(&mut self) {
+        self.show_page(Page::Data);
+        self.data_tab = DataTab::Local;
+        self.data_category = DataCategory::Logs;
+        self.data_detail = true;
+        self.reveal_data_detail = true;
+        // Discard the previous preview before starting a fresh scan. A session
+        // mark may have created a new log since the last visit.
+        self.invalidate_data_snapshot();
+        self.refresh_data_snapshot();
+    }
+
     pub(super) fn data_workbench_page(
         &mut self,
         ui: &mut Ui,
@@ -60,6 +72,7 @@ impl Launcher {
         {
             self.data_tab = DataTab::Platform;
             self.cleanup_confirm = false;
+            self.reveal_data_detail = false;
         }
         // ---- scrolling content below the tabs ----------------------------
         let body = Rect::from_min_size(
@@ -189,7 +202,8 @@ impl Launcher {
             x += table_width * fraction;
         }
         let snapshot = self.data_snapshot.clone().unwrap_or_default();
-        let mut clicked_detail: Option<DataCategory> = None;
+        let mut clicked_detail =
+            std::mem::take(&mut self.reveal_data_detail).then_some(self.data_category);
         for (index, category) in DataCategory::ALL.into_iter().enumerate() {
             let row = Rect::from_min_size(
                 pos2(table_x, table_top + HEADER_H + 18.0 + index as f32 * ROW_H),
@@ -299,15 +313,16 @@ impl Launcher {
             Align2::LEFT_CENTER,
         );
         // Maintenance strip.
+        if clicked_detail.is_some() {
+            self.cleanup_confirm = false;
+        }
         let maintenance =
             Rect::from_min_size(card.min + vec2(17.0, 466.0), vec2(width - 34.0, 74.0));
+        let text_width = maintenance.width() - if self.cleanup_confirm { 240.0 } else { 160.0 };
         rounded(ui.painter(), maintenance, 8.0, pal.hover);
         text_in(
             ui.painter(),
-            Rect::from_min_size(
-                maintenance.min + vec2(12.0, 10.0),
-                vec2(maintenance.width() - 160.0, 20.0),
-            ),
+            Rect::from_min_size(maintenance.min + vec2(12.0, 10.0), vec2(text_width, 20.0)),
             "缓存与日志维护",
             font(12.0),
             pal.text,
@@ -315,12 +330,9 @@ impl Launcher {
         );
         text_in(
             ui.painter(),
-            Rect::from_min_size(
-                maintenance.min + vec2(12.0, 37.0),
-                vec2(maintenance.width() - 160.0, 20.0),
-            ),
+            Rect::from_min_size(maintenance.min + vec2(12.0, 37.0), vec2(text_width, 20.0)),
             if self.cleanup_confirm {
-                "再次确认清理，按 Esc 取消。"
+                "清理缓存和日志？Esc 取消。"
             } else {
                 "清理运行缓存和日志，保留收藏、历史、配置和登录资料。"
             },
@@ -335,29 +347,35 @@ impl Launcher {
             ),
             vec2(108.0, 36.0),
         );
-        if self.cleanup_confirm && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.cleanup_confirm = false;
-        }
-        if button(
+        // Keep cancel at the original hit target. A double-click or repeated
+        // Enter on the first button must never confirm a destructive operation.
+        let enabled = self.storage_pending == 0 && !self.data_cleanup_pending;
+        let toggle = button(
             ui,
             cleanup,
             if self.cleanup_confirm {
-                "确认清理"
+                "取消"
             } else {
                 "清理缓存和日志"
             },
             Btn::Secondary,
             pal,
-            self.storage_pending == 0 && !self.data_cleanup_pending,
-        )
-        .clicked()
-        {
-            if self.cleanup_confirm {
+            enabled,
+        );
+        if self.cleanup_confirm {
+            let confirm = Rect::from_min_size(
+                pos2(cleanup.left() - 96.0, cleanup.top()),
+                vec2(88.0, cleanup.height()),
+            );
+            let submit = button(ui, confirm, "确认清理", Btn::Secondary, pal, enabled);
+            if clicked_in_place(&toggle) || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cleanup_confirm = false;
+            } else if clicked_in_place(&submit) {
                 self.cleanup_confirm = false;
                 self.cleanup_cache();
-            } else {
-                self.cleanup_confirm = true;
             }
+        } else if clicked_in_place(&toggle) {
+            self.cleanup_confirm = true;
         }
         // Build info.
         let build_top = card.top() + 550.0;
@@ -671,14 +689,109 @@ impl Launcher {
             self.set_status("已取消导入。", false);
             return;
         };
-        self.send_store(StoreAction::Import(path, kind));
-        self.set_status("正在导入原版数据…", false);
+        if self.send_store(StoreAction::Import(path, kind)) {
+            self.set_status("正在导入原版数据…", false);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(
+        app: &mut Launcher,
+        ctx: &egui::Context,
+        size: Vec2,
+        time: f64,
+        pointer: Option<(egui::Pos2, bool)>,
+    ) -> egui::FullOutput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        if let Some((pos, pressed)) = pointer {
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        ctx.run_ui(raw, |ui| app.render(ui.ctx()))
+    }
+
+    fn visible_label(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::epaint::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                let pos = text.pos + text.galley.size() * 0.5;
+                (text.galley.text().starts_with(label) && shape.clip_rect.contains(pos))
+                    .then_some(pos)
+            })
+            .unwrap_or_else(|| panic!("missing visible label {label}"))
+    }
+
+    #[test]
+    fn session_log_link_reveals_the_details_and_discards_the_previous_preview() {
+        for size in [Vec2::from(MIN_SIZE), Vec2::from(DESIGN_SIZE)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let mut app =
+                Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+            app.show_page(Page::Sessions);
+            app.data_tab = DataTab::Platform;
+            app.data_log_index = Some(4);
+            app.data_file_preview = Some("旧预览".into());
+            let initial = frame(&mut app, &ctx, size, 0.0, None);
+            let pos = visible_label(&initial, "查看诊断日志");
+            let _ = frame(&mut app, &ctx, size, 0.1, Some((pos, true)));
+            let _ = frame(&mut app, &ctx, size, 0.2, Some((pos, false)));
+            assert_eq!(app.page, Page::Data);
+            assert_eq!(app.data_tab, DataTab::Local);
+            assert_eq!(app.data_category, DataCategory::Logs);
+            assert!(app.data_file_preview.is_none() && app.data_log_index.is_none());
+            let _ = frame(&mut app, &ctx, size, 0.3, None);
+            let _ = frame(&mut app, &ctx, size, 1.3, None);
+            let output = frame(&mut app, &ctx, size, 1.5, None);
+            assert!(!app.reveal_data_detail);
+            visible_label(&output, "日志 · 只读明细");
+        }
+    }
+
+    #[test]
+    fn double_clicking_maintenance_cannot_confirm_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.show_page(Page::Data);
+        let size = vec2(1080.0, 860.0);
+        let initial = frame(&mut app, &ctx, size, 0.0, None);
+        let pos = visible_label(&initial, "清理缓存和日志");
+        for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+            let output = frame(
+                &mut app,
+                &ctx,
+                size,
+                (step + 1) as f64 * 0.045,
+                Some((pos, pressed)),
+            );
+            if step == 1 {
+                assert!(app.cleanup_confirm);
+            }
+            if step == 2 {
+                let confirm = visible_label(&output, "确认清理");
+                assert!(confirm.distance(pos) > 70.0);
+            }
+        }
+        assert!(!app.cleanup_confirm && !app.data_cleanup_pending);
+    }
 
     #[test]
     fn changing_data_tabs_neither_opens_logs_nor_leaves_cleanup_armed() {

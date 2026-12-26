@@ -464,6 +464,22 @@ fn number(value: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+// Zero is a missing platform identifier. Anonymous cards remain independently
+// dismissible, while real numeric ids match both JSON numbers and STT strings.
+fn sc_wire_id(value: &str) -> String {
+    let value = value.trim();
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return limit(value.trim_start_matches('0'));
+    }
+    if value
+        .strip_prefix('-')
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return String::new();
+    }
+    limit(value)
+}
+
 /// Parses a platform colour string such as "#FF00AA" or "#80FF00AA".
 fn hex_color(value: &Value) -> Option<u32> {
     let text = value.as_str()?.trim();
@@ -618,6 +634,9 @@ fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()>
         }
         "SUPER_CHAT_MESSAGE" => {
             let data = &value["data"];
+            if !data.is_object() {
+                return Ok(());
+            }
             let user_info = &data["user_info"];
             // In a snapshot `time` is the remaining interval. In a replayed
             // push it can still be the full duration. Prefer a valid pair.
@@ -636,12 +655,14 @@ fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()>
                 None
             };
             output.push(DanmakuEvent::SuperChat(SuperChat {
-                id: text(&data["id"]),
+                id: sc_wire_id(&text(&data["id"])),
                 user: text(&user_info["uname"]),
                 text: text(&data["message"]),
                 price_cents: number(&data["price"]).saturating_mul(100),
                 duration_secs: if timed {
                     (end - start) as u32
+                } else if data["time"].is_null() {
+                    60
                 } else {
                     number(&data["time"]).clamp(1, 3600) as u32
                 },
@@ -674,11 +695,15 @@ fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()>
         }
         "SUPER_CHAT_MESSAGE_DELETE" => {
             if let Some(ids) = value["data"]["ids"].as_array() {
-                for id in ids
-                    .iter()
-                    .take(MAX_EVENTS_PER_FRAME.saturating_sub(output.len()))
-                {
-                    output.push(DanmakuEvent::DeleteSuperChat(text(id)));
+                let mut seen = std::collections::BTreeSet::new();
+                for id in ids {
+                    if output.len() >= MAX_EVENTS_PER_FRAME {
+                        break;
+                    }
+                    let id = number(id);
+                    if id != 0 && seen.insert(id) {
+                        output.push(DanmakuEvent::DeleteSuperChat(id.to_string()));
+                    }
                 }
             }
         }
@@ -1134,7 +1159,14 @@ impl DouyuDecoder {
                         .map(|s| decode_stt(s))
                         .transpose()?
                         .unwrap_or_default();
-                    let value = |key: &str| nested.get(key).cloned().unwrap_or_default();
+                    let value = |key: &str| {
+                        nested
+                            .get(key)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| fields.get(key))
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                    };
                     let n = |key: &str| {
                         fields
                             .get(key)
@@ -1149,9 +1181,9 @@ impl DouyuDecoder {
                         name_color,
                     ) = douyu_super_chat_colors(price_cents);
                     batch.events.push(DanmakuEvent::SuperChat(SuperChat {
-                        id: limit(&fields.get("vrid").cloned().unwrap_or_default()),
-                        user: limit(&value("nn")),
-                        text: limit(&value("txt")),
+                        id: sc_wire_id(fields.get("vrid").map(String::as_str).unwrap_or_default()),
+                        user: limit(value("nn")),
+                        text: limit(value("txt")),
                         price_cents,
                         duration_secs: if n("cet") == 0 {
                             60
@@ -1160,11 +1192,11 @@ impl DouyuDecoder {
                         },
                         end_time: None,
                         message_trans: String::new(),
-                        face: douyu_face(&value("ic")),
+                        face: douyu_face(value("ic")),
                         face_frame: String::new(),
                         user_level: value("level").parse::<u64>().unwrap_or(0).min(600) as u16,
                         guard_level: 0,
-                        medal: douyu_medal(&value("bnn"), &value("bl")),
+                        medal: douyu_medal(value("bnn"), value("bl")),
                         background_color: 0xedf5ff,
                         background_bottom_color,
                         background_color_start,
@@ -2006,26 +2038,27 @@ pub fn fetch_douyin_emoticons_anonymous() -> Option<rich::EmoticonDictionary> {
     fetch_douyin_emoticons_anonymous_result().ok()
 }
 
+fn douyu_subscriptions(room: &str) -> Result<[Vec<u8>; 2]> {
+    let login = encode_stt(&[("type", "loginreq"), ("roomid", room)]);
+    let group = encode_stt(&[("type", "joingroup"), ("gid", "-9999"), ("rid", room)]);
+    Ok([douyu_packet(&login, false)?, douyu_packet(&group, false)?])
+}
+
 fn douyu_once(
     target: &Target,
     sender: &EventSender,
     cancel: &Cancellation,
     established: &mut Option<Instant>,
 ) -> Result<()> {
-    ensure!(
-        !target.room.is_empty() && target.room.bytes().all(|b| b.is_ascii_digit()),
-        "斗鱼弹幕暂需数字房间号，请先从搜索中选择主播房间"
-    );
+    let room = crate::platforms::douyu_room_id(&target.room)?;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let mut stream = tcp_connect("danmuproxy.douyu.com", 8601, cancel)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let login = encode_stt(&[("type", "loginreq"), ("roomid", &target.room)]);
-    stream.write_all(&douyu_packet(&login, false)?)?;
-    let group = encode_stt(&[
-        ("type", "joingroup"),
-        ("gid", "-9999"),
-        ("rid", &target.room),
-    ]);
-    stream.write_all(&douyu_packet(&group, false)?)?;
+    for frame in douyu_subscriptions(&room)? {
+        stream.write_all(&frame)?;
+    }
     let mut decoder = DouyuDecoder::default();
     let mut buffer = [0; 8192];
     let heartbeat = douyu_packet("type@=mrkl/", false)?;
@@ -2728,6 +2761,85 @@ impl LaneScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn douyu_sc_uses_outer_fields_only_when_inner_fields_are_missing() {
+        for (nested, expected) in [("", "outer"), ("txt@=inner/", "inner"), ("txt@=/", "outer")] {
+            let body = encode_stt(&[
+                ("type", "comm_chatmsg"),
+                ("btype", "voiceDanmu"),
+                ("vrid", "0"),
+                ("txt", "outer"),
+                ("nn", "name"),
+                ("chatmsg", nested),
+            ]);
+            let frame = douyu_packet(&body, true).unwrap();
+            let mut decoder = DouyuDecoder::default();
+            assert!(decoder.push(&frame[..13]).unwrap().events.is_empty());
+            let batch = decoder.push(&frame[13..]).unwrap();
+            let [DanmakuEvent::SuperChat(card)] = batch.events.as_slice() else {
+                panic!("expected one paid message");
+            };
+            assert_eq!(card.text, expected);
+            assert_eq!(card.user, "name");
+            assert!(card.id.is_empty());
+        }
+    }
+
+    #[test]
+    fn bili_invalid_delete_ids_do_not_displace_valid_sc_events() {
+        let mut events = Vec::new();
+        for id in ["0", "00042"] {
+            decode_bili_value(
+                serde_json::json!({"cmd":"SUPER_CHAT_MESSAGE",
+                "data":{"id":id,"message":"synthetic"}}),
+                &mut events,
+            )
+            .unwrap();
+        }
+        let [
+            DanmakuEvent::SuperChat(first),
+            DanmakuEvent::SuperChat(second),
+        ] = events.as_slice()
+        else {
+            panic!("expected both paid messages");
+        };
+        assert!(first.id.is_empty());
+        assert_eq!(first.duration_secs, 60);
+        assert_eq!(second.id, "42");
+        let mut ids = vec![Value::Null; MAX_EVENTS_PER_FRAME];
+        ids.extend(
+            serde_json::json!([0, -5, "bad", [], "00042", 42, "84"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        decode_bili_value(
+            serde_json::json!({"cmd":"SUPER_CHAT_MESSAGE_DELETE",
+            "data":{"ids":ids}}),
+            &mut events,
+        )
+        .unwrap();
+        assert!(
+            matches!(&events[2..], [DanmakuEvent::DeleteSuperChat(a), DanmakuEvent::DeleteSuperChat(b)] if a == "42" && b == "84")
+        );
+    }
+
+    #[test]
+    fn douyu_login_and_group_use_the_same_resolved_room() {
+        let [login, group] = douyu_subscriptions("12345").unwrap();
+        let fields = |frame: &[u8]| {
+            decode_stt(std::str::from_utf8(&frame[12..frame.len() - 1]).unwrap()).unwrap()
+        };
+        let login = fields(&login);
+        let group = fields(&group);
+        assert_eq!(login["type"], "loginreq");
+        assert_eq!(login["roomid"], "12345");
+        assert_eq!(group["type"], "joingroup");
+        assert_eq!(group["rid"], login["roomid"]);
+        assert_eq!(group["gid"], "-9999");
+    }
+
     #[test]
     fn active_sc_requires_real_ids_and_valid_intervals() {
         let body = serde_json::json!({"code":0,"data":{"list":[

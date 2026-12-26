@@ -6,7 +6,27 @@ use super::*;
 const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 40.0;
 
+/// Snapshots are newest first. A failed retry or a player that switched media
+/// must not hide another window that is still playing the same room.
+pub(super) fn home_sessions(mut sessions: Vec<SessionSnapshot>) -> Vec<SessionSnapshot> {
+    sessions.sort_by_key(|row| (row.phase.is_terminal(), row.phase != SessionPhase::Playing));
+    let mut seen = BTreeSet::new();
+    sessions.retain(|row| seen.insert((row.target.platform, row.target.room.clone())));
+    sessions
+}
+
 impl Launcher {
+    pub(super) fn session_labels(&self, session: &SessionSnapshot) -> (Player, &'static str) {
+        let launch = self.session_launch.get(&session.id);
+        let player = launch.map(|entry| entry.player).unwrap_or(session.player);
+        let buffer = match (player, launch) {
+            (Player::Mpv, Some(launch)) => launch.settings.playback.buffer_mode.label(),
+            (Player::Mpv, None) => "缓冲待确认",
+            (Player::PotPlayer, _) => "播放器默认",
+        };
+        (player, buffer)
+    }
+
     pub(super) fn sessions_workbench_page(
         &mut self,
         ui: &mut Ui,
@@ -20,7 +40,7 @@ impl Launcher {
                 ui.heading("正在观看 / 最近打开");
                 ui.checkbox(&mut self.health_prompts, "播放异常提示").on_hover_text("仅控制本次运行的提醒。PotPlayer 无人值守恢复需在播放与恢复设置中单独开启。");
             });
-            let snapshots = self.sessions.snapshots();
+            let mut snapshots = self.sessions.snapshots();
             if snapshots.iter().any(|s| s.phase == SessionPhase::Playing) {
                 context.request_repaint_after(std::time::Duration::from_secs(1));
             }
@@ -84,13 +104,13 @@ impl Launcher {
                         else { "异常标记未保存，请检查日志目录写入权限。" }, !saved);
                 }
                 if ui.button("查看诊断日志").clicked() {
-                    self.show_page(Page::Data);
-                    self.data_tab = crate::gui::data_page::DataTab::Local;
-                    self.data_category = crate::gui::data_page::DataCategory::Logs;
-                    self.data_detail = true;
-                    self.refresh_data_snapshot();
+                    self.open_log_details();
                 }
-                if ui.button("清除已结束记录").clicked() { self.sessions.clear_finished(); }
+                if ui.button("清除已结束记录").clicked() {
+                    let removed = self.sessions.clear_finished();
+                    snapshots = self.sessions.snapshots();
+                    self.set_status(format!("已清除 {removed} 条已结束会话。"), false);
+                }
             });
             ui.small("重开保留原播放器、画质、缓冲和弹幕选项；停止与重新同步仅影响所选本程序会话。");
             ui.add_space(8.0);
@@ -98,6 +118,9 @@ impl Launcher {
             let table = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
             self.session_table(ui, table, context, pal, &snapshots, self.session_selected.clone().as_deref());
             ui.allocate_space(vec2(table.width(), height + 8.0));
+            let selected = self.session_selected.as_ref()
+                .and_then(|id| snapshots.iter().find(|row| &row.id == id));
+            if selected.is_none() { self.session_selected = None; }
             if let Some(session) = selected {
                 ui.strong(format!("{} · {}", session.room_state.label(), session.phase.label()));
                 ui.label(self.sessions.player_metrics(&session.id, false));
@@ -175,12 +198,24 @@ impl Launcher {
         rounded(ui.painter(), table, 10.0, pal.card);
         rounded_stroke(ui.painter(), table, 10.0, Stroke::new(1.0_f32, pal.border));
         let headers = ["房间", "播放器", "直播状态", "画质", "缓冲"];
-        let fractions = [0.40_f32, 0.20, 0.18, 0.11, 0.11];
         let inner_width = table.width() - 2.0;
+        // Fixed percentages clipped the phase and buffer even at 100% on a
+        // 760px window. Reserve enough space for the labels at the active font.
+        let body_font = font(11.0);
+        let width = |value: &str, share: f32| {
+            (measure(ui.painter(), value, &body_font).ceil() + 22.0).max(inner_width * share)
+        };
+        let player = width("potplayer", 0.15);
+        let status = width("绑定播放进程", 0.16);
+        let quality = width(quality_label(Quality::Best), 0.12);
+        let buffer = width("播放器默认", 0.12) + 8.0;
+        let room = inner_width - player - status - quality - buffer;
         let mut columns = [Rect::NOTHING; 5];
         let mut x = table.left() + 1.0;
-        for (index, fraction) in fractions.into_iter().enumerate() {
-            let column_width = inner_width * fraction;
+        for (index, column_width) in [room, player, status, quality, buffer]
+            .into_iter()
+            .enumerate()
+        {
             columns[index] =
                 Rect::from_min_size(pos2(x, table.top()), vec2(column_width, HEADER_H));
             x += column_width;
@@ -224,7 +259,7 @@ impl Launcher {
                     origin + vec2(0.0, index as f32 * ROW_H),
                     vec2(list.width(), ROW_H),
                 );
-                let id = ui.id().with(("session-row", index));
+                let id = ui.id().with(("session-row", &session.id));
                 let response = ui.interact(row, id, Sense::click());
                 let is_selected = selected_id == Some(session.id.as_str());
                 if is_selected {
@@ -232,102 +267,77 @@ impl Launcher {
                 } else if response.hovered() {
                     rounded(ui.painter(), row, 6.0, pal.hover);
                 }
-                if response.clicked() {
+                if clicked_in_place(&response) {
                     select = Some(session.id.clone());
-                }
-                if response.double_clicked() {
-                    reopen = Some(session.id.clone());
-                }
-                // Column cells: the player and buffer come from the recorded
-                // launch options when available, otherwise from the session and
-                // current preferences.
-                let launch = self.session_launch.get(&session.id);
-                let player = launch.map(|launch| launch.player).unwrap_or(session.player);
-                let buffer = launch
-                    .map(|launch| launch.settings.playback.buffer_mode)
-                    .unwrap_or(self.snapshot.settings.playback.buffer_mode);
-                let buffer_label = if player == Player::PotPlayer {
-                    "播放器默认"
-                } else {
-                    buffer.label()
-                };
-                let cells = [
-                    (
-                        format!("{}", session.target),
-                        format!(
-                            "{} · {}",
-                            session.target.platform.label(),
-                            session.target.room
-                        ),
-                    ),
-                    (player.to_string(), player.to_string()),
-                    (
-                        session.room_state.label().to_owned(),
-                        format!("{} · {}", session.room_state.label(), session.phase.label()),
-                    ),
-                    (
-                        quality_label(session.target.quality).to_owned(),
-                        quality_label(session.target.quality).to_owned(),
-                    ),
-                    (buffer_label.to_owned(), buffer_label.to_owned()),
-                ];
-                for (column_index, (_cell, second)) in cells.into_iter().enumerate() {
-                    let cell_rect = Rect::from_min_size(
-                        pos2(columns[column_index].left() + 12.0, row.top()),
-                        vec2(columns[column_index].width() - 20.0, ROW_H),
-                    );
-                    if column_index == 0 {
-                        text_in(
-                            ui.painter(),
-                            Rect::from_min_max(
-                                cell_rect.min,
-                                pos2(cell_rect.right(), cell_rect.center().y),
-                            ),
-                            &session.title,
-                            bold(12.0),
-                            pal.text,
-                            Align2::LEFT_BOTTOM,
-                        );
-                        text_in(
-                            ui.painter(),
-                            Rect::from_min_max(
-                                pos2(cell_rect.left(), cell_rect.center().y),
-                                cell_rect.max,
-                            ),
-                            format!(
-                                "{} · {}",
-                                session.target.platform.label(),
-                                session.target.room
-                            ),
-                            font(10.5),
-                            pal.text_secondary,
-                            Align2::LEFT_TOP,
-                        );
-                    } else {
-                        let color = if column_index == 2 {
-                            if session.phase.can_stop() {
-                                pal.success
-                            } else if matches!(
-                                session.phase,
-                                crate::sessions::SessionPhase::Failed
-                                    | crate::sessions::SessionPhase::Interrupted
-                            ) {
-                                pal.danger
-                            } else {
-                                pal.text_secondary
-                            }
-                        } else {
-                            pal.text_secondary
-                        };
-                        text_in(
-                            ui.painter(),
-                            cell_rect,
-                            &second,
-                            font(11.0),
-                            color,
-                            Align2::LEFT_CENTER,
-                        );
+                    if response.double_clicked() {
+                        reopen = Some(session.id.clone());
                     }
+                }
+                let (player, buffer) = self.session_labels(session);
+                let cell = |i: usize| {
+                    Rect::from_min_size(
+                        pos2(columns[i].left() + 12.0, row.top()),
+                        vec2(columns[i].width() - 20.0, ROW_H),
+                    )
+                };
+                let top = |i| Rect::from_min_max(cell(i).min, cell(i).right_center());
+                let bottom = |i| Rect::from_min_max(cell(i).left_center(), cell(i).max);
+                let room = format!(
+                    "{} · {}",
+                    session.target.platform.label(),
+                    session.target.room
+                );
+                response.on_hover_text(format!("{}\n{room}", session.title));
+                text_in(
+                    ui.painter(),
+                    top(0),
+                    &session.title,
+                    bold(12.0),
+                    pal.text,
+                    Align2::LEFT_BOTTOM,
+                );
+                text_in(
+                    ui.painter(),
+                    bottom(0),
+                    room,
+                    font(10.5),
+                    pal.text_secondary,
+                    Align2::LEFT_TOP,
+                );
+                let state_color = match session.phase {
+                    SessionPhase::Playing => pal.success,
+                    SessionPhase::Failed | SessionPhase::Interrupted => pal.danger,
+                    _ => pal.text_secondary,
+                };
+                text_in(
+                    ui.painter(),
+                    top(2),
+                    session.phase.label(),
+                    body_font.clone(),
+                    state_color,
+                    Align2::LEFT_BOTTOM,
+                );
+                text_in(
+                    ui.painter(),
+                    bottom(2),
+                    session.room_state.label(),
+                    font(10.5),
+                    pal.text_secondary,
+                    Align2::LEFT_TOP,
+                );
+                for (i, label) in [
+                    (1, player.to_string()),
+                    (3, quality_label(session.target.quality).to_owned()),
+                    (4, buffer.to_owned()),
+                ] {
+                    text_in(
+                        ui.painter(),
+                        cell(i),
+                        label,
+                        body_font.clone(),
+                        pal.text_secondary,
+                        Align2::LEFT_CENTER,
+                    );
                 }
             }
             if !has_rows {
@@ -383,4 +393,136 @@ fn sync_diagnostics(relay: &crate::playback::RelayTelemetry) -> String {
         relay.timeline_exhausted,
         relay.policy_rejections
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_session(id: &str) -> SessionSnapshot {
+        let now = Timestamp::now();
+        SessionSnapshot {
+            id: id.into(),
+            target: Target::new(Platform::Bili, id).unwrap(),
+            player: Player::Mpv,
+            title: format!("合成会话 {id}"),
+            player_pid: None,
+            phase: SessionPhase::Playing,
+            error: None,
+            potplayer_style_fell_back: false,
+            started_at: now,
+            updated_at: now,
+            ended_at: None,
+            room_state: crate::sessions::SessionRoomState::Live,
+            room_note: String::new(),
+            room_observed_at: Some(now),
+            relay: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_room_retries_and_detached_players_do_not_hide_active_streams() {
+        let active = synthetic_session("111");
+        let mut failed = active.clone();
+        failed.id = "failed".into();
+        failed.phase = SessionPhase::Failed;
+        let mut detached = active.clone();
+        detached.id = "detached".into();
+        detached.phase = SessionPhase::Detached;
+        let mut queued = synthetic_session("222");
+        queued.phase = SessionPhase::Queued;
+        let mut stopped = synthetic_session("333");
+        stopped.phase = SessionPhase::Stopped;
+        let rows = home_sessions(vec![failed, stopped, queued, detached, active]);
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["111", "222", "333"]
+        );
+    }
+
+    #[test]
+    fn narrow_session_table_shows_full_phase_buffer_and_quality_at_multiple_dpis() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        let mut rows = [synthetic_session("111"), synthetic_session("222")];
+        rows[0].phase = SessionPhase::Detached;
+        rows[0].target.quality = Quality::Best;
+        rows[1].phase = SessionPhase::WaitingVerification;
+        rows[1].player = Player::PotPlayer;
+        let table = Rect::from_min_size(pos2(10.0, 10.0), vec2(530.0, 180.0));
+        for pixels_per_point in [1.0, 1.5, 2.0] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, MIN_SIZE.into())),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(pixels_per_point);
+            let output = ctx.run_ui(raw, |ui| {
+                app.session_table(ui, table, &ctx, &app.palette(), &rows, None)
+            });
+            for expected in [
+                "已切换媒体",
+                "等待网页验证",
+                "potplayer",
+                "播放器默认",
+                "缓冲待确认",
+                quality_label(Quality::Best),
+            ] {
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                        if text.galley.text() == expected
+                            && text.galley.size().x <= shape.clip_rect.width() + 0.5
+                            && shape.clip_rect.height() > 0.0)
+                    }),
+                    "clipped {expected} at {pixels_per_point}×"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_selection_ignores_moved_rows_until_a_new_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        let mut rows = [synthetic_session("111"), synthetic_session("222")];
+        let table = Rect::from_min_size(pos2(10.0, 10.0), vec2(840.0, 240.0));
+        let pos = table.min + vec2(40.0, HEADER_H + ROW_H * 0.5);
+        for (step, pressed) in [None, Some(true), Some(false), Some(true), Some(false)]
+            .into_iter()
+            .enumerate()
+        {
+            if step == 2 {
+                rows.swap(0, 1);
+            }
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into())),
+                time: Some(step as f64 * 0.3),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run_ui(raw, |ui| {
+                app.session_table(ui, table, &ctx, &app.palette(), &rows, None)
+            });
+            if step == 2 {
+                assert!(
+                    app.session_selected.is_none(),
+                    "release over another session must be ignored"
+                );
+            }
+        }
+        assert_eq!(app.session_selected.as_deref(), Some("222"));
+    }
 }

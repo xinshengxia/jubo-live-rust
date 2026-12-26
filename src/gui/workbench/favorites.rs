@@ -6,7 +6,7 @@
 //! "开始看直播" page, so no separate play page is needed.
 
 use super::*;
-use crate::core::{BufferMode, Enhancement, Player, Quality, ScMode, Settings};
+use crate::core::{BufferMode, Player, Quality, ScMode, Settings};
 use crate::sessions::SessionPhase;
 
 const CARD_HEIGHT: f32 = 160.0;
@@ -15,20 +15,24 @@ const CARD_INSET: f32 = 2.0;
 const CARD_GAP: f32 = 12.0;
 const CARD_RADIUS: f32 = 11.0;
 const CARD_INNER: f32 = 12.0;
+const HOME_SIDE_WIDTH: f32 = 992.0;
+const HOME_STACK_HEIGHT: f32 = 190.0;
 
-const QUALITY_ITEMS: [&str; 3] = ["原画优先", "高画质", "流畅"];
-const DANMAKU_ITEMS: [&str; 3] = ["跟随设置", "开启", "关闭"];
 const SC_ITEMS: [&str; 4] = ["完整卡片", "紧凑模式", "角标模式", "关闭"];
-const ENHANCE_ITEMS: [&str; 4] = ["无", "轻度", "高质量", "多开省资源"];
 
 impl Launcher {
+    pub(super) fn change_quick_sc(&mut self, mode: ScMode) {
+        if mode != self.overlay_draft.sc_mode && self.send_store(StoreAction::SaveScMode(mode)) {
+            self.quick_sc_pending = Some(mode);
+            self.overlay_draft.sc_mode = mode;
+        }
+    }
+
     /// Launch settings for this playback: the two "本次" overrides (buffer,
     /// danmaku on/off) are applied on top of the saved preferences.
     pub(crate) fn launch_settings(&self) -> Settings {
         let mut settings = self.snapshot.settings.clone();
-        settings.playback.buffer_mode = self
-            .launch_buffer
-            .unwrap_or(self.playback_draft.buffer_mode);
+        settings.playback.buffer_mode = self.launch_buffer_mode();
         settings.playback.enhancement = self.playback_draft.enhancement;
         settings.playback.economical_render = self.launch_economical;
         settings.playback.pot_resume = self.launch_pot_resume;
@@ -216,12 +220,13 @@ impl Launcher {
             }
         }
 
-        if host.height() < 570.0 || host.width() < 810.0 {
+        let compact = host.height() < 570.0 || host.width() < 810.0;
+        if compact || host.width() < HOME_SIDE_WIDTH {
             let mut area = child(ui, host);
             scroll_area(&mut area, "favorites-page", |ui| {
                 let page =
                     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), host.height()));
-                let bottom = self.favorites_body(ui, page, context, pal, true);
+                let bottom = self.favorites_body(ui, page, context, pal, compact);
                 ui.allocate_space(vec2(page.width(), bottom - page.top()));
             });
         } else {
@@ -419,10 +424,7 @@ impl Launcher {
         {
             self.quality = [Quality::Best, Quality::High, Quality::Low][quality];
         }
-        let mut buffer = self
-            .launch_buffer
-            .unwrap_or(self.playback_draft.buffer_mode)
-            .index();
+        let mut buffer = self.launch_buffer_mode().index();
         if dropdown(
             ui,
             combos[1].1,
@@ -436,14 +438,13 @@ impl Launcher {
         {
             self.launch_buffer = Some(BufferMode::ALL[buffer]);
         }
-        let launch_danmaku_text = ["跟随设置", "开启", "关闭"];
-        let mut danmaku = self.launch_danmaku as usize;
+        let mut danmaku = self.launch_danmaku.min(2) as usize;
         if dropdown(
             ui,
             combos[2].1,
             "launch-danmaku",
             &mut danmaku,
-            &launch_danmaku_text,
+            &DANMAKU_ITEMS,
             pal,
         )
         .changed()
@@ -459,46 +460,9 @@ impl Launcher {
         };
         if dropdown(ui, combos[3].1, "launch-sc", &mut sc, &sc_items, pal).changed() {
             let mode = [ScMode::Full, ScMode::Compact, ScMode::Badge, ScMode::Off][sc];
-            if mode != self.overlay_draft.sc_mode {
-                self.overlay_draft.sc_mode = mode;
-                self.send_store(StoreAction::SaveScMode(mode));
-                self.set_status("SC 显示模式已保存为偏好。", false);
-            }
+            self.change_quick_sc(mode);
         }
-        let mut enhance = if self.launch_economical {
-            3
-        } else {
-            match self.playback_draft.enhancement {
-                Enhancement::Off => 0,
-                Enhancement::Light => 1,
-                Enhancement::High => 2,
-            }
-        };
-        if dropdown(
-            ui,
-            combos[4].1,
-            "launch-enhance",
-            &mut enhance,
-            &ENHANCE_ITEMS,
-            pal,
-        )
-        .changed()
-        {
-            self.launch_economical = enhance == 3;
-            if self.launch_economical {
-                self.set_status(
-                    "已启用 mpv 多开省资源，缩放画质会降低。仅本次运行有效。",
-                    false,
-                );
-            } else if let Some(&value) =
-                [Enhancement::Off, Enhancement::Light, Enhancement::High].get(enhance)
-                && value != self.playback_draft.enhancement
-            {
-                self.playback_draft.enhancement = value;
-                self.send_store(StoreAction::SaveEnhancement(value));
-                self.set_status("mpv 画质增强已保存为偏好。", false);
-            }
-        }
+        self.enhancement_dropdown(ui, combos[4].1, "launch-enhance", pal);
         let note_height = 24.0_f32.max(18.0);
         let hint_rect = Rect::from_min_size(
             launch_origin + vec2(pad, y),
@@ -514,7 +478,10 @@ impl Launcher {
                 self.show_page(Page::Players);
                 self.player_edit = Player::Mpv;
                 self.discover_tool(file_dialog::ToolKind::Mpv, context);
-                if self.tool_choices.is_empty() && !self.tool_setup_busy {
+                if self.tool_choices.is_empty()
+                    && !self.tool_setup_busy
+                    && self.storage_pending == 0
+                {
                     self.player_edit = Player::PotPlayer;
                     self.discover_tool(file_dialog::ToolKind::PotPlayer, context);
                 }
@@ -585,25 +552,26 @@ impl Launcher {
         }
         // ---- favourites section header ----------------------------------
         y = launch_bottom + 12.0;
-        let mut platform_favorites: Vec<(usize, String, Target)> = self
+        let mut platform_favorites: Vec<usize> = self
             .snapshot
             .favorites
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.target.platform == self.platform)
-            .map(|(index, entry)| (index, entry.name.clone(), entry.target.clone()))
+            .map(|(index, _)| index)
             .collect();
         // Legacy FavoriteRank: 正在直播 → 重播 → 未开播 → 状态未知；同档按名称稳定排序。
         // Badge results repaint the page, so this order updates as checks return.
-        platform_favorites.sort_by(|left, right| {
-            let rank = |target: &Target| {
+        platform_favorites.sort_by_cached_key(|&index| {
+            let entry = &self.snapshot.favorites[index];
+            let rank = if self.badges.is_empty() {
+                3
+            } else {
                 self.badges
-                    .get(&crate::gui::badges::room_key(target))
+                    .get(&crate::gui::badges::room_key(&entry.target))
                     .map_or(3, |badge| badge.favorite_rank())
             };
-            rank(&left.2)
-                .cmp(&rank(&right.2))
-                .then_with(|| left.1.cmp(&right.1))
+            (rank, entry.name.as_str())
         });
         let heading = format!(
             "{} 收藏 {} 个 · 本地收藏",
@@ -701,7 +669,7 @@ impl Launcher {
         }
         y += 30.0 + 6.0;
         // ---- grid + home column -----------------------------------------
-        let wide_tail = inner >= 960.0;
+        let wide_tail = width >= HOME_SIDE_WIDTH;
         let home_width = if wide_tail {
             320.0_f32.min((inner / 4.0).max(280.0))
         } else {
@@ -718,13 +686,19 @@ impl Launcher {
         let available = height - y - 4.0 - hint_line - 4.0;
         if short {
             browser_height = available.clamp(96.0, 260.0);
+        } else if !wide_tail {
+            // Keep the stacked recent list reachable when the window is tall
+            // enough for cards but too narrow for a second column.
+            browser_height = browser_height.max(available - HOME_STACK_HEIGHT - 6.0);
         } else if available >= two_rows {
             browser_height = available;
         }
         let browser_rect =
             Rect::from_min_size(host.min + vec2(0.0, y), vec2(browser_width, browser_height));
-        if self.favorite_grid(ui, browser_rect, context, pal, &platform_favorites, short) && short {
-            // The compact layout has a second, outer scroll area.
+        if self.favorite_grid(ui, browser_rect, context, pal, &platform_favorites, short)
+            && (short || !wide_tail)
+        {
+            // The stacked layout has a second, outer scroll area.
             ui.scroll_to_rect(browser_rect, None);
         }
         let hint_top = browser_rect.bottom() + 4.0;
@@ -745,7 +719,14 @@ impl Launcher {
         };
         let home_rect = Rect::from_min_size(
             host.min + vec2(if wide_tail { width - home_width } else { 0.0 }, home_top),
-            vec2(home_width, if wide_tail { browser_height } else { 190.0 }),
+            vec2(
+                home_width,
+                if wide_tail {
+                    browser_height
+                } else {
+                    HOME_STACK_HEIGHT
+                },
+            ),
         );
         self.home_band(ui, home_rect, context, pal);
         // ---- keyboard shortcuts -----------------------------------------
@@ -783,7 +764,7 @@ impl Launcher {
     fn navigate_favorites(
         &mut self,
         ui: &Ui,
-        favorites: &[(usize, String, Target)],
+        favorites: &[usize],
         columns: usize,
     ) -> Option<usize> {
         if favorites.is_empty()
@@ -805,20 +786,18 @@ impl Launcher {
             .into_iter()
             .find(|&key| input.key_pressed(key))
         })?;
-        let current = self.favorite_selected.and_then(|selected| {
-            favorites
-                .iter()
-                .position(|(index, _, _)| *index == selected)
-        });
+        let current = self
+            .favorite_selected
+            .and_then(|selected| favorites.iter().position(|&index| index == selected));
         let position = current.map_or(0, |position| match direction {
             egui::Key::ArrowUp => position.saturating_sub(columns),
             egui::Key::ArrowDown => (position + columns).min(favorites.len() - 1),
             egui::Key::ArrowLeft => position.saturating_sub(1),
             _ => (position + 1).min(favorites.len() - 1),
         });
-        let (index, name, target) = &favorites[position];
-        self.fill_room(name, target);
-        Some(*index)
+        let entry = self.snapshot.favorites[favorites[position]].clone();
+        self.fill_room(&entry.name, &entry.target);
+        Some(position)
     }
 
     /// 3-column card grid (WorkbenchRoomBrowser with Cards=true).
@@ -828,7 +807,7 @@ impl Launcher {
         rect: Rect,
         context: &egui::Context,
         pal: &Pal,
-        favorites: &[(usize, String, Target)],
+        favorites: &[usize],
         compact_rows: bool,
     ) -> bool {
         let painter = ui.painter();
@@ -851,50 +830,82 @@ impl Launcher {
                 1
             };
             reveal = self.navigate_favorites(ui, favorites, columns);
+            // The entire set remains navigable. Build widgets for the viewport
+            // plus one adjacent row on each side for keyboard focus traversal.
+            let rows = favorites.len().div_ceil(columns);
+            let origin = ui.cursor().min;
+            let (offset, height, pitch) = if compact_rows {
+                (0.0, 32.0, 32.0)
+            } else {
+                (inset, CARD_HEIGHT, CARD_HEIGHT + gap)
+            };
+            let row_at = |y: f32| ((y - origin.y - offset) / pitch).floor().max(0.0) as usize;
+            let first = row_at(ui.clip_rect().top()).saturating_sub(1).min(rows);
+            let end = row_at(ui.clip_rect().bottom())
+                .saturating_add(2)
+                .clamp(first, rows);
+            let row_rect = |row: usize| {
+                Rect::from_min_size(
+                    origin + vec2(0.0, offset + row as f32 * pitch),
+                    vec2(client_width, height),
+                )
+            };
+            if let Some(position) = reveal {
+                ui.scroll_to_rect(row_rect(position / columns), None);
+            }
             if compact_rows && !favorites.is_empty() {
-                for (index, name, target) in favorites {
-                    ui.push_id((target.platform, &target.room), |ui| {
-                        ui.horizontal(|ui| {
-                            let selected = self.favorite_selected == Some(*index);
-                            let response = ui.add_sized(
-                                [available - 154.0, 32.0],
-                                egui::Button::selectable(
-                                    selected,
-                                    format!("{}  {}", name, self.badge_label(target).unwrap_or("")),
-                                )
-                                .truncate(),
-                            );
-                            if let Some(note) =
-                                self.badge_notes.get(&crate::gui::badges::room_key(target))
-                            {
-                                note.show(&response);
-                            }
-                            if reveal == Some(*index) || response.gained_focus() {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                self.fill_room(name, target);
-                            }
-                            let mpv = ui.button("mpv");
-                            if mpv.clicked() || response.double_clicked() {
-                                action = Some((*index, false));
-                            }
-                            if ui.button("PotPlayer").clicked() {
-                                action = Some((*index, true));
-                            }
-                        })
+                for position in first..end {
+                    let index = favorites[position];
+                    let entry = self.snapshot.favorites[index].clone();
+                    let (name, target) = (&entry.name, &entry.target);
+                    let rect = row_rect(position);
+                    if ui.is_rect_visible(rect) {
+                        self.track_visible_badge(target);
+                    }
+                    let id = ui
+                        .id()
+                        .with(("favorite-row", target.platform, &target.room));
+                    let mut row = ui.new_child(egui::UiBuilder::new().id(id).max_rect(rect));
+                    row.horizontal(|ui| {
+                        let selected = self.favorite_selected == Some(index);
+                        let response = ui.add_sized(
+                            [available - 154.0, 32.0],
+                            egui::Button::selectable(
+                                selected,
+                                format!("{}  {}", name, self.badge_label(target).unwrap_or("")),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(note) =
+                            self.badge_notes.get(&crate::gui::badges::room_key(target))
+                        {
+                            note.show(&response);
+                        }
+                        if response.gained_focus() {
+                            response.scroll_to_me(None);
+                        }
+                        let clicked = clicked_in_place(&response);
+                        if clicked {
+                            self.fill_room(name, target);
+                        }
+                        let mpv = ui.button("mpv");
+                        if clicked_in_place(&mpv) || (clicked && response.double_clicked()) {
+                            action = Some((index, false));
+                        }
+                        if clicked_in_place(&ui.button("PotPlayer")) {
+                            action = Some((index, true));
+                        }
                     });
                 }
+                ui.allocate_space(vec2(client_width, rows as f32 * pitch));
                 return;
             }
             let card_width = ((available - (columns as f32 - 1.0) * gap) / columns as f32).max(1.0);
-            let rows = favorites.len().div_ceil(columns);
             let content_height = if rows == 0 {
                 0.0
             } else {
                 inset * 2.0 + rows as f32 * CARD_HEIGHT + (rows as f32 - 1.0) * gap
             };
-            let origin = ui.cursor().min;
             if favorites.is_empty() {
                 empty_state(
                     ui,
@@ -904,7 +915,10 @@ impl Launcher {
                     pal,
                 );
             }
-            for (position, (favorite_index, name, target)) in favorites.iter().enumerate() {
+            for position in first * columns..(end * columns).min(favorites.len()) {
+                let favorite_index = favorites[position];
+                let entry = self.snapshot.favorites[favorite_index].clone();
+                let (name, target) = (&entry.name, &entry.target);
                 let row = position / columns;
                 let column = position % columns;
                 let card = Rect::from_min_size(
@@ -919,18 +933,20 @@ impl Launcher {
                     .id()
                     .with(("favorite-card", target.platform, &target.room));
                 let response = ui.interact(card, id, Sense::click());
-                if reveal == Some(*favorite_index) || response.gained_focus() {
+                if response.gained_focus() {
                     response.scroll_to_me(None);
                 }
-                let selected = self.favorite_selected == Some(*favorite_index);
+                let selected = self.favorite_selected == Some(favorite_index);
                 let badge = self.badge_label(target);
                 if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) {
                     note.show(&response);
                 }
-                let texture = ui
-                    .is_rect_visible(card)
-                    .then(|| self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0))
-                    .flatten();
+                let texture = if ui.is_rect_visible(card) {
+                    self.track_visible_badge(target);
+                    self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0)
+                } else {
+                    None
+                };
                 self.paint_room_card(
                     ui,
                     card,
@@ -1014,11 +1030,12 @@ impl Launcher {
                     }
                 }
                 focus_outline(ui, &response, CARD_RADIUS, pal);
-                if response.double_clicked() || mpv_button.clicked() {
-                    action = Some((*favorite_index, false));
-                } else if pot_button.clicked() {
-                    action = Some((*favorite_index, true));
-                } else if response.clicked() || choose_button.clicked() {
+                let clicked = clicked_in_place(&response);
+                if (clicked && response.double_clicked()) || clicked_in_place(&mpv_button) {
+                    action = Some((favorite_index, false));
+                } else if clicked_in_place(&pot_button) {
+                    action = Some((favorite_index, true));
+                } else if clicked || clicked_in_place(&choose_button) {
                     self.fill_room(name, target);
                 }
             }
@@ -1027,7 +1044,11 @@ impl Launcher {
             }
         });
         if let Some((index, potplayer)) = action
-            && let Some((_, _, target)) = favorites.iter().find(|(i, _, _)| *i == index).cloned()
+            && let Some(target) = self
+                .snapshot
+                .favorites
+                .get(index)
+                .map(|entry| entry.target.clone())
         {
             // A failed or cancelled launch should leave Enter pointing at the
             // highlighted room, including its saved quality.
@@ -1283,60 +1304,48 @@ impl Launcher {
         );
         let mut reopen_session: Option<String> = None;
         let mut reopen_history: Option<Target> = None;
-        let snapshots = self.sessions.snapshots();
+        let snapshots = super::sessions::home_sessions(self.sessions.snapshots());
         let mut area = child(ui, list_rect);
         scroll_area(&mut area, "home-session-list", |ui| {
-            let mut rows: Vec<(String, String, String, bool, Option<String>, Option<Target>)> =
-                Vec::new();
-            // sessions.snapshots() is newest-first already; reversing it pushed the
-            // session the user is watching to the bottom of an overflowing list
-            // (user report: "正在看的不在右边显示"). Keep the source order, exactly
-            // like the legacy list (newest/active first).
-            let mut seen_rooms: Vec<String> = Vec::new();
-            for session in snapshots.iter() {
-                // One row per room, newest session wins — the legacy list built a
-                // seen-set from Platform:Room before appending history, so opening
-                // the same room twice never duplicated a row.
-                let key = format!("{}:{}", session.target.platform, session.target.room);
-                if seen_rooms.iter().any(|seen| seen == &key) {
-                    continue;
-                }
-                seen_rooms.push(key);
-                let launch = self.session_launch.get(&session.id);
-                let player = launch.map(|launch| launch.player).unwrap_or(session.player);
+            let mut rows = Vec::new();
+            let mut seen_rooms = BTreeSet::new();
+            for session in snapshots.iter().take(24) {
+                seen_rooms.insert((session.target.platform, session.target.room.as_str()));
+                let (player, buffer) = self.session_labels(session);
                 let phase = session.phase;
                 rows.push((
                     session.title.clone(),
                     format!(
-                        "{} · {} · 播放器默认",
+                        "{} · {} · {}",
                         player,
-                        quality_label(session.target.quality)
+                        quality_label(session.target.quality),
+                        buffer
                     ),
                     phase.label().to_owned(),
-                    phase == SessionPhase::Playing || phase.can_stop(),
+                    phase == SessionPhase::Playing,
                     Some(session.id.clone()),
-                    None,
+                    session.target.clone(),
                 ));
             }
             for entry in self.snapshot.history.iter() {
                 // Deduplicate by room identity, not by display name: two rooms can
                 // share the same title and the name check could also let the same
                 // room appear twice (legacy used Platform:Room).
-                let key = format!("{}:{}", entry.target.platform, entry.target.room);
-                if seen_rooms.iter().any(|seen| seen == &key) {
+                if rows.len() == 24 {
+                    break;
+                }
+                if !seen_rooms.insert((entry.target.platform, entry.target.room.as_str())) {
                     continue;
                 }
-                seen_rooms.push(key);
                 rows.push((
                     entry.name.clone(),
                     format!("{} · {}", entry.target.platform.label(), entry.target.room),
                     format!("最近 · {}", history_time(entry)),
                     false,
                     None,
-                    Some(entry.target.clone()),
+                    entry.target.clone(),
                 ));
             }
-            rows.truncate(24);
             if rows.is_empty() {
                 let empty_card =
                     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 94.0));
@@ -1379,26 +1388,7 @@ impl Launcher {
                 ui.allocate_space(vec2(ui.available_width(), 94.0));
                 return;
             }
-            for (index, (name, meta, room, active, session_id, history_target)) in
-                rows.into_iter().enumerate()
-            {
-                let texture = session_id
-                    .as_ref()
-                    .and_then(|id| {
-                        self.sessions
-                            .snapshots()
-                            .iter()
-                            .find(|session| &session.id == id)
-                            .map(|session| (session.target.platform, session.target.room.clone()))
-                    })
-                    .or_else(|| {
-                        history_target
-                            .as_ref()
-                            .map(|target| (target.platform, target.room.clone()))
-                    })
-                    .and_then(|(platform, room)| {
-                        self.avatar_texture(ui.ctx(), platform, &room, 32.0)
-                    });
+            for (name, meta, room, active, session_id, target) in rows {
                 // Allocate the row before painting. A ScrollArea can only scroll
                 // what the layout reports; painting at a computed offset without
                 // allocating kept the content height near zero, so the overflowing
@@ -1410,8 +1400,15 @@ impl Launcher {
                     )
                     .0;
                 let card = Rect::from_min_size(row_rect.min, vec2(row_rect.width(), card_height));
-                let id = ui.id().with(("home-session", index));
-                let response = ui.interact(card, id, Sense::click());
+                let id = ui
+                    .id()
+                    .with(("home-session", &session_id, target.platform, &target.room));
+                let response = ui.interact(card, id, Sense::hover());
+                let texture = if ui.is_rect_visible(card) {
+                    self.avatar_texture(ui.ctx(), target.platform, &target.room, 32.0)
+                } else {
+                    None
+                };
                 rounded(ui.painter(), card, 10.0, pal.card);
                 rounded_stroke(
                     ui.painter(),
@@ -1428,7 +1425,7 @@ impl Launcher {
                 );
                 let card_pad = 12.0;
                 let avatar_size = 32.0;
-                if compact_card {
+                let reopen_rect = if compact_card {
                     avatar(
                         ui.painter(),
                         Rect::from_min_size(
@@ -1485,18 +1482,10 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                     );
                     let reopen_width = (card.width() / 3.0).min(84.0);
-                    let reopen_rect = Rect::from_min_size(
+                    Rect::from_min_size(
                         pos2(card.right() - card_pad - reopen_width, card.top() + 66.0),
                         vec2(reopen_width, 24.0),
-                    );
-                    if button(ui, reopen_rect, "重新打开", Btn::Secondary, pal, true).clicked()
-                    {
-                        if let Some(id) = session_id.clone() {
-                            reopen_session = Some(id);
-                        } else if let Some(target) = history_target.clone() {
-                            reopen_history = Some(target);
-                        }
-                    }
+                    )
                 } else {
                     avatar(
                         ui.painter(),
@@ -1509,12 +1498,11 @@ impl Launcher {
                         pal,
                     );
                     let text_left = card_pad + avatar_size + 10.0;
-                    let state_width = (card.width() / 4.0)
-                        .clamp(96.0, 150.0)
-                        .min(card.width() / 3.0);
+                    let state_width = (measure(ui.painter(), &room, &font(10.5)) + 16.0)
+                        .clamp(96.0, card.width() / 3.0);
                     let reopen_width = (card.width() / 4.0).min(92.0);
-                    let text_width =
-                        (card.width() - text_left - reopen_width - state_width - 26.0).max(80.0);
+                    let state_left = card.right() - card_pad - reopen_width - 10.0 - state_width;
+                    let text_width = state_left - card.left() - text_left - 10.0;
                     text_in(
                         ui.painter(),
                         Rect::from_min_size(
@@ -1543,32 +1531,43 @@ impl Launcher {
                         pal.text_secondary
                     };
                     ui.painter().circle_filled(
-                        pos2(card.left() + text_left + 3.0, card.top() + 44.0),
+                        pos2(state_left + 3.0, card.center().y),
                         2.5,
                         state_color,
                     );
                     text_in(
                         ui.painter(),
                         Rect::from_min_size(
-                            card.min + vec2(text_left + 10.0, 35.0),
-                            vec2((text_width - 10.0).max(0.0), 18.0),
+                            pos2(state_left + 10.0, card.center().y - 11.0),
+                            vec2(state_width - 10.0, 22.0),
                         ),
                         &room,
                         font(10.5),
                         state_color,
                         Align2::LEFT_CENTER,
                     );
-                    let reopen_rect = Rect::from_min_size(
+                    Rect::from_min_size(
                         pos2(card.right() - card_pad - reopen_width, card.top() + 17.0),
                         vec2(reopen_width, 28.0),
-                    );
-                    if button(ui, reopen_rect, "重新打开", Btn::Secondary, pal, true).clicked()
-                    {
-                        if let Some(id) = session_id.clone() {
-                            reopen_session = Some(id);
-                        } else if let Some(target) = history_target.clone() {
-                            reopen_history = Some(target);
-                        }
+                    )
+                };
+                let mut controls = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id(id.with("reopen"))
+                        .max_rect(reopen_rect),
+                );
+                if clicked_in_place(&button(
+                    &mut controls,
+                    reopen_rect,
+                    "重新打开",
+                    Btn::Secondary,
+                    pal,
+                    true,
+                )) {
+                    if let Some(id) = session_id {
+                        reopen_session = Some(id);
+                    } else {
+                        reopen_history = Some(target);
                     }
                 }
             }
@@ -1576,8 +1575,8 @@ impl Launcher {
         if let Some(id) = reopen_session {
             self.reopen_session(&id, context);
         } else if let Some(target) = reopen_history {
-            let settings = self.snapshot.settings.clone();
-            self.start_playback_with(target, self.player, settings, context);
+            self.set_launch_target(&target);
+            self.start_playback(target, context);
         }
     }
 
@@ -1600,7 +1599,8 @@ impl Launcher {
         let settings = launch
             .map(|launch| launch.settings)
             .unwrap_or_else(|| self.snapshot.settings.clone());
-        self.start_playback_with(session.target.clone(), player, settings, context);
+        self.set_launch_target(&session.target);
+        self.start_playback_with(session.target, player, settings, context);
     }
 }
 
@@ -1611,7 +1611,6 @@ fn compact_guess(inner: f32) -> bool {
 
 /// Deterministic launch-card height, mirroring LayoutWorkbenchFavorites.
 fn launch_card_height(inner: f32, compact: bool) -> f32 {
-    let pad = 16.0;
     let mut y = 8.0;
     y += 30.0 + 8.0;
     y += if compact {
@@ -1647,8 +1646,9 @@ impl Launcher {
             self.set_status("已取消导入。", false);
             return;
         };
-        self.send_store(StoreAction::Import(path, ImportKind::FavoritesOrExport));
-        self.set_status("正在导入收藏…", false);
+        if self.send_store(StoreAction::Import(path, ImportKind::FavoritesOrExport)) {
+            self.set_status("正在导入收藏…", false);
+        }
     }
 
     /// Serialize favourites through the shared transfer module, then ask for a
@@ -1751,6 +1751,94 @@ mod tests {
             });
         }
         (app, dir, context)
+    }
+
+    #[test]
+    fn stacked_history_stays_visible_and_reopening_updates_the_launch_draft() {
+        let (mut app, _dir, ctx) = favorite_app();
+        let target = Target::new(Platform::Huya, "9876").unwrap();
+        app.snapshot.history.push(HistoryEntry {
+            name: "历史房间".into(),
+            target: target.clone(),
+            played_at: None,
+            legacy_time: Some("12-01 12:10".into()),
+        });
+        app.set_launch_target(&app.snapshot.favorites[0].target.clone());
+        app.launch_buffer = Some(BufferMode::FollowLive);
+        let frame = |app: &mut Launcher, mut raw: egui::RawInput| {
+            raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 780.0)));
+            ctx.run_ui(raw, |ui| app.render(ui.ctx()))
+        };
+        let _ = frame(&mut app, raw_input(0.0, vec![]));
+        let output = frame(&mut app, raw_input(0.1, vec![]));
+        let visible = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape
+                        && text.galley.text() == label
+                        && shape.clip_rect.is_positive()
+                    {
+                        return Some(shape.clip_rect);
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing visible label {label}"))
+        };
+        let room = visible("虎牙 · 9876");
+        let state = visible("最近 · 12-01 12:10");
+        let reopen = visible("重新打开");
+        assert!(room.right() < state.left() && state.right() < reopen.left());
+        for input in [
+            click(reopen.center(), true, 0.2),
+            click(reopen.center(), false, 0.3),
+        ] {
+            let _ = frame(&mut app, input);
+        }
+        assert_eq!(app.current_target().unwrap(), target);
+        assert!(app.favorite_selected.is_none());
+        assert!(app.player_setup_for_room.is_some() && app.sessions.snapshots().is_empty());
+    }
+
+    #[test]
+    fn history_reordering_during_a_press_cannot_launch_the_replacement_room() {
+        let (mut app, _dir, ctx) = favorite_app();
+        app.snapshot.history = ["111", "222"]
+            .map(|room| HistoryEntry {
+                name: "同名主播".into(),
+                target: Target::new(Platform::Bili, room).unwrap(),
+                played_at: None,
+                legacy_time: None,
+            })
+            .into();
+        let frame = |app: &mut Launcher, mut raw: egui::RawInput| {
+            raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into()));
+            ctx.run_ui(raw, |ui| app.render(ui.ctx()))
+        };
+        let _ = frame(&mut app, raw_input(0.0, vec![]));
+        let output = frame(&mut app, raw_input(0.1, vec![]));
+        let reopen = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "重新打开" && shape.clip_rect.is_positive() =>
+                {
+                    Some(shape.clip_rect.center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let _ = frame(&mut app, click(reopen, true, 0.2));
+        app.snapshot.history.swap(0, 1);
+        let _ = frame(&mut app, click(reopen, false, 0.3));
+        assert!(app.room_input.is_empty() && app.player_setup_for_room.is_none());
+        for input in [click(reopen, true, 1.0), click(reopen, false, 1.1)] {
+            let _ = frame(&mut app, input);
+        }
+        assert_eq!(app.room_input, "222");
+        assert!(app.player_setup_for_room.is_some() && app.sessions.snapshots().is_empty());
     }
 
     #[test]
@@ -1950,6 +2038,57 @@ mod tests {
             }), "missing setup label {expected}");
         }
         assert!(app.sessions.snapshots().is_empty());
+    }
+
+    #[test]
+    fn ten_thousand_favorites_render_only_the_viewport_and_reveal_the_last_room() {
+        for compact in [false, true] {
+            let (mut app, _dir, ctx) = favorite_app();
+            app.snapshot.favorites = (0..10_000)
+                .map(|i| Favorite {
+                    name: format!("合成长列表 {i:05}"),
+                    target: Target::new(Platform::Bili, (100_000 + i).to_string()).unwrap(),
+                })
+                .collect();
+            let indices: Vec<usize> = (0..app.snapshot.favorites.len()).collect();
+            let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(700.0, 200.0));
+            let draw = |app: &mut Launcher, time, events| {
+                ctx.run_ui(raw_input(time, events), |ui| {
+                    app.favorite_grid(ui, rect, &ctx, &app.palette(), &indices, compact);
+                })
+            };
+            let _ = draw(&mut app, 0.0, vec![]);
+            app.favorite_selected = Some(9_998);
+            let _ = draw(
+                &mut app,
+                0.2,
+                vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+            );
+            assert_eq!(app.favorite_selected, Some(9_999));
+            assert_eq!(app.current_target().unwrap().room, "109999");
+            let _ = draw(&mut app, 1.5, vec![]);
+            let output = draw(&mut app, 2.0, vec![]);
+            let names: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape
+                        && text.galley.text().starts_with("合成长列表")
+                    {
+                        Some((text.galley.text(), shape.clip_rect.height()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(names.len() < 20, "unbounded rows in compact={compact}");
+            assert!(
+                names
+                    .iter()
+                    .any(|(name, height)| name.contains("09999") && *height > 0.0),
+                "missing final room in compact={compact}: {names:?}"
+            );
+        }
     }
 
     #[test]

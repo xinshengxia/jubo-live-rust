@@ -5,6 +5,8 @@ local state = (mp.get_property_native("options/script-opts") or {}).live_title_s
 if not state or state == "" then return end
 local pid = mp.get_property_number("pid")
 if not pid then return end
+local retrying, detached = false, false
+local route_timer, sample_timer
 -- A one-shot, session-local marker. VO feedback is not a measurement of
 -- physical screen output. Stop polling even if this is an audio-only stream.
 if (mp.get_property_native("options/script-opts") or {}).live_title_timing == "yes" then
@@ -14,7 +16,7 @@ if (mp.get_property_native("options/script-opts") or {}).live_title_timing == "y
     mp.register_event("file-loaded", function() file_ms = file_ms or elapsed() end)
     mp.register_event("playback-restart", function() playing_ms = playing_ms or elapsed() end)
     timer = mp.add_periodic_timer(0.02, function()
-        if elapsed() > 45000 then timer:kill(); return end
+        if detached or elapsed() > 45000 then timer:kill(); return end
         if not playing_ms or not mp.get_property_number("time-pos") or
                 not mp.get_property_native("vo-configured") or
                 not mp.get_property_number("vo-presentation-delay") then return end
@@ -29,11 +31,6 @@ end
 local loaded = false
 local started = false
 local generation = 0
-local retrying, detached = false, false
-mp.register_script_message("jubo-retry-state", function(value)
-    retrying = value == "busy"
-    detached = detached or value == "detached"
-end)
 local function number(property, scale, format, signed)
     local value = mp.get_property_number(property)
     if not value or value ~= value or math.abs(value) == math.huge or (not signed and value < 0) then return "-" end
@@ -48,7 +45,7 @@ local function sample()
         values[3] = number("frame-drop-count", 1, "%.0f")
         values[4] = number("demuxer-cache-duration", 1, "%.3f")
     end
-    local f = io.open(state .. ".metrics" .. (now % 2), "wb")
+    local f, _, errno = io.open(state .. ".metrics" .. (now % 2), "wb")
     if f then
         local phase = started and not mp.get_property_native("idle-active") and "playing" or "waiting"
         local mode = "running"
@@ -59,18 +56,39 @@ local function sample()
         elseif mp.get_property_native("idle-active") or not loaded then mode = "idle"
         elseif mp.get_property_native("paused-for-cache") then mode = "buffering" end
         f:write(string.format("v3 %d %d %s %s %s %s %d\n", now, pid,
-            table.concat(values, " "), phase, number("time-pos", 1000, "%.0f"), mode, generation))
+            table.concat(values, " "), phase, detached and "-" or number("time-pos", 1000, "%.0f"), mode, generation))
         f:close()
+    elseif detached and errno == 2 and sample_timer then
+        -- ENOENT on create means the owner removed the session directory.
+        sample_timer:kill()
     end
 end
-mp.register_event("start-file", function() generation = generation + 1; loaded = false; started = false; sample() end)
-mp.register_event("file-loaded", function() loaded = true; sample() end)
-mp.register_event("playback-restart", function() started = true; sample() end)
-mp.register_event("end-file", function() loaded = false; started = false; sample() end)
-mp.add_periodic_timer(1, sample)
+mp.register_script_message("jubo-retry-state", function(value)
+    if detached then return end
+    retrying = value == "busy"
+    if value == "detached" then
+        detached, loaded, started = true, false, false
+        if route_timer then route_timer:kill() end
+        sample()
+    end
+end)
+mp.register_event("start-file", function()
+    if detached then return end
+    generation = generation + 1
+    loaded, started = false, false
+    sample()
+end)
+mp.register_event("file-loaded", function() if not detached then loaded = true; sample() end end)
+mp.register_event("playback-restart", function() if loaded then started = true; sample() end end)
+mp.register_event("end-file", function()
+    if detached then return end
+    loaded = false; started = false; sample()
+end)
+sample_timer = mp.add_periodic_timer(1, sample)
 -- The launcher only writes this file when the Windows playback endpoint changes.
 local route_sequence = 0
 local function follow_default_audio_device()
+    if detached then return end
     local f = io.open(state .. ".audio-route", "rb")
     if not f then return end
     local owner, sequence = (f:read(64) or ""):match("^(%d+) (%d+)\n$")
@@ -88,7 +106,7 @@ local function follow_default_audio_device()
         mp.set_property("audio-device", "auto")
     end
 end
-mp.add_periodic_timer(0.5, follow_default_audio_device)
+route_timer = mp.add_periodic_timer(0.5, follow_default_audio_device)
 mp.register_event("shutdown", function()
     os.remove(state .. ".metrics0")
     os.remove(state .. ".metrics1")

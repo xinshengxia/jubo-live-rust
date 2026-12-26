@@ -43,6 +43,10 @@ pub(super) const NAV_GAP: f32 = 4.0;
 pub(super) const FOOTER_H: f32 = 32.0;
 pub(super) const CONTENT_PAD: f32 = 24.0;
 
+// Both pages edit the same next-launch choices.
+const QUALITY_ITEMS: [&str; 3] = ["原画优先", "高画质", "流畅"];
+const DANMAKU_ITEMS: [&str; 3] = ["跟随设置", "开启", "关闭"];
+
 // ---------------------------------------------------------------------------
 // Palette: the C# ModernTheme dark/light values (danmaku-15-ui.cs).
 // ---------------------------------------------------------------------------
@@ -440,6 +444,17 @@ fn control_id(ui: &mut Ui, kind: &str) -> Id {
     let id = ui.next_auto_id().with(kind);
     ui.skip_ahead_auto_ids(1);
     id
+}
+
+/// egui dispatches a release to the widget identified in the previous
+/// frame. A sorted row may have moved since then, even under a still mouse.
+/// Keyboard and accessibility activation have no pointer to validate.
+fn clicked_in_place(response: &Response) -> bool {
+    response.clicked()
+        && (!response.clicked_by(egui::PointerButton::Primary)
+            || response
+                .interact_pointer_pos()
+                .is_some_and(|pos| response.interact_rect.contains(pos)))
 }
 
 fn focus_outline(ui: &Ui, response: &Response, radius: f32, palette: &Pal) {
@@ -1133,23 +1148,46 @@ impl Launcher {
         Palette::for_mode(self.dark)
     }
 
+    fn local_write_pending(&self) -> bool {
+        self.storage_pending != 0 || self.favorites_export_pending || self.data_cleanup_pending
+    }
+
     /// Frame entry point: background shell, page content and footer status.
     pub(super) fn render(&mut self, context: &egui::Context) {
+        // Both Alt+F4 and the custom title bar deliver a root close event.
+        // Keep the worker alive for the pending write without blocking the UI.
+        if !self.shot_mode
+            && !self.close_after_save
+            && self.local_write_pending()
+            && context.input(|input| input.viewport().close_requested())
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_save = true;
+            self.set_status(
+                "正在保存本地数据，完成后会自动关闭。再次关闭可放弃等待。",
+                false,
+            );
+        }
         self.poll_events();
+        if self.close_after_save {
+            if self.local_write_pending() {
+                context.request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.close_after_save = false;
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         if self.monitoring_playback {
             context.request_repaint_after(Duration::from_secs(2));
         }
         self.maybe_start_health_checks(context);
-        self.schedule_room_badges();
+        self.visible_badges.clear();
         if self.search_refresh_after_login {
             self.search_refresh_after_login = false;
             if self.page == Page::Lookup && !self.searching && !self.search_input.trim().is_empty()
             {
                 self.start_search(context, true);
             }
-        }
-        if !self.badge_pending.is_empty() {
-            context.request_repaint_after(Duration::from_millis(200));
         }
         if self.playing || self.searching || self.verification_pending || self.storage_pending > 0 {
             context.request_repaint_after(Duration::from_millis(100));
@@ -1181,6 +1219,13 @@ impl Launcher {
                 self.content(ui, content, context, &pal);
                 self.window_edges(ui, full, context);
             });
+        self.schedule_room_badges();
+        if !self.badge_pending.is_empty() {
+            context.request_repaint_after(Duration::from_millis(200));
+        } else if !self.visible_badges.is_empty() {
+            // No login, player, or pointer activity is needed to renew badges.
+            context.request_repaint_after(Duration::from_secs(badges::BADGE_UNKNOWN_RETRY_SECS));
+        }
         // Page-owned dialogs render above the shell: the help text and the AI
         // settings both need a visible surface instead of relying on the small
         // footer status line. They stay bound to their page so an off-screen
@@ -1442,7 +1487,7 @@ impl Launcher {
         .clicked()
         {
             if busy {
-                self.tool_cancel.store(true, Ordering::Release);
+                self.cancel_tool_setup();
             } else {
                 self.show_page(Page::Players);
                 self.player_edit = Player::Mpv;

@@ -504,6 +504,7 @@ where
         return Ok(false);
     }
     let started = clock.now_ms();
+    let original = vault.credential_stamp(Platform::Douyin)?;
     if let Err(error) = browser.open(room, cancel) {
         browser.close();
         crate::diag::log(
@@ -527,7 +528,17 @@ where
                     if page_title_loaded(&snapshot.title)
                         && verification_passed(&snapshot.title, &snapshot.cookies)
                     {
-                        import_verified_cookies(vault, &snapshot.cookies)?;
+                        if cancel()
+                            || clock.now_ms().saturating_sub(started) >= deadline
+                            || !vault.refresh_douyin(
+                                &snapshot.cookies,
+                                original.as_deref(),
+                                cancel,
+                            )?
+                        {
+                            return Ok(false);
+                        }
+                        reset_cross_process_cooldown(vault, now_ms());
                         note_verification_success();
                         crate::diag::log(
                             "login",
@@ -1111,6 +1122,77 @@ mod tests {
         .unwrap();
         assert_eq!(lease.cooldown_remaining_ms(1_000_000), 0);
         assert!(lease.begin_automatic_attempt(1_000_000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_refresh_does_not_replace_an_account_with_guests_or_other_sessions() {
+        let (_directory, vault) = temporary_vault();
+        vault
+            .import_captured(Platform::Douyin, &[sessionid(), ttwid()])
+            .unwrap();
+        let saved = vault.credential_stamp(Platform::Douyin).unwrap();
+        for cookies in [
+            vec![ttwid()],
+            vec![ttwid(), cookie("sessionid", "SYNTHETIC_OTHER")],
+        ] {
+            let mut browser = FakeBrowser::new(vec![("合成直播间标题".into(), cookies)]);
+            let clock = FakeClock::new(5000);
+            assert!(!refresh_core(&mut browser, &vault, "123456789", &|| false, &clock).unwrap());
+            assert_eq!(browser.closes.get(), 1);
+            assert_eq!(vault.credential_stamp(Platform::Douyin).unwrap(), saved);
+        }
+        let mut same = FakeBrowser::new(vec![(
+            "合成直播间标题".into(),
+            vec![sessionid(), cookie("ttwid", "SYNTHETIC_NEW_DEVICE")],
+        )]);
+        assert!(
+            refresh_core(
+                &mut same,
+                &vault,
+                "123456789",
+                &|| false,
+                &FakeClock::new(5000)
+            )
+            .unwrap()
+        );
+        assert_ne!(vault.credential_stamp(Platform::Douyin).unwrap(), saved);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_refresh_does_not_undo_an_explicit_login_while_waiting() {
+        let (_dir, vault) = temporary_vault();
+        let original = vault.credential_stamp(Platform::Douyin).unwrap();
+        vault
+            .import_captured(Platform::Douyin, &[sessionid()])
+            .unwrap();
+        let saved = vault.credential_stamp(Platform::Douyin).unwrap();
+        assert!(
+            !vault
+                .refresh_douyin(&[ttwid(), sessionid()], original.as_deref(), || false)
+                .unwrap()
+        );
+        assert_eq!(vault.credential_stamp(Platform::Douyin).unwrap(), saved);
+        vault
+            .import_captured(Platform::Douyin, &[cookie("sessionid", "SYNTHETIC_OTHER")])
+            .unwrap();
+        assert_ne!(vault.credential_stamp(Platform::Douyin).unwrap(), saved);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_refresh_cancellation_during_a_successful_snapshot_prevents_saving() {
+        let (_directory, vault) = temporary_vault();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut browser = FakeBrowser::new(vec![("合成直播间标题".into(), vec![ttwid()])]);
+        browser.cancel = Some(stopped.clone());
+        browser.cancel_after_polls = 1;
+        let cancel = || stopped.load(Ordering::Acquire);
+        let clock = FakeClock::new(5000);
+        assert!(!refresh_core(&mut browser, &vault, "123456789", &cancel, &clock).unwrap());
+        assert_eq!(browser.closes.get(), 1);
+        assert_eq!(vault.credential_stamp(Platform::Douyin).unwrap(), None);
     }
 
     #[cfg(windows)]

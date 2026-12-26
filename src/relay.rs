@@ -254,6 +254,10 @@ pub struct FlowTiming {
     written_at: Option<Instant>,
     #[serde(skip)]
     writing_at: Option<Instant>,
+    // Kept per response so a short concurrent probe cannot replace the
+    // active player's resolution or bitrate in the public snapshot.
+    #[serde(skip)]
+    segment_info: Option<Box<RelayStreamInfo>>,
 }
 
 impl FlowTiming {
@@ -414,6 +418,14 @@ fn snapshot_with_timing(store: &Mutex<RelayStatistics>) -> RelayStatistics {
     for connection in &mut snapshot.connections {
         connection.flow.sample(now);
     }
+    if let Some(active) = snapshot
+        .connections
+        .iter()
+        .rev()
+        .find(|record| record.state == RelayConnectionState::Streaming)
+    {
+        snapshot.stream_info = active.flow.segment_info.as_deref().cloned();
+    }
     snapshot
 }
 
@@ -518,6 +530,7 @@ impl StreamStatistics {
             record.state = RelayConnectionState::Connecting;
             record.waiting_state = None;
             record.flow.video_pts_ms = None;
+            record.flow.segment_info = None;
         });
         if reconnect {
             self.log(
@@ -595,6 +608,9 @@ impl StreamStatistics {
                 }
                 stats.forwarded_tags = stats.forwarded_tags.saturating_add(media_tags);
                 record.forwarded_tags = record.forwarded_tags.saturating_add(media_tags);
+                if record.state != RelayConnectionState::Streaming {
+                    stats.stream_info = record.flow.segment_info.as_deref().cloned();
+                }
                 record.state = RelayConnectionState::Streaming;
             }
         });
@@ -704,10 +720,13 @@ impl StreamStatistics {
         }
     }
 
-    /// Replace the media summary when an actual upstream segment supplies one.
+    /// Commit the summary only once media from this response reaches a player.
     fn stream_info(&self, info: RelayStreamInfo) {
-        self.update(|stats, _| {
-            stats.stream_info = Some(info);
+        self.update(|stats, record| {
+            if record.state == RelayConnectionState::Streaming {
+                stats.stream_info = Some(info.clone());
+            }
+            record.flow.segment_info = Some(Box::new(info));
         });
     }
 
@@ -921,6 +940,16 @@ impl PlayerLifetime {
         }
     }
 
+    fn mpv_detached(&self, state: &Path) -> bool {
+        let pid = self
+            .process
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|process| process.pid);
+        pid.is_some_and(|pid| crate::player_metrics::mpv_detached(state, pid))
+    }
+
     fn registered(&self) -> bool {
         self.process
             .lock()
@@ -1039,6 +1068,20 @@ impl RelayServer {
     }
 
     pub fn run(self) -> Result<()> {
+        // The relay outlives a CLI/GUI launcher. A still-running player can
+        // leave the live stream for a local file without exiting its process.
+        let mpv_state = if self.config.require_player_registration
+            && matches!(
+                self.config.prefetch,
+                Some(PrefetchMode::Mpv | PrefetchMode::FollowLive)
+            ) {
+            std::env::var(crate::playback::RELAY_MPV_SESSION)
+                .ok()
+                .and_then(|name| crate::playback::HintPaths::relay_mpv_state(&name))
+        } else {
+            None
+        };
+        let mut next_media_check = Instant::now();
         let warmup = prefetch::Warmup::start(&self.config, self.resolver.clone());
         let mut expired = false;
         let active = Arc::new(AtomicUsize::new(0));
@@ -1049,11 +1092,18 @@ impl RelayServer {
             if !expired {
                 expired = warmup.expire();
             }
-            if self.player_lifetime.should_exit() {
+            let detached = mpv_state.as_deref().is_some_and(|state| {
+                if Instant::now() < next_media_check {
+                    return false;
+                }
+                next_media_check = Instant::now() + Duration::from_secs(1);
+                self.player_lifetime.mpv_detached(state)
+            });
+            if detached || self.player_lifetime.should_exit() {
                 relay_log(
                     self.config.log_dir.as_deref(),
                     diag::Level::Info,
-                    "player lifetime ended; relay stopping",
+                    "player exited or left the stream; relay stopping",
                 );
                 return Ok(());
             }
@@ -2619,11 +2669,11 @@ fn pump_response(
             }
             let response = match prepared.unwrap_or_else(|| {
                 open_upstream(&resolved, config)
+                    .inspect_err(|_| resolver.discard_failed_stream(&resolved))
                     .map(|response| Box::new(response) as prefetch::Body)
             }) {
                 Ok(response) => response,
                 Err(error) if error.downcast_ref::<UpstreamPolicy>().is_some() => {
-                    resolver.discard_failed_stream(&resolved);
                     // Persist the redacted rule/stage/host/status before closing:
                     // this is the evidence needed to review a CDN policy gap.
                     if let Some(policy) = error.downcast_ref::<UpstreamPolicy>() {
@@ -2635,10 +2685,7 @@ fn pump_response(
                     );
                     return Err(error);
                 }
-                Err(_) => {
-                    resolver.discard_failed_stream(&resolved);
-                    break 'segment RelayFailure::ConnectFailed;
-                }
+                Err(_) => break 'segment RelayFailure::ConnectFailed,
             };
             let now = Instant::now();
             let mut upstream = BufReader::with_capacity(
@@ -2846,6 +2893,30 @@ fn pump_response(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn independent_relay_ignores_detachment_from_a_different_session_or_player() {
+        let lifetime = PlayerLifetime {
+            required: true,
+            registration_deadline: Instant::now() + Duration::from_secs(10),
+            process: Mutex::new(None),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("session");
+        let slot = dir.path().join("session.metrics1");
+        let pid = std::process::id();
+        let stamp = jiff::Timestamp::now().as_second();
+        let marker = |owner| format!("v3 {stamp} {owner} - - - - waiting - detached 2\n");
+        std::fs::write(&slot, marker(pid)).unwrap();
+        assert!(!lifetime.mpv_detached(&state));
+        lifetime.register(pid).unwrap();
+        assert!(lifetime.mpv_detached(&state));
+        assert!(!lifetime.mpv_detached(&dir.path().join("other")));
+        std::fs::write(&slot, marker(pid + 1)).unwrap();
+        assert!(!lifetime.mpv_detached(&state));
+        assert!(!lifetime.should_exit());
+    }
+
     #[test]
     fn relay_batching_never_waits_on_an_incomplete_tag() {
         let tag = flv::FlvTag::new(9, 100, &[0x27; 70000]).unwrap();
@@ -2909,6 +2980,64 @@ mod tests {
         assert_eq!(snapshot.forwarded_tags, STABLE_MEDIA_TAGS);
         assert_eq!(destination, b"synthetic media batch");
         assert!(!stable);
+    }
+
+    #[test]
+    fn probe_metadata_does_not_override_the_active_media_summary() {
+        let store = Arc::new(Mutex::new(RelayStatistics::default()));
+        let width = || snapshot_with_timing(&store).stream_info.map(|i| i.width);
+        let info = |width| RelayStreamInfo {
+            width,
+            ..Default::default()
+        };
+        let primary = StreamStatistics::begin(store.clone(), None);
+        primary.attempt(false);
+        primary.stream_info(info(1920));
+        assert_eq!(width(), None);
+        primary.forwarded(256, true);
+        assert_eq!(width(), Some(1920));
+        let probe = StreamStatistics::begin(store.clone(), None);
+        probe.attempt(false);
+        probe.stream_info(info(640));
+        probe.forwarded(32, false);
+        assert_eq!(width(), Some(1920));
+        probe.forwarded(256, true);
+        assert_eq!(width(), Some(640));
+        drop(probe);
+        assert_eq!(width(), Some(1920));
+        primary.attempt(true);
+        primary.forwarded(256, true);
+        assert_eq!(width(), None);
+        primary.stream_info(info(1280));
+        assert_eq!(width(), Some(1280));
+    }
+
+    #[test]
+    fn failed_probe_does_not_override_the_current_stream_failure_streak() {
+        use crate::playback::RelayTelemetry;
+        let store = Arc::new(Mutex::new(RelayStatistics::default()));
+        let telemetry = || RelayTelemetry::from_statistics(&snapshot_with_timing(&store));
+        let primary = StreamStatistics::begin(store.clone(), None);
+        primary.attempt(false);
+        primary.forwarded(256, true);
+        let probe = StreamStatistics::begin(store.clone(), None);
+        for attempt in 1..=3 {
+            probe.attempt(attempt > 1);
+            probe.interrupted(RelayFailure::ConnectFailed, attempt, false);
+        }
+        assert_eq!(telemetry().state, "streaming");
+        assert_eq!(telemetry().consecutive_failures, 0);
+        probe.finish(RelayConnectionState::PlayerDisconnected, None);
+        drop(probe);
+        primary.interrupted(RelayFailure::ReadFailed, 1, false);
+        assert_eq!(telemetry().consecutive_failures, 1);
+        primary.attempt(true);
+        primary.forwarded(256, true);
+        primary.stable();
+        let current = telemetry();
+        assert_eq!(current.state, "streaming");
+        assert_eq!(current.consecutive_failures, 0);
+        assert_eq!(current.failures, 4);
     }
 
     #[test]
