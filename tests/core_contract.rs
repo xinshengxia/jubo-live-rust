@@ -21,6 +21,10 @@ fn official_urls_and_prefixed_rooms_have_the_same_identity() {
             "huya:example_room-1",
         ),
         ("https://www.huya.com/910323/extra", "huya:910323"),
+        ("https://m.huya.com/7777?from=share", "huya:7777"),
+        ("https://m.huya.com/example_room-1/", "huya:example_room-1"),
+        ("https://www.huya.com/search_room", "huya:search_room"),
+        ("https://www.douyu.com/user7777", "douyu:user7777"),
         ("http://www.douyu.com/example123", "douyu:example123"),
         ("https://m.douyu.com/123456", "douyu:123456"),
         ("https://www.douyin.com/987654", "douyin:987654"),
@@ -55,6 +59,11 @@ fn target_rejects_spoofed_hosts_paths_credentials_and_invalid_rooms() {
         "https://live.bilibili.com/blanc",
         "https://live.bilibili.com/blanc/",
         "https://m.douyu.com/",
+        "https://m.huya.com.example.invalid/7777",
+        "https://www.huya.com/search?hsk=fixture",
+        "https://m.huya.com/g/example",
+        "https://www.douyu.com/search/?kw=fixture",
+        "https://www.douyu.com/betard/7777",
         "https://www.douyin.com/not-a-room",
         "https://live.douyin.com/%31%32%33",
     ] {
@@ -344,6 +353,50 @@ fn structured_and_legacy_history_imports_do_not_invent_dates_or_displace_recent_
             .import_legacy_history_json(r#"{"huya":[{"Room":"bili:2","Name":"Wrong platform"}]}"#)
             .is_err()
     );
+}
+
+#[test]
+fn csharp_history_import_merges_platforms_by_utc_and_keeps_old_display_times() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("store")).unwrap();
+    store.record_play("Local".into(), target("bili:1")).unwrap();
+    let result = store
+        .import_legacy_history_json(
+            r#"{
+              "bili":[
+                {"Room":"1","Name":"Existing","AtUtcTicks":638712864000000002,"EventId":"old"},
+                {"Room":"2","Name":"Earlier","At":"01-01 08:00","AtUtcTicks":638712864000000001,"EventId":"synthetic-writer"},
+                {"Room":"3","Name":"Legacy","At":"10-01 12:30","AtUtcTicks":0,"EventId":null}
+              ],
+              "huya":[{"Room":"example","Name":"","AtUtcTicks":638713728000000000,"EventId":"other"}],
+              "douyu":[{"Room":"example","Name":null,"AtUtcTicks":-1}]
+            }"#,
+        )
+        .unwrap();
+    assert_eq!((result.history_added, result.history_skipped), (4, 1));
+    let rows = store.history();
+    assert_eq!(rows[0].name, "Local");
+    assert_eq!(rows[1].name, "huya:example");
+    assert_eq!(
+        rows[2].played_at.unwrap().to_string(),
+        "2025-01-01T00:00:00.0000001Z"
+    );
+    assert!(rows[2].legacy_time.is_none());
+    assert_eq!(rows[3].legacy_time.as_deref(), Some("10-01 12:30"));
+    assert!(rows[3].played_at.is_none());
+    assert_eq!(rows[4].name, "douyu:example");
+    assert!(rows[4].played_at.is_none());
+    let state = dir.path().join("store/state.json");
+    let original = fs::read_to_string(&state).unwrap();
+    assert!(!original.contains("synthetic-writer"));
+    assert!(
+        store
+            .import_legacy_history_json(
+                r#"{"bili":[{"Room":"4","Name":"Unexpected","settings":{}}]}"#
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&state).unwrap(), original);
 }
 
 #[test]

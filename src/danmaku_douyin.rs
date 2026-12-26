@@ -1127,71 +1127,7 @@ pub struct RoomInfo {
     pub owner: String,
 }
 
-const PACE_MARKER: &str = "self.__pace_f.push([";
-const NEXT_MARKER: &str = "self.__next_f.push([";
 const USER_UNIQUE_KEY: &str = "user_unique_id";
-
-fn find_flight_marker(text: &str) -> Option<(usize, usize)> {
-    let pace = text.find(PACE_MARKER);
-    let next = text.find(NEXT_MARKER);
-    match (pace, next) {
-        (Some(pace), Some(next)) if pace <= next => Some((pace, PACE_MARKER.len())),
-        (_, Some(next)) => Some((next, NEXT_MARKER.len())),
-        (Some(pace), None) => Some((pace, PACE_MARKER.len())),
-        (None, None) => None,
-    }
-}
-
-fn json_string_end(bytes: &[u8], quote: usize) -> Option<usize> {
-    let mut escaped = false;
-    let mut cursor = quote.saturating_add(1);
-    while let Some(byte) = bytes.get(cursor) {
-        if *byte == b'\\' {
-            escaped = !escaped;
-            cursor += 1;
-            continue;
-        }
-        if *byte == b'"' && !escaped {
-            return Some(cursor);
-        }
-        escaped = false;
-        cursor += 1;
-    }
-    None
-}
-
-/// Linear scan for `self.__pace_f.push([<digits>,"<JSON string literal>"])`.
-/// The page has two script-ending variants, so no single regex is assumed.
-fn flight_literals(page: &str) -> Vec<&str> {
-    let bytes = page.as_bytes();
-    let mut literals = Vec::new();
-    let mut index = 0_usize;
-    while index < page.len() && literals.len() < MAX_FLIGHT_PAYLOADS {
-        let Some((found, marker_len)) = find_flight_marker(&page[index..]) else {
-            break;
-        };
-        let cursor = index + found + marker_len;
-        let Some(offset) = page[cursor..].find('"') else {
-            break;
-        };
-        if offset > 64 {
-            index = cursor;
-            continue;
-        }
-        let quote = cursor + offset;
-        let head = page[cursor..quote].trim().trim_end_matches(',');
-        if head.is_empty() || !head.bytes().all(|byte| byte.is_ascii_digit()) {
-            index = cursor;
-            continue;
-        }
-        let Some(end) = json_string_end(bytes, quote) else {
-            break;
-        };
-        literals.push(&page[quote..=end]);
-        index = end.saturating_add(1);
-    }
-    literals
-}
 
 fn strip_flight_prefix(payload: &str) -> &str {
     match payload.find(':') {
@@ -1205,14 +1141,6 @@ fn strip_flight_prefix(payload: &str) -> &str {
         }
         _ => payload,
     }
-}
-
-fn parse_flight_payload(literal: &str) -> Option<Value> {
-    let payload: String = serde_json::from_str(literal).ok()?;
-    if !payload.contains("roomStore") {
-        return None;
-    }
-    serde_json::from_str(strip_flight_prefix(&payload)).ok()
 }
 
 fn room_from_value(value: &Value) -> Option<RoomInfo> {
@@ -1411,8 +1339,8 @@ pub fn parse_room_page_classified(page: &str) -> std::result::Result<RoomInfo, R
         return Err(RoomFailure::Malformed);
     }
     let mut shell = false;
-    for literal in flight_literals(page) {
-        let Some(value) = parse_flight_payload(literal) else {
+    for payload in crate::platforms::limited_pace_payloads(page, MAX_FLIGHT_PAYLOADS) {
+        let Ok(value) = serde_json::from_str::<Value>(strip_flight_prefix(&payload)) else {
             continue;
         };
         if let Some(mut info) = room_from_value(&value) {

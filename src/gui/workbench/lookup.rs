@@ -48,10 +48,10 @@ impl Launcher {
         context: &egui::Context,
         pal: &Pal,
     ) {
-        let width = host.width();
         let mut area = child(ui, host);
         scroll_area(&mut area, "lookup-page", |ui| {
             let origin = ui.cursor().min;
+            let width = ui.available_width();
             if self.shot_mode {
                 eprintln!("[lookup] origin={origin:?}");
             }
@@ -91,10 +91,17 @@ impl Launcher {
                     self.platform = Platform::ALL[platform_index - 1];
                 }
             }
-            let search_width = (width - 94.0 - 80.0 - 86.0 - GAP * 4.0 - 6.0).max(120.0);
-            let input_rect = Rect::from_min_size(
-                pos2(combo.right() + 6.0, combo.top()),
-                vec2(search_width, ROW1_H),
+            let cancel_rect = Rect::from_min_size(
+                pos2(origin.x + width - 12.0 - 86.0, combo.top()),
+                vec2(86.0, ROW1_H),
+            );
+            let query_rect = Rect::from_min_size(
+                pos2(cancel_rect.left() - GAP - 80.0, combo.top()),
+                vec2(80.0, ROW1_H),
+            );
+            let input_rect = Rect::from_min_max(
+                pos2(combo.right() + GAP, combo.top()),
+                pos2(query_rect.left() - GAP, combo.bottom()),
             );
             let input_response = workbench_input(
                 ui,
@@ -104,19 +111,11 @@ impl Launcher {
                 pal,
                 true,
             );
-            let query_rect = Rect::from_min_size(
-                pos2(input_rect.right() + GAP, combo.top()),
-                vec2(80.0, ROW1_H),
-            );
             if button(ui, query_rect, "查询", Btn::Primary, pal, true).clicked()
                 || (input_response.has_focus() && ui.input(fresh_enter))
             {
                 self.start_search(context, false);
             }
-            let cancel_rect = Rect::from_min_size(
-                pos2(query_rect.right() + GAP, combo.top()),
-                vec2(86.0, ROW1_H),
-            );
             if button(
                 ui,
                 cancel_rect,
@@ -340,14 +339,44 @@ impl Launcher {
                 Rect::from_min_size(origin + vec2(12.0, y), vec2(list_width.max(80.0), 340.0));
             rounded(ui.painter(), list, 10.0, pal.card);
             rounded_stroke(ui.painter(), list, 10.0, Stroke::new(1.0_f32, pal.border));
+            let fill = Rect::from_min_size(
+                pos2(list.right() - 120.0, list.top() + 4.0),
+                vec2(112.0, 28.0),
+            );
             text_in(
                 ui.painter(),
-                Rect::from_min_size(list.min + vec2(12.0, 6.0), vec2(list.width() - 24.0, 26.0)),
+                Rect::from_min_size(list.min + vec2(12.0, 6.0), vec2(list.width() - 140.0, 26.0)),
                 "候选主播 · 选择后核验",
                 font(12.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
             );
+            let verified = self.verified_lookup_target();
+            if button(
+                ui,
+                fill,
+                "填入播放栏",
+                Btn::Secondary,
+                pal,
+                verified.is_some(),
+            )
+            .on_hover_text(
+                "选中主播并通过核验后，回到“我的收藏”选择画质和播放器。不会自动播放或收藏。",
+            )
+            .clicked()
+                && let Some(mut target) = verified
+                && let Some(candidate) = self.selected_lookup_candidate().cloned()
+            {
+                target.quality = self
+                    .snapshot
+                    .favorites
+                    .iter()
+                    .find(|favorite| crate::core::same_room(&favorite.target, &target))
+                    .map_or(self.quality, |favorite| favorite.target.quality);
+                self.fill_room(&candidate.name, &target);
+                context.request_repaint();
+                return;
+            }
             let list_area = Rect::from_min_max(
                 pos2(list.left() + 4.0, list.top() + 36.0),
                 pos2(list.right() - 4.0, list.bottom() - 4.0),
@@ -366,7 +395,6 @@ impl Launcher {
             };
             self.lookup_evidence_panel(ui, right_panel);
             // ---- bottom favourite / room row ----------------------------
-            // ---- bottom favourite / room row ----------------------------
             let bottom_y = right_panel.bottom() + 8.0;
             text_in(
                 ui.painter(),
@@ -380,14 +408,14 @@ impl Launcher {
             input(
                 ui,
                 name_rect,
-                &mut self.favorite_name,
-                "留空使用房间号",
+                &mut self.lookup_favorite_name,
+                "留空使用主播名",
                 pal,
             );
             let buttons = [
                 ("加入收藏", 80.0),
                 ("重新核验", 96.0),
-                ("打开直播间", 84.0),
+                ("直播间网页", 94.0),
                 ("账号主页", 80.0),
                 ("查看所选来源", 96.0),
             ];
@@ -420,10 +448,10 @@ impl Launcher {
                         0 => match selected.as_ref() {
                             Some(candidate) if !candidate.room.trim().is_empty() => {
                                 self.remember_candidate_avatar(candidate);
-                                let name = if self.favorite_name.trim().is_empty() {
+                                let name = if self.lookup_favorite_name.trim().is_empty() {
                                     candidate.name.clone()
                                 } else {
-                                    self.favorite_name.trim().to_owned()
+                                    self.lookup_favorite_name.trim().to_owned()
                                 };
                                 match Target::new(candidate.platform, candidate.room.clone()) {
                                     Ok(target) => {
@@ -761,9 +789,6 @@ impl Launcher {
                 );
                 if response.clicked() {
                     select = Some(*index);
-                    // The legacy C# list filled the favourite-name box with the
-                    // selected candidate name; keep that behaviour here.
-                    self.favorite_name = candidate.name.clone();
                     // Remember the platform avatar URL for this room so favourites
                     // and later launches reuse it instead of re-resolving.
                     self.remember_candidate_avatar(candidate);
@@ -1045,6 +1070,66 @@ mod tests {
             events,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn verified_lookup_fills_the_correct_room_without_launching_or_saving() {
+        let (mut app, dir, ctx) = synthetic_launcher();
+        app.snapshot.settings.mpv = Some(dir.path().join("missing-mpv.exe"));
+        app.snapshot.settings.potplayer = Some(dir.path().join("missing-potplayer.exe"));
+        let mut target = Target::new(Platform::Huya, "2468").unwrap();
+        target.quality = Quality::High;
+        app.snapshot.favorites.push(Favorite {
+            name: "合成收藏".into(),
+            target: target.clone(),
+        });
+        app.show_page(Page::Lookup);
+        app.search_results.push(platforms::LookupCandidate {
+            platform: target.platform,
+            room: target.room.clone(),
+            name: "合成候选".into(),
+            ..Default::default()
+        });
+        app.select_lookup_candidate(0);
+
+        for (step, verified_at) in [0, 1].into_iter().enumerate() {
+            app.search_results[0].verified_at = verified_at;
+            let start = step as f64;
+            let frame = ctx.run_ui(frame_input_at(start, vec![]), |ui| app.render(ui.ctx()));
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == "填入播放栏" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for (delta, pressed) in [(0.1, true), (0.2, false)] {
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ];
+                let _ = ctx.run_ui(frame_input_at(start + delta, events), |ui| {
+                    app.render(ui.ctx())
+                });
+            }
+            if verified_at == 0 {
+                assert_eq!(app.page, Page::Lookup);
+                assert!(app.room_input.is_empty());
+            }
+        }
+        assert_eq!(app.page, Page::Favorites);
+        assert_eq!(app.current_target().unwrap(), target);
+        assert_eq!(app.favorite_selected, Some(0));
+        assert!(app.player_setup_for_room.is_none() && app.sessions.snapshots().is_empty());
+        assert_eq!(app.storage_pending, 0);
     }
 
     #[test]

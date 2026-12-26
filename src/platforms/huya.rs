@@ -216,15 +216,15 @@ fn parse_huya_candidates_with_hints(
         .ok_or(AdapterError::InvalidResponse(
             "虎牙页面没有播放器配置；可能未开播或页面已变化",
         ))?;
-    let marker = page[config..]
-        .find("stream:")
-        .or_else(|| page[config..].find("\"stream\":"))
-        .map(|index| index + config)
-        .ok_or(AdapterError::InvalidResponse("虎牙页面没有流配置"))?;
-    let start = page[marker..]
-        .find('{')
-        .map(|index| marker + index)
-        .ok_or(AdapterError::InvalidResponse("虎牙流配置不完整"))?;
+    static STREAM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[{,]\s*(?:stream|"stream"|'stream')\s*:\s*\{"#)
+            .expect("valid Huya configuration key")
+    });
+    let start = STREAM
+        .find_at(page, config)
+        .ok_or(AdapterError::InvalidResponse("虎牙页面没有流配置"))?
+        .end()
+        - 1;
     let root: Value = serde_json::from_str(
         extract_object(page, start).ok_or(AdapterError::InvalidResponse("虎牙流配置截断"))?,
     )?;
@@ -241,12 +241,15 @@ fn parse_huya_candidates_with_hints(
         .into_iter()
         .flatten()
         .filter_map(|item| int_field(item, "iBitRate"))
-        .filter(|rate| *rate > 0)
-        .map(|rate| rate as u64)
+        .filter_map(|rate| u64::try_from(rate).ok())
         .collect();
+    // Zero is the source rendition. A positive maximum is only the best
+    // transcode when source is listed separately.
+    let has_source = rates.contains(&0);
+    rates.retain(|rate| *rate > 0);
     rates.sort_unstable();
     rates.dedup();
-    let bitrate = if rates.is_empty() {
+    let bitrate = if rates.is_empty() || (has_source && *quality == Quality::Best) {
         0
     } else {
         match quality {
@@ -264,6 +267,7 @@ fn parse_huya_candidates_with_hints(
     // al/tx lines can 302/403; keep that preference, then probe all candidates.
     entries.sort_by_key(|entry| !str_field(entry, "sFlvUrl").contains("hs."));
     let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
     let mut last_error = None;
     let (anchor, room_title) = huya_title_parts_from_json(&first["gameLiveInfo"]);
     let title = join_title(anchor.clone(), room_title.clone()).unwrap_or_else(|| "虎牙直播".into());
@@ -271,7 +275,13 @@ fn parse_huya_candidates_with_hints(
         match huya_signed_url(entry, bitrate, timestamp_ms, uid)
             .and_then(|url| stream(url, title.clone(), "https://www.huya.com/"))
         {
-            Ok(candidate) => candidates.push(candidate),
+            Ok(candidate) => {
+                // Duplicate lines must not exhaust the four probes before a
+                // different CDN is tried.
+                if seen.insert(candidate.url.clone()) {
+                    candidates.push(candidate);
+                }
+            }
             // Keep the concrete rejection (for example an unlisted CDN family)
             // instead of hiding it behind a generic "no FLV address".
             Err(error) => last_error = Some(error),
@@ -290,6 +300,39 @@ fn parse_huya_candidates_with_hints(
             bitrate_kbps: None,
         },
     ))
+}
+
+#[test]
+fn huya_preserves_source_and_deduplicates_identical_probe_routes() {
+    let entry = |host: &str| {
+        serde_json::json!({
+            "sFlvUrl": format!("https://{host}.flv.huya.com/src"),
+            "sStreamName":"synthetic", "sFlvUrlSuffix":"flv",
+            "sFlvAntiCode":"wsTime=synthetic-time&fm=cHJlZml4X3N5bnRoZXRpYw%3D%3D"
+        })
+    };
+    let config = serde_json::json!({"data":[{
+        "gameStreamInfoList":[entry("hs"),entry("hs"),entry("hs"),entry("hs"),entry("tx")],
+        "vMultiStreamInfo":[{"iBitRate":0},{"iBitRate":1000},{"iBitRate":2000},{"iBitRate":4000}]
+    }]});
+    let page = format!(r#"hyPlayerConfig = {{upstream: {{}}, "stream" : {config}}}"#);
+    for (quality, ratio) in [
+        (Quality::Best, "0"),
+        (Quality::High, "2000"),
+        (Quality::Low, "1000"),
+    ] {
+        let lines = parse_huya_candidates(&page, &quality, 1_700_000_000_000, 12_345_678).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(hostname(&lines[1]).as_deref(), Some("tx.flv.huya.com"));
+        for line in lines {
+            assert!(
+                Url::parse(&line.url)
+                    .unwrap()
+                    .query_pairs()
+                    .any(|(k, v)| k == "ratio" && v == ratio)
+            );
+        }
+    }
 }
 
 pub fn huya_signed_url(entry: &Value, bitrate: u64, timestamp_ms: u64, uid: u64) -> Result<String> {

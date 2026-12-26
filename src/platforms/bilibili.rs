@@ -25,9 +25,9 @@ pub(super) fn resolve_bili(
     let room = str_field(&init["data"], "room_id");
     ensure!(!room.is_empty(), "B站未返回标准房间号");
     let quality = match target.quality {
-        Quality::Best => "10000",
-        Quality::High => "400",
-        Quality::Low => "250",
+        Quality::Best => 10000,
+        Quality::High => 400,
+        Quality::Low => 250,
     };
     let anchor = clean_title(&str_field(&init["data"], "uname"));
     let room_title = clean_title(&str_field(&init["data"], "title"));
@@ -41,7 +41,7 @@ pub(super) fn resolve_bili(
                 ("protocol", "0,1".into()),
                 ("format", "0,1,2".into()),
                 ("codec", "0".into()),
-                ("qn", quality.into()),
+                ("qn", quality.to_string()),
                 ("platform", "web".into()),
                 ("ptype", "8".into()),
             ],
@@ -49,7 +49,7 @@ pub(super) fn resolve_bili(
         "https://live.bilibili.com/",
         cookie,
     )?;
-    let result = parse_bili_play(&data, &title);
+    let result = parse_bili_play_for_qn(&data, &title, Some(quality));
     if state == Some(2) && int_field(&data, "code") == Some(0) && result.is_err() {
         return Err(AdapterError::ReplayUnavailable.into());
     }
@@ -67,6 +67,10 @@ pub(super) fn resolve_bili(
 
 /// Parse the official Bilibili play-info response, preferring FLV/H.264.
 pub fn parse_bili_play(root: &Value, title: &str) -> Result<ResolvedStream> {
+    parse_bili_play_for_qn(root, title, None)
+}
+
+fn parse_bili_play_for_qn(root: &Value, title: &str, qn: Option<i64>) -> Result<ResolvedStream> {
     if int_field(root, "code") != Some(0) {
         return Err(AdapterError::VerificationRequired.into());
     }
@@ -75,33 +79,71 @@ pub fn parse_bili_play(root: &Value, title: &str) -> Result<ResolvedStream> {
         .and_then(Value::as_array)
         .ok_or(AdapterError::InvalidResponse("B站没有返回直播流列表"))?;
     for wanted in ["flv", "fmp4", "ts"] {
-        for transport in streams {
-            for format in transport["format"].as_array().into_iter().flatten() {
-                if format["format_name"].as_str() != Some(wanted) {
+        // Keep FLV first for relay compatibility. Within each format, try the
+        // requested tier before an earlier downgraded entry or unknown tier.
+        let codecs = streams
+            .iter()
+            .flat_map(|item| item["format"].as_array().into_iter().flatten())
+            .filter(|format| format["format_name"].as_str() == Some(wanted))
+            .flat_map(|format| format["codec"].as_array().into_iter().flatten());
+        for exact in [true, false] {
+            for codec in codecs.clone() {
+                if codec["codec_name"]
+                    .as_str()
+                    .is_some_and(|name| name != "avc")
+                    || qn.is_none_or(|q| int_field(codec, "current_qn") == Some(q)) != exact
+                {
                     continue;
                 }
-                for codec in format["codec"].as_array().into_iter().flatten() {
-                    if codec["codec_name"]
-                        .as_str()
-                        .is_some_and(|name| name != "avc")
-                    {
+                let path = codec["base_url"].as_str().unwrap_or_default();
+                if !path.starts_with('/')
+                    || path.len() == 1
+                    || path.starts_with("//")
+                    || path.starts_with("/?")
+                {
+                    continue;
+                }
+                for route in codec["url_info"].as_array().into_iter().flatten() {
+                    let host = str_field(route, "host");
+                    let Ok(base) = validate_media_address_syntax(&host) else {
+                        continue;
+                    };
+                    if base.path() != "/" || base.query().is_some() {
                         continue;
                     }
-                    for route in codec["url_info"].as_array().into_iter().flatten() {
-                        let url = format!(
-                            "{}{}{}",
-                            str_field(route, "host"),
-                            str_field(codec, "base_url"),
-                            str_field(route, "extra")
-                        );
-                        if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/")
-                        {
-                            return Ok(result);
-                        }
+                    let url = format!(
+                        "{}{path}{}",
+                        host.trim_end_matches('/'),
+                        str_field(route, "extra")
+                    );
+                    if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/") {
+                        return Ok(result);
                     }
                 }
             }
         }
     }
     Err(AdapterError::InvalidResponse("B站没有可用的 H.264 播放地址，可能需要登录").into())
+}
+
+#[test]
+fn bili_skips_empty_media_paths_and_matches_quality_within_each_format() {
+    let row = |path: &str, qn: i64| {
+        serde_json::json!({
+            "codec_name":"avc","current_qn":qn,"base_url":path,
+            "url_info":[{"host":"https://cdn.bilivideo.com/","extra":"?synthetic=1"}]
+        })
+    };
+    let reply = serde_json::json!({"code":0,"data":{"playurl_info":{"playurl":{"stream":[{"format":[
+        {"format_name":"ts","codec":[row("/index.m3u8", 250)]},
+        {"format_name":"flv","codec":[row("",10000),row("/",10000),row("/?wrong",10000),row("/high.flv",400)]},
+        {"format_name":"flv","codec":[row("/full.flv",10000)]}
+    ]}]}}}});
+    let play = |qn| parse_bili_play_for_qn(&reply, "synthetic", qn).unwrap().url;
+    assert_eq!(
+        play(Some(10000)),
+        "https://cdn.bilivideo.com/full.flv?synthetic=1"
+    );
+    assert_eq!(play(None), "https://cdn.bilivideo.com/high.flv?synthetic=1");
+    assert_eq!(play(Some(250)), play(None));
 }

@@ -53,6 +53,41 @@ fn parse_and_plan_are_offline_and_do_not_initialize_data() {
 }
 
 #[test]
+fn configure_players_does_not_partially_commit_a_rejected_command() {
+    let root = tempdir().unwrap();
+    let configure = |args: &[&str]| {
+        cli()
+            .arg("--data-dir")
+            .arg(root.path())
+            .arg("configure-players")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        configure(&["--mpv", "players/old.exe", "--mpv-arg=--keep-open=yes"])
+            .status
+            .success()
+    );
+    let path = root.path().join("state.json");
+    let before = std::fs::read(&path).unwrap();
+    let rejected = configure(&[
+        "--mpv",
+        "players/new.exe",
+        "--mpv-arg=--keep-open=no",
+        "--potplayer-arg=bad",
+    ]);
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(configure(&["--potplayer-arg=/new"]).status.success());
+    let settings = &serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap())
+        .unwrap()["settings"];
+    assert_eq!(settings["mpv"], "players/old.exe");
+    assert_eq!(settings["playback"]["mpv_extra_args"][0], "--keep-open=yes");
+    assert_eq!(settings["playback"]["potplayer_extra_args"][0], "/new");
+}
+
+#[test]
 fn invalid_room_and_missing_relay_token_fail_before_starting() {
     for args in [
         vec!["parse", "https://127.0.0.1/private"],

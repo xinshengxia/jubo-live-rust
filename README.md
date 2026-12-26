@@ -23,11 +23,13 @@ B站　·　虎牙　·　斗鱼　·　抖音
 2. 在 **我的收藏** 粘贴直播间链接，按回车用 mpv 打开。也可以选择 **用 PotPlayer 打开**。
 3. 没有 mpv 时，点 **下载并校验 mpv**，也可以点 **选择播放器并继续**，选中已有程序或快捷方式。
 
-在主界面左下角点 **更新 mpv**，首次使用也能一键安装。应用从 [shinchiro 正式发布页](https://github.com/shinchiro/mpv-winbuild-cmake/releases/latest) 获取普通 Windows x64 构建（约 35 MB），核对大小和 SHA-256，检测 OpenAL 后切换播放器。取消或失败时保留原设置。
+在主界面左下角点 **更新 mpv**，首次使用也能一键安装。应用从 [shinchiro 正式发布页](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 查找近期可用的普通 Windows x64 构建（约 35 MB），跳过仅有其他架构或编译日志的版本，核对大小和 SHA-256，检测 OpenAL 后切换播放器。取消或失败时保留原设置。
 
 推荐 [20261210](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) 或后续正式版。GitHub 接口限流时使用内置的 20261210 信息。可在「播放器与画质」手动选回已有的 mpv.exe。
 
 遇到平台验证提示时再登录。PotPlayer 需要自备。
+
+全屏按 **i** 查看 mpv 统计。**Ctrl+i** 可切换[实验性完整全屏计时](docs/tool-setup.md#mpv-全屏计时)，仅适用于说明中列出的特定构建。
 
 ## 命令行更新
 

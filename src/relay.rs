@@ -146,9 +146,7 @@ const PLAYER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// tag is released instead of pinning its allocation for the connection lifetime.
 const TAG_RECYCLE_LIMIT: usize = 1024 * 1024;
 /// Forwarded tags are coalesced into this many bytes before one player write.
-/// A flush also happens whenever the upstream read buffer empties, which bounds
-/// added latency to data that has already arrived; a live stream therefore goes
-/// out within one buffered read of being received.
+/// Flush before the next incomplete tag would require another upstream read.
 const WRITE_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2284,6 +2282,10 @@ fn resolve_while_player_connected(
     stream: &TcpStream,
     workers: &Arc<AtomicUsize>,
 ) -> ResolveAttempt {
+    // A disconnected player can also reach this path after a warm-up wait.
+    if client_gone(stream) {
+        return ResolveAttempt::PlayerGone;
+    }
     let Some(slot) = ResolverSlot::acquire(workers) else {
         return ResolveAttempt::Failed(anyhow::anyhow!("upstream resolver is busy"));
     };
@@ -2324,11 +2326,43 @@ fn resolve_while_player_connected(
     }
 }
 
-/// Player liveness is no longer polled from inside every socket read: the old
-/// wrapper cost three syscalls per read (non-blocking flip, peek, flip back) and
-/// a single 1 KiB tag is read in at least three calls. A player write failure is
-/// immediate, and the forwarding loop polls a closed player on a fixed interval
-/// so a stalled upstream still ends the session promptly.
+/// A complete tag should not wait for a partial header or payload behind it.
+/// This is only a batching decision; the FLV reader still validates every tag.
+fn complete_tag_buffered(data: &[u8]) -> bool {
+    data.len() >= 15
+        && data.len()
+            >= 15 + ((data[1] as usize) << 16 | (data[2] as usize) << 8 | data[3] as usize)
+}
+
+/// A per-read timeout cannot stop an incomplete FLV tag trickling in forever.
+/// Wrap the buffered reader's source so only actual refills poll the player,
+/// at most once per interval, even inside a single read_exact.
+struct FrameSource<'a> {
+    body: prefetch::Body,
+    player: &'a TcpStream,
+    next_poll: Instant,
+    deadline: Instant,
+    stopped: Option<RelayFailure>,
+}
+
+impl Read for FrameSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.next_poll {
+            self.next_poll = now + PLAYER_POLL_INTERVAL;
+            if client_gone(self.player) {
+                self.stopped = Some(RelayFailure::PlayerDisconnected);
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+        }
+        if now >= self.deadline {
+            self.stopped = Some(RelayFailure::MediaNotAdvancing);
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.body.read(buf)
+    }
+}
+
 fn pump(
     stream: &mut TcpStream,
     config: &RelayConfig,
@@ -2460,7 +2494,7 @@ fn pump(
 }
 
 fn pump_response(
-    stream: &mut TcpStream,
+    stream: &TcpStream,
     config: &RelayConfig,
     resolver: &Arc<dyn StreamResolver>,
     confirmed_offline: &AtomicBool,
@@ -2468,6 +2502,7 @@ fn pump_response(
     statistics: &StreamStatistics,
     warmup: &Arc<prefetch::Warmup>,
 ) -> Result<()> {
+    let mut output = stream;
     let mut initial = true;
     let mut timeline = ReconnectTimeline::default();
     let mut header_sent = false;
@@ -2605,17 +2640,32 @@ fn pump_response(
                     break 'segment RelayFailure::ConnectFailed;
                 }
             };
-            let mut upstream = BufReader::with_capacity(UPSTREAM_READ_BUFFER, response);
+            let now = Instant::now();
+            let mut upstream = BufReader::with_capacity(
+                UPSTREAM_READ_BUFFER,
+                FrameSource {
+                    body: response,
+                    player: stream,
+                    next_poll: now,
+                    deadline: now + MEDIA_PROGRESS_TIMEOUT,
+                    stopped: None,
+                },
+            );
             let header = match flv::read_header(&mut upstream) {
                 Ok(header) => header,
                 Err(_) => {
+                    let stopped = upstream.get_ref().stopped;
+                    if stopped == Some(RelayFailure::PlayerDisconnected) {
+                        statistics.finish(RelayConnectionState::PlayerDisconnected, stopped);
+                        return Ok(());
+                    }
                     resolver.discard_failed_stream(&resolved);
-                    break 'segment RelayFailure::InvalidFlv;
+                    break 'segment stopped.unwrap_or(RelayFailure::InvalidFlv);
                 }
             };
             if !header_sent {
                 // A player write error always ends the session, never a retry.
-                if let Err(error) = statistics.write_to_player(stream, &header) {
+                if let Err(error) = statistics.write_to_player(&mut output, &header) {
                     statistics.finish(
                         RelayConnectionState::WriteFailed,
                         Some(RelayFailure::PlayerWriteFailed),
@@ -2633,18 +2683,9 @@ fn pump_response(
             // Some encoders write a codec header before onMetaData. Inspect
             // only the early tags of the already-open production stream.
             let mut metadata_remaining = 16;
-            let mut next_player_poll = Instant::now();
             loop {
-                if Instant::now() >= next_player_poll {
-                    next_player_poll = Instant::now() + PLAYER_POLL_INTERVAL;
-                    if client_gone(stream) {
-                        statistics.finish(
-                            RelayConnectionState::PlayerDisconnected,
-                            Some(RelayFailure::PlayerDisconnected),
-                        );
-                        return Ok(());
-                    }
-                }
+                // Time spent writing to a paused player is not an upstream stall.
+                upstream.get_mut().deadline = Instant::now() + MEDIA_PROGRESS_TIMEOUT;
                 let mut tag = match flv::read_tag_reusing(&mut upstream, &mut tag_buffer) {
                     Ok(Some(tag)) => {
                         if metadata_remaining > 0 {
@@ -2659,8 +2700,13 @@ fn pump_response(
                         tag
                     }
                     ended => {
+                        let stopped = upstream.get_ref().stopped;
+                        if stopped == Some(RelayFailure::PlayerDisconnected) {
+                            statistics.finish(RelayConnectionState::PlayerDisconnected, stopped);
+                            return Ok(());
+                        }
                         if let Err(error) = flush_player(
-                            stream,
+                            &mut output,
                             statistics,
                             &mut write_buffer,
                             &mut pending_media_tags,
@@ -2672,8 +2718,11 @@ fn pump_response(
                             );
                             return Err(error.into());
                         }
-                        if !progress.stable {
+                        if !progress.stable || stopped.is_some() {
                             resolver.discard_failed_stream(&resolved);
+                        }
+                        if let Some(reason) = stopped {
+                            break 'segment reason;
                         }
                         break 'segment if ended.is_ok() {
                             RelayFailure::UpstreamEof
@@ -2683,7 +2732,10 @@ fn pump_response(
                     }
                 };
                 let arrival = Instant::now();
-                let video = tag.kind() == 9 && !tag.is_codec_header();
+                let media = matches!(tag.kind(), 8 | 9)
+                    && !tag.is_codec_header()
+                    && !tag.payload().is_empty();
+                let video = tag.kind() == 9 && media;
                 let raw_timestamp = tag.timestamp();
                 let accepted = timeline.accept(&mut tag);
                 if video {
@@ -2700,7 +2752,7 @@ fn pump_response(
                         reported_jumps = timeline.jumps();
                         statistics.timeline_jump(timeline.last_jump_ms());
                     }
-                    if matches!(tag.kind(), 8 | 9) && !tag.is_codec_header() {
+                    if media {
                         let slot = if tag.kind() == 8 { 0 } else { 1 };
                         if media_high_water[slot].is_none_or(|previous| tag.timestamp() > previous)
                         {
@@ -2727,10 +2779,10 @@ fn pump_response(
                 let media_stalled = arrival >= media_deadline;
                 if media_stalled
                     || write_buffer.len() >= WRITE_BATCH_BYTES
-                    || upstream.buffer().is_empty()
+                    || !complete_tag_buffered(upstream.buffer())
                 {
                     if let Err(error) = flush_player(
-                        stream,
+                        &mut output,
                         statistics,
                         &mut write_buffer,
                         &mut pending_media_tags,
@@ -2793,6 +2845,34 @@ fn pump_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_batching_never_waits_on_an_incomplete_tag() {
+        let tag = flv::FlvTag::new(9, 100, &[0x27; 70000]).unwrap();
+        let data = tag.as_bytes();
+        for n in [0, 1, 3, 4, 11, 15, 65536, data.len() - 1] {
+            assert!(!complete_tag_buffered(&data[..n]));
+        }
+        assert!(complete_tag_buffered(data));
+    }
+
+    #[test]
+    fn expired_frame_deadline_stops_even_a_readable_source() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (player, _) = listener.accept().unwrap();
+        let now = Instant::now();
+        let mut source = FrameSource {
+            body: Box::new(io::Cursor::new(b"partial")),
+            player: &player,
+            next_poll: now + PLAYER_POLL_INTERVAL,
+            deadline: now,
+            stopped: None,
+        };
+        let error = source.read_exact(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(source.stopped, Some(RelayFailure::MediaNotAdvancing));
+    }
 
     #[test]
     fn stable_media_is_accounted_only_after_downstream_write_succeeds() {

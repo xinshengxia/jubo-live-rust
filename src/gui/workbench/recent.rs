@@ -12,6 +12,17 @@ const ROW_RADIUS: f32 = 11.0;
 const ACTION_W: f32 = 102.0;
 const ACTION_H: f32 = 29.0;
 
+/// Truncate at a glyph boundary, and report whether to show the full text on hover.
+fn row_text(painter: &Painter, rect: Rect, text: String, font: FontId, color: Color32) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = painter.layout_job(job);
+    let elided = galley.elided;
+    let pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    painter.with_clip_rect(rect).galley(pos, galley, color);
+    elided
+}
+
 impl Launcher {
     pub(super) fn recent_page(
         &mut self,
@@ -26,7 +37,6 @@ impl Launcher {
         let tab_gap = 8.0;
         let tab_width = 76.0_f32.min((width / 6.0).max(58.0));
         let tabs_width = 4.0 * tab_width + 3.0 * tab_gap;
-        let _tabs_width = tabs_width;
         let mut tabs_x = 0.0;
         for platform in Platform::ALL {
             let pill_rect = Rect::from_min_size(host.min + vec2(tabs_x, y), vec2(tab_width, 32.0));
@@ -80,10 +90,47 @@ impl Launcher {
                 )
             })
             .collect();
-        let selected = self.recent_selected.as_ref().and_then(|selected| {
+        let mut selected = self.recent_selected.as_ref().and_then(|selected| {
             rows.iter()
                 .position(|(_, target, _)| crate::core::same_room(selected, target))
         });
+        // Apply arrow navigation before painting and handling Enter. Fast key
+        // sequences can arrive together in one frame.
+        let mut reveal = None;
+        let mut activate = None;
+        if !rows.is_empty()
+            && !context.egui_wants_keyboard_input()
+            && self.player_setup_for_room.is_none()
+            && !egui::Popup::is_any_open(context)
+        {
+            let (up, down, enter) = ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                    fresh_enter_shift(input),
+                )
+            });
+            if up || down {
+                let next = selected.map_or(0, |index| {
+                    if up {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(rows.len() - 1)
+                    }
+                });
+                let (name, target, _) = &rows[next];
+                self.fill_recent(name, target);
+                selected = Some(next);
+                reveal = selected;
+            }
+            if let Some(shift) = enter {
+                activate = Some(if shift {
+                    Player::PotPlayer
+                } else {
+                    Player::Mpv
+                });
+            }
+        }
         let action_enabled = selected.is_some();
         if button(
             ui,
@@ -94,11 +141,8 @@ impl Launcher {
             action_enabled,
         )
         .clicked()
-            && let Some(index) = selected
-            && let Some((_, target, _)) = rows.get(index).cloned()
         {
-            let settings = self.launch_settings();
-            self.start_playback_with(target, Player::Mpv, settings, context);
+            activate = Some(Player::Mpv);
         }
         if button(
             ui,
@@ -109,17 +153,24 @@ impl Launcher {
             action_enabled,
         )
         .clicked()
-            && let Some(index) = selected
-            && let Some((_, target, _)) = rows.get(index).cloned()
         {
-            let settings = self.launch_settings();
-            self.start_playback_with(target, Player::PotPlayer, settings, context);
+            activate = Some(Player::PotPlayer);
         }
-        let label_width = 430.0_f32.min((width / 2.0).max(160.0));
+        if let Some(player) = activate
+            && let Some(index) = selected
+        {
+            self.start_playback_with(
+                rows[index].1.clone(),
+                player,
+                self.launch_settings(),
+                context,
+            );
+        }
+        let label_width = 160.0;
         section_header(
             ui,
             Rect::from_min_size(host.min + vec2(0.0, y), vec2(label_width, 24.0)),
-            &format!("最近播放（{}，双击用 mpv 打开）", self.platform.label()),
+            &format!("最近播放（{}）", self.platform.label()),
             pal,
         );
         hint(
@@ -128,7 +179,7 @@ impl Launcher {
                 host.min + vec2(label_width + 12.0, y),
                 vec2((width - label_width - 12.0).max(80.0), 24.0),
             ),
-            "每条记录可选择播放器；双击默认用 mpv 打开。",
+            "双击或回车用 mpv，Shift+回车用 PotPlayer。",
             pal,
         );
         y += 24.0 + 8.0;
@@ -136,57 +187,12 @@ impl Launcher {
             host.min + vec2(0.0, y),
             vec2(width, (height - y).max(150.0)),
         );
-        self.recent_rows(ui, browser, context, pal, &rows);
-        // Keyboard: arrows move the selection, Enter opens with mpv, Shift+Enter
-        // with PotPlayer (the original form's AcceptButton behaviour).
-        if !context.wants_keyboard_input() {
-            let (up, down, enter, shift) = ui.input(|input| {
-                (
-                    input.key_pressed(egui::Key::ArrowUp),
-                    input.key_pressed(egui::Key::ArrowDown),
-                    fresh_enter(input),
-                    input.modifiers.shift,
-                )
-            });
-            if up {
-                let next = selected.unwrap_or(0).saturating_sub(1);
-                if let Some((name, target, _)) = rows.get(next) {
-                    self.fill_recent(&name.clone(), target);
-                }
-            }
-            if down && !rows.is_empty() {
-                let next = selected
-                    .map(|index| (index + 1).min(rows.len() - 1))
-                    .unwrap_or(0);
-                if let Some((name, target, _)) = rows.get(next) {
-                    self.fill_recent(&name.clone(), target);
-                }
-            }
-            if enter
-                && let Some(index) = selected
-                && let Some((_, target, _)) = rows.get(index).cloned()
-            {
-                let settings = self.launch_settings();
-                self.start_playback_with(
-                    target,
-                    if shift {
-                        Player::PotPlayer
-                    } else {
-                        Player::Mpv
-                    },
-                    settings,
-                    context,
-                );
-            }
-        }
+        self.recent_rows(ui, browser, context, pal, &rows, reveal);
     }
 
     fn fill_recent(&mut self, name: &str, target: &Target) {
         self.recent_selected = Some(target.clone());
-        self.platform = target.platform;
-        self.room_input = target.room.clone();
-        self.quality = target.quality;
-        self.favorite_name = name.to_owned();
+        self.set_launch_target(target);
         self.set_status(
             format!(
                 "已选中 {} · {}；双击或回车用 mpv 打开。",
@@ -204,13 +210,14 @@ impl Launcher {
         context: &egui::Context,
         pal: &Pal,
         rows: &[(String, Target, String)],
+        reveal: Option<usize>,
     ) {
         let mut area = child(ui, rect);
         let mut open: Option<(usize, Player)> = None;
         let mut select: Option<usize> = None;
         scroll_area(&mut area, "recent-rows", |ui| {
             let client_width = ui.available_width();
-            let narrow = client_width < 540.0;
+            let narrow = client_width < 600.0;
             let row_height = if narrow { ROW_H_NARROW } else { ROW_H };
             let width = (client_width - ROW_INSET * 2.0).max(1.0);
             let origin = ui.cursor().min;
@@ -228,12 +235,18 @@ impl Launcher {
                     origin + vec2(ROW_INSET, ROW_INSET + index as f32 * (row_height + ROW_GAP)),
                     vec2(width, row_height),
                 );
-                let id = ui.id().with(("recent-row", index));
+                let id = ui.id().with(("recent-row", target.platform, &target.room));
                 let response = ui.interact(card, id, Sense::click());
                 let is_selected = self
                     .recent_selected
                     .as_ref()
                     .is_some_and(|selected| crate::core::same_room(selected, target));
+                response.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::SelectableLabel, true, is_selected, name)
+                });
+                if reveal == Some(index) || response.gained_focus() {
+                    response.scroll_to_me(None);
+                }
                 rounded(
                     ui.painter(),
                     card,
@@ -259,62 +272,90 @@ impl Launcher {
                         },
                     ),
                 );
+                focus_outline(ui, &response, ROW_RADIUS, pal);
                 if response.clicked() {
                     select = Some(index);
                 }
                 if response.double_clicked() {
                     open = Some((index, Player::Mpv));
+                } else if response.has_focus()
+                    && let Some(shift) = ui.input(fresh_enter_shift)
+                {
+                    let player = if shift {
+                        Player::PotPlayer
+                    } else {
+                        Player::Mpv
+                    };
+                    open = Some((index, player));
                 }
                 let inner = 12.0;
                 let avatar_rect =
                     Rect::from_min_size(card.min + vec2(inner, 10.0), Vec2::splat(36.0));
-                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
-                avatar(ui.painter(), avatar_rect, texture.as_ref(), name, pal);
-                let text_left = inner + 36.0 + 10.0;
-                // Right side: two action buttons (102x29, 8px gap, 12px inset).
-                let button_right = card.right() - inner;
-                let pot = Rect::from_min_size(
-                    pos2(
-                        button_right - ACTION_W,
-                        card.top() + (row_height - ACTION_H) / 2.0,
-                    ),
-                    vec2(ACTION_W, ACTION_H),
-                );
+                // A full history can contain 100 rooms. Leave off-screen rows
+                // keyboard accessible without queuing their avatar downloads.
+                if ui.is_rect_visible(avatar_rect) {
+                    let texture =
+                        self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
+                    avatar(ui.painter(), avatar_rect, texture.as_ref(), name, pal);
+                }
+                // All column boundaries are absolute coordinates. Moving the
+                // host must not increase the width available to a long title.
+                let right = card.right() - inner;
+                let button_y = if narrow {
+                    card.bottom() - 10.0 - ACTION_H
+                } else {
+                    card.center().y - ACTION_H * 0.5
+                };
+                let pot =
+                    Rect::from_min_size(pos2(right - ACTION_W, button_y), vec2(ACTION_W, ACTION_H));
                 let mpv = Rect::from_min_size(
                     pos2(pot.left() - 8.0 - ACTION_W, pot.top()),
                     vec2(ACTION_W, ACTION_H),
                 );
-                let state_right = mpv.left() - 14.0;
-                let text_width = (state_right - 12.0 - text_left).max(80.0);
-                let state_width = 100.0_f32.min((text_width / 3.0).max(0.0));
-                text_in(
-                    ui.painter(),
+                let badge = self.badge_label(target);
+                let state_right = if narrow { right } else { mpv.left() - 14.0 };
+                let state_width = if badge.is_some() { 96.0 } else { 0.0 };
+                let text_left = avatar_rect.right() + 10.0;
+                let text_width = (state_right - state_width - 10.0 - text_left).max(1.0);
+                let line = |offset, height| {
                     Rect::from_min_size(
-                        card.min + vec2(text_left, 10.0),
-                        vec2(text_width - state_width - 6.0, 23.0),
-                    ),
-                    name,
+                        pos2(text_left, card.top() + offset),
+                        vec2(text_width, height),
+                    )
+                };
+                let name_clipped = row_text(
+                    ui.painter(),
+                    line(8.0, 24.0),
+                    name.clone(),
                     bold(13.0),
                     pal.text,
-                    Align2::LEFT_CENTER,
                 );
-                text_in(
+                let time_clipped = row_text(
                     ui.painter(),
-                    Rect::from_min_size(card.min + vec2(text_left, 36.0), vec2(text_width, 18.0)),
-                    format!("{} · {} · {}", target.platform.label(), target.room, time),
+                    line(34.0, 22.0),
+                    format!("{} · {}", target.platform.label(), time),
                     font(11.0),
                     pal.text_secondary,
-                    Align2::LEFT_CENTER,
                 );
-                text_in(
+                let room_clipped = row_text(
                     ui.painter(),
-                    Rect::from_min_size(card.min + vec2(text_left, 57.0), vec2(text_width, 18.0)),
+                    line(56.0, 22.0),
                     format!("房间 {}", target.room),
                     font(11.0),
                     pal.text_secondary,
-                    Align2::LEFT_CENTER,
                 );
-                if let Some(label) = self.badge_label(target) {
+                if name_clipped || time_clipped || room_clipped {
+                    response.clone().on_hover_ui(|ui| {
+                        ui.label(name);
+                        ui.label(format!(
+                            "{} · 房间 {} · {}",
+                            target.platform.label(),
+                            target.room,
+                            time
+                        ));
+                    });
+                }
+                if let Some(label) = badge {
                     if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target))
                     {
                         note.show(&response);
@@ -326,16 +367,14 @@ impl Launcher {
                         pal.text_secondary
                     };
                     let dot_x = state_right - state_width;
-                    ui.painter().circle_filled(
-                        pos2(dot_x + 3.0, card.top() + row_height / 2.0),
-                        2.5,
-                        color,
-                    );
+                    let center_y = card.top() + ROW_H / 2.0;
+                    ui.painter()
+                        .circle_filled(pos2(dot_x + 3.0, center_y), 2.5, color);
                     text_in(
                         ui.painter(),
                         Rect::from_min_size(
-                            pos2(dot_x + 10.0, card.top() + (row_height - 20.0) / 2.0),
-                            vec2(state_width - 10.0, 20.0),
+                            pos2(dot_x + 10.0, center_y - 11.0),
+                            vec2(state_width - 10.0, 22.0),
                         ),
                         label,
                         font(11.0),
@@ -343,31 +382,42 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                     );
                 }
-                let mpv_hot = ui.interact(mpv, id.with("mpv"), Sense::click()).hovered();
-                let pot_hot = ui.interact(pot, id.with("pot"), Sense::click()).hovered();
-                Self::paint_row_button(ui, mpv, "mpv", true, pal, mpv_hot);
-                Self::paint_row_button(ui, pot, "PotPlayer", false, pal, pot_hot);
-                if ui.interact(mpv, id.with("mpv"), Sense::click()).clicked() {
-                    open = Some((index, Player::Mpv));
-                }
-                if ui.interact(pot, id.with("pot"), Sense::click()).clicked() {
-                    open = Some((index, Player::PotPlayer));
+                for (player, label, rect) in [
+                    (Player::Mpv, "mpv", mpv),
+                    (Player::PotPlayer, "PotPlayer", pot),
+                ] {
+                    let button = ui.interact(rect, id.with(label), Sense::click());
+                    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                    Self::paint_row_button(
+                        ui,
+                        rect,
+                        label,
+                        player == Player::Mpv,
+                        pal,
+                        button.hovered(),
+                    );
+                    focus_outline(ui, &button, 6.0, pal);
+                    if button.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
+                    if button.clicked() {
+                        open = Some((index, player));
+                    }
                 }
             }
             let content = ROW_INSET * 2.0 + rows.len() as f32 * (row_height + ROW_GAP);
             ui.allocate_space(vec2(client_width, content));
         });
-        if let Some(index) = select {
-            if let Some((name, target, _)) = rows.get(index).cloned() {
-                self.fill_recent(&name, &target);
-            }
+        if let Some(index) = open.map(|(index, _)| index).or(select)
+            && let Some((name, target, _)) = rows.get(index)
+        {
+            self.fill_recent(name, target);
         }
         if let Some((index, player)) = open
-            && let Some((_, target, _)) = rows.get(index).cloned()
+            && let Some((_, target, _)) = rows.get(index)
         {
-            self.recent_selected = Some(target.clone());
             let settings = self.launch_settings();
-            self.start_playback_with(target, player, settings, context);
+            self.start_playback_with(target.clone(), player, settings, context);
         }
     }
 
@@ -425,5 +475,144 @@ impl Launcher {
                 Align2::CENTER_CENTER,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history_app() -> (Launcher, egui::Context, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut app =
+            Launcher::from_context(&context, Store::open(dir.path().join("data")).unwrap());
+        app.show_page(Page::Recent);
+        app.snapshot.history = (1..=7)
+            .map(|index| HistoryEntry {
+                name: format!("合成主播 {index}"),
+                target: Target::new(Platform::Bili, format!("100{index}")).unwrap(),
+                played_at: None,
+                legacy_time: Some("12-01 08:00".into()),
+            })
+            .collect();
+        // Even an unexpected activation must stop at the in-app setup dialog.
+        app.snapshot.settings.mpv = Some(dir.path().join("missing-mpv.exe"));
+        app.snapshot.settings.potplayer = Some(dir.path().join("missing-potplayer.exe"));
+        (app, context, dir)
+    }
+
+    fn input(size: [f32; 2], scale: f32, time: f64) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+            time: Some(time),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        raw
+    }
+
+    fn text_clip(output: &egui::FullOutput, value: &str) -> (Rect, bool) {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::epaint::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == value
+                    && shape.clip_rect.is_positive()
+                {
+                    return Some((shape.clip_rect, text.galley.elided));
+                }
+                None
+            })
+            .unwrap_or_else(|| panic!("missing visible text {value}"))
+    }
+
+    #[test]
+    fn recent_text_stays_clear_of_status_and_player_controls_at_multiple_scales() {
+        let (mut app, ctx, _dir) = history_app();
+        app.snapshot.history.truncate(1);
+        let long_name = "合成长昵称与英文 ABC ".repeat(15);
+        app.snapshot.history[0].name = long_name.clone();
+        let target = &app.snapshot.history[0].target;
+        app.badges
+            .insert(badges::room_key(target), badges::Badge::Unknown);
+        for (time, size, scale) in [
+            (0.0, MIN_SIZE, 1.0),
+            (0.5, MIN_SIZE, 1.5),
+            (1.0, [840.0, 540.0], 1.25),
+            (1.5, DESIGN_SIZE, 2.0),
+        ] {
+            let output = ctx.run_ui(input(size, scale, time), |ui| app.render(ui.ctx()));
+            assert_eq!(output.pixels_per_point, scale);
+            let (name, elided) = text_clip(&output, &long_name);
+            let (time, _) = text_clip(&output, "B站 · 12-01 08:00");
+            let (room, _) = text_clip(&output, "房间 1001");
+            let (badge, _) = text_clip(&output, "状态待确认");
+            let (mpv, _) = text_clip(&output, "mpv");
+            let (pot, _) = text_clip(&output, "PotPlayer");
+            assert!(elided);
+            for line in [name, time, room] {
+                assert!(line.right() < badge.left());
+                assert!(!line.intersects(mpv) && !line.intersects(pot));
+            }
+            assert!(!badge.intersects(mpv) && !badge.intersects(pot));
+            assert!(mpv.right() < pot.left());
+            if size == MIN_SIZE {
+                assert!(mpv.top() > room.bottom());
+            }
+        }
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn recent_arrow_navigation_reveals_selection_without_changing_lookup_alias() {
+        let (mut app, ctx, _dir) = history_app();
+        app.lookup_favorite_name = "查找页的自定义名称".into();
+        app.snapshot.favorites.push(Favorite {
+            name: "第一个收藏".into(),
+            target: app.snapshot.history[0].target.clone(),
+        });
+        for index in 0..7 {
+            let mut raw = input(MIN_SIZE, 1.5, index as f64);
+            raw.events.push(press(egui::Key::ArrowDown));
+            let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+            assert_eq!(
+                app.recent_selected.as_ref(),
+                Some(&app.snapshot.history[index].target)
+            );
+            assert_eq!(app.favorite_selected, (index == 0).then_some(0));
+        }
+        let output = ctx.run_ui(input(MIN_SIZE, 1.5, 8.0), |ui| app.render(ui.ctx()));
+        let (last_name, _) = text_clip(&output, "合成主播 7");
+        assert!(last_name.height() >= 23.0);
+        assert_eq!(app.room_input, "1007");
+        assert_eq!(app.lookup_favorite_name, "查找页的自定义名称");
+    }
+
+    #[test]
+    fn recent_down_and_enter_in_one_frame_act_on_the_new_room() {
+        let (mut app, ctx, _dir) = history_app();
+        app.recent_selected = Some(app.snapshot.history[0].target.clone());
+        let mut raw = input(DESIGN_SIZE, 1.0, 0.0);
+        raw.events = vec![press(egui::Key::ArrowDown), press(egui::Key::Enter)];
+        let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        let output = ctx.run_ui(input(DESIGN_SIZE, 1.0, 0.5), |ui| app.render(ui.ctx()));
+        assert_eq!(app.room_input, "1002");
+        assert!(app.player_setup_for_room.is_some());
+        text_clip(&output, "选好后继续播放 B站 房间 1002");
+        assert!(app.sessions.snapshots().is_empty());
     }
 }

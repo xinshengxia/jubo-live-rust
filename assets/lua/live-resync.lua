@@ -7,10 +7,12 @@ local session_ready = function() return false end
 
 -- Recovery is enabled only for a launcher's per-session state file. Only the
 -- first playlist entry and its own replacements belong to this subscription.
+local detach_edge
 local function install_recovery(resolve_source)
+    local recovery_timer
     local enabled = type(options.live_title_state_file) == "string" and options.live_title_state_file ~= ""
     local wait_for_live = options.live_resync_wait_for_live == "yes"
-    local origin, next_path, generation = nil, nil, 0
+    local origin, next_path, pending
     local busy, stopped, failed = false, false, false
     local delays = {2, 4, 8, 15, 30, 60}
     local attempts, due, previous_pos, stable = 0, nil, nil, 0
@@ -38,10 +40,16 @@ local function install_recovery(resolve_source)
     end
 
     local function cancel()
-        generation = generation + 1
+        if stopped then return end
+        pending = nil
         busy, stopped, failed = false, true, false
         due, next_path = nil, nil
+        if recovery_timer then recovery_timer:kill() end
+        if enabled and detach_edge then detach_edge() end
         report_retry("detached")
+        if enabled and mp.remove_key_binding then
+            mp.remove_key_binding("reload")
+        end
         restore_idle()
     end
 
@@ -63,6 +71,9 @@ local function install_recovery(resolve_source)
 
     local function reload(manual, lost_clock)
         local current = mp.get_property("path")
+        -- A queued refresh can arrive on either side of a playlist switch.
+        -- Never replace a new file with this session's stream.
+        if enabled and (stopped or (origin and current and current ~= origin)) then return end
         local path = current or (enabled and not stopped and origin)
         if not path or path == "" or busy then return end
         if not manual and (stopped or blocked() or mp.get_property_native("pause")) then return end
@@ -73,22 +84,28 @@ local function install_recovery(resolve_source)
             attempts = math.min(attempts + 1, #delays)
             mp.osd_message(attempts == #delays and "连接仍未恢复，每 60 秒重试一次" or "连接已中断，正在重连…", 2)
         end
-        local serial = generation
+        -- The old stream may end while the direct-address helper is running.
+        -- Keep that one request in flight until it completes or we detach.
+        local request = {}
+        pending = request
         busy, due, stable = true, nil, 0
         report_retry("busy")
-        local function valid()
+        local function accept_result()
+            if pending ~= request then return false end
+            pending = nil
             local active = mp.get_property("path")
-            return generation == serial and (active == current or (not active and failed))
+            local changed = active ~= current and not (not active and failed)
+            local recovered = lost_clock and (mp.get_property_native("seeking")
+                or mp.get_property_number("time-pos") ~= nil)
+            if changed or (not manual and (recovered or mp.get_property_native("pause") or blocked())) then
+                busy = false
+                report_retry(failed and "busy" or "clear")
+                return false
+            end
+            return true
         end
         resolve_source(path, function(new_path)
-            if not valid() then return end
-            if not manual and (mp.get_property_native("pause") or blocked()
-                    or (lost_clock and (mp.get_property_native("seeking")
-                        or mp.get_property_number("time-pos") ~= nil))) then
-                busy = false
-                report_retry("clear")
-                return
-            end
+            if not accept_result() then return end
             next_path = new_path
             if mp.commandv("loadfile", new_path, "replace") then
                 failed = false
@@ -98,7 +115,7 @@ local function install_recovery(resolve_source)
                 if manual then mp.osd_message("刷新直播地址失败，可稍后再试", 4) end
             end
         end, function()
-            if not valid() then return end
+            if not accept_result() then return end
             busy = false
             failed = failed or not manual or mp.get_property_native("eof-reached")
             report_retry(failed and "busy" or "clear")
@@ -121,18 +138,19 @@ local function install_recovery(resolve_source)
 
     mp.register_event("file-loaded", function()
         if not stopped then origin = origin or mp.get_property("path") end
-        busy, failed = false, false
-        if not stopped then report_retry("clear") end
+        busy, failed = pending ~= nil, false
+        if not stopped and not busy then report_retry("clear") end
         previous_pos, stable = nil, 0
     end)
 
     mp.register_event("end-file", function(event)
+        if stopped then return end
         if event.reason == "quit" then
             cancel()
         elseif event.reason == "stop" and not next_path then
             cancel()
         elseif event.reason == "error" or event.reason == "eof" then
-            failed, busy = true, false
+            failed, busy = true, pending ~= nil
             report_retry("busy")
         end
     end)
@@ -140,7 +158,7 @@ local function install_recovery(resolve_source)
     mp.add_key_binding("Ctrl+r", "reload", function() reload(true) end)
     if not enabled then return end
 
-    mp.add_periodic_timer(1, function()
+    recovery_timer = mp.add_periodic_timer(1, function()
         local now = mp.get_time()
         if not last_tick or now - last_tick > 3 then missing = nil end
         last_tick = now
@@ -202,6 +220,7 @@ end)
 -- read-ahead duration nor the oldest packet in the seekable range measures
 -- live delay. Compare the relay's mapped video PTS with the same mpv clock.
 local function install_edge()
+    local edge_timer, detached
     local state, mode = options.live_title_state_file, options.live_resync_edge
     local pid = mp.get_property_number("pid")
     local managed = state and state ~= "" and pid and (mode == "follow" or mode == "manual")
@@ -245,6 +264,7 @@ local function install_edge()
             or mp.get_property_native("paused-for-cache")
     end
     local function jump()
+        if detached then return end
         if (managed and (not started or not session_ready())) or blocked() then
             mp.osd_message("请先恢复正常播放，再追到直播", 2)
             return
@@ -281,12 +301,21 @@ local function install_edge()
     end
     mp.add_key_binding(managed and "Ctrl+l" or nil, "jump_live", jump)
     mp.add_key_binding(nil, "auto_toggle", function()
-        if not managed then return end
+        if detached or not managed then return end
         automatic, held = not automatic, false
         release(mp.get_time())
         restore_buffer()
         mp.osd_message(automatic and "自动追直播已开启" or "自动追直播已关闭", 2)
     end)
+    detach_edge = function()
+        detached = true
+        if edge_timer then edge_timer:kill() end
+        if mp.remove_key_binding then
+            mp.remove_key_binding("jump_live")
+            mp.remove_key_binding("auto_toggle")
+        end
+        reset()
+    end
     if not managed then return end
 
     local function read(suffix)
@@ -372,7 +401,7 @@ local function install_edge()
         last_starved = now
     end)
 
-    mp.add_periodic_timer(mode == "follow" and 0.25 or 0.5, function()
+    edge_timer = mp.add_periodic_timer(mode == "follow" and 0.25 or 0.5, function()
         local now = mp.get_time()
         request()
         if buffer and last_starved and now - last_starved > 60 then restore_buffer() end

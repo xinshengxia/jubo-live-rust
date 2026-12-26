@@ -14,7 +14,7 @@
 
 使用 Cargo.lock 锁定版本与 registry 校验值。构建前核对上游声明，构建交付时由 scripts/Export-Licenses.ps1 从实际 Cargo 依赖图收集原始许可文件；收集目录与机器路径分离，公开清单只写 crate 名、版本、来源、commit（如有）、原相对路径与 SHA-256。尚未完成许可收集验收的构建不得视为可对外发布包。
 
-主要直接依赖为 anyhow、base64、Jiff、clap、eframe/egui、flate2、fs2、image、md5、qrcode、reqwest、serde、serde_json、tempfile、tungstenite、url、uuid，以及 Windows 目标下的 windows-sys。具体采用版本及完整传递依赖以 Cargo.lock 和收集清单为准，不以本文的概括替代其原文。
+主要直接依赖为 anyhow、base64、Jiff、clap、eframe/egui、flate2、fs2、image、md5、qrcode、reqwest、serde、serde_json、tempfile、tungstenite、unicode-segmentation（GUI 弹幕与 SC 的字素边界，MIT 或 Apache-2.0）、url、uuid，以及 Windows 目标下的 windows-sys。具体采用版本及完整传递依赖以 Cargo.lock 和收集清单为准，不以本文的概括替代其原文。
 
 Windows 输入法适配基于 [egui-winit 0.34.3](https://github.com/emilk/egui/blob/0.34.3/crates/egui-winit/src/lib.rs)。本地适配在窗口失焦时清除输入法按键状态。该目录附上游 MIT 与 Apache-2.0 许可原文。
 
@@ -73,3 +73,7 @@ Windows 无障碍树由 egui-winit 和 [AccessKit](https://github.com/AccessKit/
 ## 外部程序
 
 用户可自行提供 mpv、PotPlayer 和 yt-dlp，或主动从 [shinchiro](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 下载单独运行的 [mpv](https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/Copyright)。本工程的源码及预览构建不打包这些程序，使用时各自适用原许可。尤其不能将支持 PotPlayer 误认为获得其再分发权。新工程也不携带原应用的凭据、配置、收藏、历史或浏览器 profile。
+
+## mpv 统计与呈现反馈
+
+`assets/player-styles/mpv/scripts/stats.lua` 在运行时加载所选播放器内置的统计页。可选的 Windows 计时适配参考 mpv/MPlayer/mplayer2 作者和贡献者维护的 [mpv 源码](https://github.com/mpv-player/mpv/tree/afd386480c27e8556e9fdef503a9ca82ab754d4f) 中的帧记录、Lua 上下文与 D3D11 输出布局，以及 Microsoft DXGI 的帧统计接口。适配脚本没有复制 mpv 内置统计页源码。上游声明及 GPL、LGPL 原文见 `licenses/mpv-Copyright.txt`、`licenses/mpv-LICENSE.GPL.txt` 与 `licenses/mpv-LICENSE.LGPL.txt`。

@@ -717,6 +717,21 @@ pub fn plan(player: Player, executable: PathBuf, stream: &ResolvedStream) -> Res
     plan_with_preferences(player, executable, stream, &PlaybackPreferences::default())
 }
 
+fn selects_stats(arg: &str) -> bool {
+    let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+    match name {
+        "--load-stats-overlay" | "--no-load-stats-overlay" => true,
+        "--script" | "--scripts" | "--scripts-append" | "--scripts-add" => {
+            value.split(';').any(|path| {
+                path.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("stats.lua"))
+            })
+        }
+        _ => false,
+    }
+}
+
 pub fn plan_with_preferences(
     player: Player,
     executable: PathBuf,
@@ -839,14 +854,14 @@ pub fn plan_with_preferences(
             }
             preferences.validate()?;
             // Keep explicit stats choices (including an external stats.lua) intact.
-            if !preferences.mpv_extra_args.iter().any(|arg| {
-                arg.starts_with("--load-stats-overlay")
-                    || arg == "--no-load-stats-overlay"
-                    || (arg.starts_with("--script") && arg.ends_with("stats.lua"))
-            }) && let Some(stats) = style_resources()
-                .ok()
-                .map(|base| base.join("mpv/scripts/stats.lua"))
-                .filter(|p| p.is_file())
+            if !preferences
+                .mpv_extra_args
+                .iter()
+                .any(|arg| selects_stats(arg))
+                && let Some(stats) = style_resources()
+                    .ok()
+                    .map(|base| base.join("mpv/scripts/stats.lua"))
+                    .filter(|p| p.is_file())
             {
                 args.push("--load-stats-overlay=no".into());
                 args.push(
@@ -958,6 +973,11 @@ fn select_potplayer_style(
 }
 
 pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
+    spawn_plan_checked(plan, || Ok(()))
+}
+
+fn spawn_plan_checked(plan: &PlaybackPlan, check_start: impl Fn() -> Result<()>) -> Result<Child> {
+    check_start()?;
     let mut process = command(&plan.executable);
     if plan.player == Player::Mpv {
         process.env("JUBO_THUMBFAST_MPV", &plan.executable);
@@ -970,6 +990,7 @@ pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
         &plan.executable,
         &plan.arguments,
         &mut process,
+        &check_start,
     )?;
     #[cfg(windows)]
     if plan.player == Player::PotPlayer {
@@ -984,6 +1005,9 @@ pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
     }
     #[cfg(not(windows))]
     process.args(&plan.arguments);
+    // A user may cancel while probing audio support or preparing arguments.
+    // Check again before opening a window. The caller handles a race in spawn.
+    check_start()?;
     process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2707,7 +2731,7 @@ where
     };
     let observer = observer_with_hints(observer, title_hints.clone());
     notify(&observer, PlaybackEvent::StartingPlayer);
-    let mut player_child = match spawn_plan(&plan) {
+    let mut player_child = match spawn_plan_checked(&plan, || control.check_start()) {
         Ok(child) => child,
         Err(error) => {
             if let Some(mut child) = relay.take() {
@@ -3063,6 +3087,26 @@ pub fn launch_controlled(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_explicit_stats_overrides_disable_the_bundled_script() {
+        for flag in [
+            "--load-stats-overlay=yes",
+            "--no-load-stats-overlay",
+            "--script=other folder/Stats.LUA",
+            r"--scripts=custom\stats.lua;second.lua",
+        ] {
+            assert!(super::selects_stats(flag), "{flag}");
+        }
+        for flag in [
+            "--title=stats.lua",
+            "--script-opts=label=stats.lua",
+            "--script=network-stats.lua",
+            "--script=stats.lua/other.lua",
+        ] {
+            assert!(!super::selects_stats(flag), "{flag}");
+        }
+    }
+
     #[test]
     fn potplayer_quotes_values_without_turning_title_into_media_url() {
         assert_eq!(
@@ -3640,6 +3684,58 @@ mod tests {
             wait_for_lock(&lock, false, Duration::from_secs(5)),
             "timed-out relay child was not terminated"
         );
+    }
+
+    #[test]
+    fn cancellation_at_player_start_skips_spawn_and_reaps_the_relay() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join("cancel-player.lock");
+        let relay = synthetic_child_command("ready_lock", &lock)
+            .spawn()
+            .unwrap();
+        assert!(wait_for_lock(&lock, true, Duration::from_secs(10)));
+        let control = PlaybackControl::default();
+        let cancel = control.clone();
+        let error = launch_resolved_controlled(
+            &Target::new(Platform::Douyu, "synthetic-room").unwrap(),
+            Player::PotPlayer,
+            directory.path().join("播放器 路径/PotPlayerMini64.exe"),
+            &synthetic_stream(),
+            None,
+            None,
+            &Default::default(),
+            |_| Ok((relay, "http://127.0.0.1:45678/live.flv?t=synthetic".into())),
+            |_, _| panic!("a cancelled player must not register"),
+            &PlaybackPreferences::default(),
+            &control,
+            Arc::new(move |event| {
+                if event == PlaybackEvent::StartingPlayer {
+                    cancel.cancel_start();
+                }
+            }),
+        )
+        .unwrap_err();
+        // An attempted spawn would report a missing executable instead.
+        assert!(error.is::<LaunchCancelled>(), "{error:#}");
+        assert!(wait_for_lock(&lock, false, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn cancellation_while_preparing_arguments_is_checked_before_spawn() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = std::cell::Cell::new(false);
+        let plan = PlaybackPlan {
+            player: Player::Mpv,
+            executable: directory.path().join("播放器 路径/mpv.exe"),
+            arguments: vec!["--ao=null".into()],
+        };
+        let result = spawn_plan_checked(&plan, || {
+            if ready.replace(true) {
+                return Err(LaunchCancelled.into());
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().is::<LaunchCancelled>());
     }
 
     #[test]

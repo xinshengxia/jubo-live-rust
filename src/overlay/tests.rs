@@ -17,6 +17,7 @@ fn super_chat(id: &str, user: &str, text: &str, price_cents: u64, duration_secs:
         text: text.into(),
         price_cents,
         duration_secs,
+        end_time: None,
         message_trans: String::new(),
         face: String::new(),
         face_frame: String::new(),
@@ -248,6 +249,51 @@ fn super_chat_text_truncation_is_character_aware() {
     assert_eq!(truncated.chars().count(), 5);
     assert!(truncated.ends_with('…'));
     assert!(truncated.is_char_boundary(truncated.len()));
+    for cluster in ["👍🏽", "👩‍💻", "🇨🇳", "e\u{301}"] {
+        assert_eq!(
+            truncate_chars(&format!("甲{cluster}乙丙"), cluster.chars().count() + 1),
+            "甲…"
+        );
+    }
+}
+
+#[test]
+fn sc_wrapping_respects_width_graphemes_and_exact_final_line() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    assert!(
+        overlay
+            .emoticons
+            .add("[笑]", "https://i0.hdslb.com/synthetic.png")
+    );
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let font = FontId::proportional(18.0);
+        let width = |text| overlay.sc_text_width(&painter, text, &font);
+        let exact = "播".repeat(32);
+        let limit = width("播播播播");
+        let lines = overlay.wrap_sc_lines(&painter, &exact, &font, limit, 8);
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.concat(), exact);
+        let lines = overlay.wrap_sc_lines(&painter, &format!("{exact}多"), &font, limit + 1.0, 8);
+        assert_eq!(lines.len(), 8);
+        assert!(lines[7].ends_with('…'));
+        assert!(lines.iter().all(|line| width(line) <= limit + 1.0));
+        for token in ["[笑]", "👩‍💻", "🇨🇳", "e\u{301}"] {
+            let text = format!("甲{token}");
+            let limit = width(token).max(width("甲"));
+            let lines = overlay.wrap_sc_lines(&painter, &text, &font, limit, 8);
+            assert_eq!(lines.concat(), text);
+            assert!(lines.iter().any(|line| line.contains(token)));
+        }
+        let short = overlay.truncate_to_width(&painter, &exact, &font, limit);
+        assert!(short.ends_with('…') && width(&short) <= limit);
+        assert!(
+            overlay
+                .truncate_to_width(&painter, &exact, &font, 0.1)
+                .is_empty()
+        );
+    });
 }
 
 #[test]
@@ -289,24 +335,317 @@ fn f10_restores_only_active_cards_without_restarting_clocks() {
     stack.remove("deleted");
     settings.apply(OverlayHotkey::ToggleSuperChat);
     assert!(settings.super_chat_visible);
+    let timed = |id, end| SuperChat {
+        end_time: Some(end),
+        ..card(id)
+    };
     let rows = || {
         vec![
-            (card("hidden"), 180),
-            (card("missed"), 175),
-            (card("closed"), 175),
-            (card("deleted"), 175),
-            (card("expired"), 130),
-            (card("future"), 200),
+            timed("hidden", 180),
+            timed("missed", 175),
+            timed("closed", 175),
+            timed("deleted", 175),
+            timed("expired", 130),
+            timed("future", 200),
+            card("untimed"),
         ]
     };
-    stack.restore(30.0, 130, rows());
-    stack.restore(35.0, 135, rows());
+    stack.restore(30.0, 130.0, rows(), 100);
+    stack.restore(35.0, 135.0, rows(), 100);
     assert_eq!(stack.len(), 3);
     assert_eq!(stack.cards()[1].expires, 70.0);
     assert_eq!(stack.cards()[2].expires, 75.0);
     assert_eq!(stack.prune(60.0), 1);
     assert_eq!(stack.prune(70.0), 1);
     assert_eq!(stack.prune(75.0), 1);
+}
+
+fn chat_overlay(
+    options: OverlaySettings,
+) -> (
+    Overlay,
+    danmaku::EventSender,
+    std::sync::mpsc::Sender<OverlayHotkey>,
+) {
+    let (sender, events) = danmaku::bounded_channel(32);
+    let (hotkeys, keys) = std::sync::mpsc::channel();
+    let mut overlay = Overlay::new(
+        &eframe::CreationContext::_new_kittest(egui::Context::default()),
+        events,
+        Cancellation::new(),
+        Default::default(),
+        options.clone(),
+        true,
+        keys,
+        shared_options(options),
+        None,
+    );
+    overlay.interaction = Default::default();
+    (overlay, sender, hotkeys)
+}
+
+#[test]
+fn hidden_overlay_discards_waiting_chat_but_keeps_sc_and_deletes() {
+    let mut options = OverlaySettings::default();
+    options.behavior.delay_ms = 2000;
+    options.behavior.admission_per_second = 1;
+    options.behavior.queue_wait_ms = 0;
+    let ctx = egui::Context::default();
+    for toggle in [OverlayHotkey::ToggleOverlay, OverlayHotkey::ToggleDanmaku] {
+        let (mut overlay, tx, keys) = chat_overlay(options.clone());
+        tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+        overlay.drain_events(0.0);
+        assert_eq!(overlay.pending.len(), 1);
+        overlay
+            .super_chats
+            .push(0.0, &super_chat("old", "user", "old", 100, 60));
+        tx.try_send(DanmakuEvent::DeleteSuperChat("old".into()))
+            .unwrap();
+        keys.send(toggle).unwrap();
+        overlay.apply_hotkeys(&ctx);
+        tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+        tx.try_send(DanmakuEvent::SuperChat(super_chat(
+            "paid", "user", "new", 100, 60,
+        )))
+        .unwrap();
+        for _ in 0..4 {
+            overlay.drain_events(0.1);
+        }
+        assert!(overlay.pending.is_empty());
+        assert_eq!(overlay.super_chats.len(), 1);
+        assert_eq!(overlay.super_chats.cards()[0].id, "paid");
+        // An unprocessed hidden chat must not absorb the first fresh repeat.
+        tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+        keys.send(toggle).unwrap();
+        overlay.apply_hotkeys(&ctx);
+        tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+        overlay.drain_events(0.2);
+        assert_eq!(overlay.pending.len(), 1);
+        assert_eq!(overlay.pipeline.count(&overlay.pending[0].message.id), 1);
+        assert_eq!(overlay.pending[0].release_at, 2.2);
+    }
+}
+
+#[test]
+fn chat_delay_changes_retime_the_fifo_and_preserve_merge_ids() {
+    let mut options = OverlaySettings::default();
+    options.behavior.delay_ms = 5000;
+    options.behavior.admission_per_second = 4;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for text in ["first", "first", "second"] {
+        tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+            text: text.to_owned(),
+            ..rich_message()
+        }))
+        .unwrap();
+    }
+    for _ in 0..4 {
+        overlay.drain_events(1.0);
+    }
+    assert_eq!(overlay.pending.len(), 2);
+    overlay.apply_extended_hotkey(OverlayHotkey::DelayLess);
+    assert_eq!(overlay.pending[0].release_at, 5.5);
+    assert_eq!(overlay.pending[1].release_at, 5.75);
+    overlay.settings.adjust_font(1.0);
+    let font = overlay.settings.font_size;
+    let mut next = overlay.options.clone();
+    next.behavior.delay_ms = 0;
+    overlay.apply_options(next);
+    assert_eq!(overlay.settings.font_size, font);
+    assert_eq!(overlay.pending[0].release_at, 1.0);
+    assert_eq!(overlay.pending[1].release_at, 1.25);
+    tx.try_send(DanmakuEvent::Message(rich_message())).unwrap();
+    overlay.drain_events(1.25);
+    assert_eq!(overlay.pending[2].release_at, 1.5);
+    assert_ne!(overlay.pending[0].message.id, overlay.pending[2].message.id);
+    assert_eq!(overlay.pipeline.count(&overlay.pending[0].message.id), 2);
+    overlay.apply_extended_hotkey(OverlayHotkey::DelayMore);
+    assert_eq!(overlay.pending[0].release_at, 1.5);
+    assert_eq!(overlay.pending[2].release_at, 2.0);
+}
+
+#[test]
+fn settings_reload_applies_filters_to_pending_and_active_chat_only() {
+    let mut options = OverlaySettings::default();
+    options.behavior.smooth_admission = false;
+    options.behavior.delay_ms = 5000;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for text in ["hide first", "keep first", "hide waiting", "keep waiting"] {
+        tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+            text: text.to_owned(),
+            ..rich_message()
+        }))
+        .unwrap();
+    }
+    for _ in 0..4 {
+        overlay.drain_events(1.0);
+    }
+    for item in overlay.pending.drain(..2) {
+        overlay
+            .scheduler
+            .push_measured(item.message, 150.0, 6.0)
+            .unwrap();
+    }
+    overlay
+        .super_chats
+        .push(1.0, &super_chat("paid", "user", "hide", 3000, 60));
+    let mut fresh = overlay.options.clone();
+    fresh.behavior.blocked_keywords = vec!["hide".into()];
+    fresh.behavior.highlight_keywords = vec!["keep".into()];
+    overlay.apply_options(fresh);
+    assert_eq!(overlay.scheduler.active().len(), 1);
+    assert_eq!(overlay.scheduler.active()[0].message.text, "keep first");
+    assert_eq!(overlay.pending.len(), 1);
+    assert_eq!(overlay.pending[0].message.text, "keep waiting");
+    assert_eq!(overlay.highlighted_ids.len(), 2);
+    assert_eq!(overlay.super_chats.len(), 1);
+}
+
+#[test]
+fn f10_ignores_pending_clicks_from_the_previous_sc_frame() {
+    let (mut overlay, _, keys) = chat_overlay(OverlaySettings {
+        sc_clickable: true,
+        ..Default::default()
+    });
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    overlay.sc_area = rect;
+    overlay.sc_cards.push((
+        ScCardRect {
+            rect,
+            close: Rect::NOTHING,
+        },
+        1,
+    ));
+    overlay.interaction.lock().unwrap().click = Some((10.0, 10.0));
+    let ctx = egui::Context::default();
+    keys.send(OverlayHotkey::ToggleSuperChat).unwrap();
+    overlay.apply_hotkeys(&ctx);
+    overlay.drain_sc_interaction(1.0);
+    assert!(!overlay.settings.super_chat_visible);
+    keys.send(OverlayHotkey::ToggleSuperChat).unwrap();
+    overlay.apply_hotkeys(&ctx);
+    overlay.drain_sc_interaction(1.0);
+    assert!(overlay.settings.super_chat_visible);
+    assert_eq!(overlay.options.sc_mode, ScMode::Full);
+}
+
+#[test]
+fn sc_hit_dismisses_only_the_selected_anonymous_card() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    for text in ["first", "second"] {
+        overlay
+            .super_chats
+            .push(0.0, &super_chat("", "user", text, 3000, 60))
+            .unwrap();
+    }
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 640.0));
+    let layout = sc_layout(canvas, ScCorner::TopRight, 1.0, &[60.0, 60.0], 6, 0.0, 1.0);
+    overlay.sc_area = layout.view;
+    overlay.sc_cards = layout
+        .cards
+        .iter()
+        .copied()
+        .zip(
+            overlay
+                .super_chats
+                .cards()
+                .iter()
+                .rev()
+                .map(|card| card.display_id),
+        )
+        .collect();
+    let click = layout.cards[0].close.center();
+    // A delayed click on an old frame must not dismiss another anonymous card.
+    for _ in 0..2 {
+        overlay.interaction.lock().unwrap().click = Some((click.x, click.y));
+        overlay.drain_sc_interaction(1.0);
+    }
+    assert_eq!(overlay.super_chats.len(), 1);
+    assert_eq!(overlay.super_chats.cards()[0].text, "first");
+    assert!(!overlay.super_chats.remove(""));
+}
+
+#[test]
+fn sc_obstacle_uses_the_visible_stack_not_the_full_scroll_view() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    let canvas = Rect::from_min_size(Pos2::new(15.0, 8.0), Vec2::new(720.0, 640.0));
+    let layout = sc_layout(canvas, ScCorner::TopRight, 1.0, &[60.0], 6, 0.0, 1.0);
+    overlay.scheduler = LaneScheduler::new(720.0, 640.0, 25.0, 8.0);
+    let fixed = |mode| DanmakuMessage {
+        mode,
+        ..rich_message()
+    };
+    overlay
+        .scheduler
+        .push_measured(fixed(danmaku::DanmakuMode::Top), 500.0, 0.0)
+        .unwrap();
+    overlay.sc_area = layout.view;
+    overlay.sc_cards.push((layout.cards[0], 1));
+    overlay.update_sc_obstacle(canvas);
+    assert_eq!(overlay.sc_obstacle, Some((12.0, 72.0, 440.0, 710.0)));
+    assert!(overlay.reflow_pending);
+    overlay.scheduler.set_fixed_obstacle(overlay.sc_obstacle);
+    assert!(
+        overlay
+            .scheduler
+            .push_measured(fixed(danmaku::DanmakuMode::Bottom), 500.0, 0.5)
+            .is_some()
+    );
+}
+
+#[test]
+fn late_sc_replay_cannot_evict_a_newer_card_from_a_full_stack() {
+    let mut stack = ScCardStack::with_capacity(1);
+    stack
+        .push(10.0, &super_chat("new", "user", "recent", 3000, 60))
+        .unwrap();
+    let old = SuperChat {
+        end_time: Some(150),
+        ..super_chat("old", "user", "replay", 3000, 60)
+    };
+    assert!(stack.push_at(20.0, Some(120.0), &old, 100).is_none());
+    assert_eq!(stack.cards()[0].id, "new");
+}
+
+#[test]
+fn sc_replay_and_f10_share_the_original_deadline_and_duration_scale() {
+    let timed = |id, end| SuperChat {
+        end_time: Some(end),
+        ..super_chat(id, "user", "message", 3000, 60)
+    };
+    let mut stack = ScCardStack::new();
+    let late = stack
+        .push_at(20.75, Some(120.75), &timed("live", 160), 50)
+        .unwrap();
+    assert_eq!((late.created, late.expires), (0.0, 30.0));
+    stack.restore(
+        25.5,
+        125.5,
+        vec![timed("live", 160), timed("snapshot", 160)],
+        50,
+    );
+    assert_eq!(stack.cards()[0].expires, 30.0);
+    assert_eq!(stack.cards()[1].expires, 30.0);
+    assert_eq!(stack.prune(29.999), 0);
+    assert_eq!(stack.prune(30.0), 2);
+    stack.restore(35.0, 135.0, vec![timed("scaled-expired", 160)], 50);
+    assert!(stack.is_empty());
+    let tail = stack
+        .push_at(59.75, Some(159.75), &timed("tail", 160), 100)
+        .unwrap();
+    assert_eq!((tail.created, tail.expires), (0.0, 60.0));
+    assert!(
+        stack
+            .push_at(60.0, Some(160.0), &timed("expired", 160), 200)
+            .is_none()
+    );
+    let ahead = stack
+        .push_at(60.0, Some(160.0), &timed("ahead", 230), 100)
+        .unwrap();
+    assert_eq!((ahead.created, ahead.expires), (60.0, 120.0));
+    stack.restore(61.0, 161.0, vec![timed("before", 200)], 200);
+    assert_eq!(stack.cards()[0].id, "before");
+    assert_eq!(stack.cards()[0].expires, 160.0);
 }
 
 #[test]
@@ -849,6 +1188,97 @@ fn highlight_survives_the_duplicate_merge_id_rewrite() {
     assert!(pipeline.admit(wire.clone(), 0.1).is_none());
     assert_eq!(pipeline.count(&first.message.id), 2);
     assert!(highlighted.contains(&first.message.id));
+}
+
+#[test]
+fn merge_respects_visible_names_emotes_and_font_sizes() {
+    let mut options = OverlaySettings {
+        show_user_name: true,
+        ..Default::default()
+    };
+    options.behavior.smooth_admission = false;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for (name, url, size) in [
+        ("A", "one", 25),
+        ("A", "one", 25),
+        ("B", "one", 25),
+        ("A", "two", 25),
+        ("A", "one", 30),
+    ] {
+        tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+            id: String::new(),
+            user: name.into(),
+            image_url: Some(url.into()),
+            text: "[表情]".into(),
+            font_size: size,
+            ..rich_message()
+        }))
+        .unwrap();
+    }
+    for _ in 0..6 {
+        overlay.drain_events(1.0);
+    }
+    assert_eq!(overlay.pending.len(), 4);
+    let first = overlay.pending[0].message.clone();
+    let repeat = overlay.pipeline.count(&first.id);
+    assert_eq!(repeat, 2);
+    assert_eq!(overlay.display_label(&first, false, repeat), "A: [表情] ×2");
+    assert!(overlay.display_label(&first, true, repeat).ends_with("×2"));
+    let ctx = egui::Context::default();
+    overlay.metrics.font_points = 25.0;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let texture = ctx.load_texture(
+            "synthetic",
+            egui::ColorImage::filled([80, 40], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        overlay.image_textures.insert("one".into(), texture, false);
+        overlay.image_textures.begin_frame();
+        let font = FontId::proportional(25.0);
+        let width = overlay.scheduled_message_width(&painter, &first, &font);
+        let mut lanes = LaneScheduler::new(1280.0, 720.0, 25.0, 8.0);
+        let flight = lanes.push_measured(first.clone(), width, 0.0).unwrap();
+        for count in [2, 20, 300, 9999] {
+            let merged = overlay.merged_message_font(&painter, &flight, count);
+            let actual = overlay.measured_message_width(&painter, &first, &merged, count);
+            assert!(
+                actual <= flight.width,
+                "count={count}, actual={actual}, width={width}"
+            );
+        }
+    });
+}
+
+#[test]
+fn unmerged_empty_wire_ids_do_not_share_overlay_highlights() {
+    let mut options = OverlaySettings::default();
+    options.behavior.merge_duplicates = false;
+    options.behavior.smooth_admission = false;
+    options.behavior.highlight_keywords = vec!["special".into()];
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for text in ["special", "ordinary"] {
+        tx.try_send(DanmakuEvent::Message(DanmakuMessage {
+            id: String::new(),
+            text: text.into(),
+            ..rich_message()
+        }))
+        .unwrap();
+    }
+    for _ in 0..4 {
+        overlay.drain_events(1.0);
+    }
+    assert_eq!(overlay.pending.len(), 2);
+    assert!(
+        overlay
+            .highlighted_ids
+            .contains(&overlay.pending[0].message.id)
+    );
+    assert!(
+        !overlay
+            .highlighted_ids
+            .contains(&overlay.pending[1].message.id)
+    );
 }
 
 #[test]

@@ -169,7 +169,7 @@ impl Target {
     ///
     /// Official URL hosts and room segments mirror the legacy launcher
     /// (livehub-storage.cs Parse): Bilibili also exposes `/blanc/<room>` and
-    /// `/h5/<room>`; Douyu accepts the mobile host `m.douyu.com`; Douyin accepts
+    /// `/h5/<room>`; Huya and Douyu accept their mobile hosts; Douyin accepts
     /// `www.douyin.com`. Extra path segments are ignored exactly like the legacy
     /// `parts[0]` rule, except the Bilibili prefixed forms that use `parts[1]`.
     pub fn parse(input: &str) -> Result<Self> {
@@ -192,7 +192,7 @@ impl Target {
             );
             let platform = match url.host_str() {
                 Some("live.bilibili.com") => Platform::Bili,
-                Some("huya.com" | "www.huya.com") => Platform::Huya,
+                Some("huya.com" | "www.huya.com" | "m.huya.com") => Platform::Huya,
                 Some("douyu.com" | "www.douyu.com" | "m.douyu.com") => Platform::Douyu,
                 Some("live.douyin.com" | "www.douyin.com") => Platform::Douyin,
                 _ => bail!("Use an official live-room URL or platform:room"),
@@ -236,6 +236,32 @@ impl Target {
 /// `/blanc/<room>` and `/h5/<room>` page forms that carry the room second.
 fn room_from_official_path(platform: Platform, path: &str) -> Result<String> {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    // A platform's own search, navigation or metadata page is not a room
+    // alias. Apply this only to URLs, never to an explicitly supplied room ID.
+    if matches!(platform, Platform::Huya | Platform::Douyu)
+        && let Some(first) = parts.first()
+    {
+        let key = first.to_ascii_lowercase();
+        let reserved = matches!(
+            key.as_str(),
+            "search"
+                | "video"
+                | "about"
+                | "download"
+                | "index"
+                | "activity"
+                | "user"
+                | "login"
+                | "register"
+        ) || (platform == Platform::Huya && matches!(key.as_str(), "g" | "l" | "u"))
+            || (platform == Platform::Douyu
+                && parts.len() > 1
+                && matches!(
+                    key.as_str(),
+                    "directory" | "betard" | "japi" | "lapi" | "wgapi"
+                ));
+        ensure!(!reserved, "该地址不是直播间，请复制直播间链接或输入房间号");
+    }
     let segment = match platform {
         Platform::Bili if matches!(parts.first().copied(), Some("blanc" | "h5")) => {
             parts.get(1).copied()
@@ -1240,8 +1266,19 @@ impl Store {
         &mut self,
         updates: impl IntoIterator<Item = (PlayerTool, PathBuf)>,
     ) -> Result<()> {
+        self.configure_players(updates, Vec::new(), Vec::new())
+    }
+
+    /// Validate and commit the entire command in one locked transaction. Empty
+    /// argument lists leave the corresponding player's current flags intact.
+    pub fn configure_players(
+        &mut self,
+        updates: impl IntoIterator<Item = (PlayerTool, PathBuf)>,
+        mpv_args: Vec<String>,
+        potplayer_args: Vec<String>,
+    ) -> Result<()> {
         let mut updates = updates.into_iter().peekable();
-        if updates.peek().is_none() {
+        if mpv_args.is_empty() && potplayer_args.is_empty() && updates.peek().is_none() {
             return Ok(());
         }
         self.transaction(|state| {
@@ -1252,6 +1289,12 @@ impl Store {
                     PlayerTool::YtDlp => &mut state.settings.yt_dlp,
                 };
                 *destination = Some(path);
+            }
+            if !mpv_args.is_empty() {
+                state.settings.playback.mpv_extra_args = mpv_args;
+            }
+            if !potplayer_args.is_empty() {
+                state.settings.playback.potplayer_extra_args = potplayer_args;
             }
             Ok(())
         })
@@ -1274,6 +1317,47 @@ impl Store {
                 .retain(|entry| !same_room(&entry.target, &target));
             Ok(())
         })
+    }
+
+    /// A confirmation dialog may refer to a stale name or quality.
+    pub(crate) fn remove_favorite_if_unchanged(&mut self, expected: &Favorite) -> Result<bool> {
+        self.edit_favorites_if(|favorites| {
+            let Some(index) = favorites.iter().position(|item| item == expected) else {
+                return false;
+            };
+            favorites.remove(index);
+            true
+        })
+    }
+
+    /// Undo must never replace a newer favorite for the same platform and room.
+    pub(crate) fn restore_favorite_if_absent(&mut self, entry: Favorite) -> Result<bool> {
+        validate_entry(&entry.name, &entry.target)?;
+        self.edit_favorites_if(|favorites| {
+            if favorites
+                .iter()
+                .any(|item| same_room(&item.target, &entry.target))
+            {
+                return false;
+            }
+            favorites.push(entry);
+            true
+        })
+    }
+
+    /// Check and apply under one store lock. A conflict refreshes the caller's
+    /// view of the store without rewriting the other window's file.
+    fn edit_favorites_if(&mut self, edit: impl FnOnce(&mut Vec<Favorite>) -> bool) -> Result<bool> {
+        reject_link(&self.root)?;
+        let _lock = StoreLock::acquire(&self.root)?;
+        let mut latest = read_state(&self.root)?;
+        let changed = edit(&mut latest.favorites);
+        if changed {
+            latest.validate()?;
+            atomic_write_state(&self.root, &latest)?;
+        }
+        self.state = latest;
+        Ok(changed)
     }
 
     pub fn record_play(&mut self, name: String, target: Target) -> Result<()> {
@@ -1330,12 +1414,12 @@ impl Store {
         Ok(summary)
     }
 
-    /// Import the legacy platform-keyed history document. Its short display time
-    /// is retained as text because the format omits the year and time zone.
+    /// Import platform-keyed C# history. Old rows have only a local display
+    /// string, while recent writers include an exact UTC timestamp.
     pub fn import_legacy_history_json(&mut self, json: &str) -> Result<ImportSummary> {
         ensure!(json.len() as u64 <= MAX_IMPORT_BYTES, "Import is too large");
         let groups: BTreeMap<String, Vec<LegacyHistory>> =
-            serde_json::from_str(json).context("Invalid legacy history JSON")?;
+            serde_json::from_str(json).context("播放历史格式无效，请选择原版的历史 JSON 文件")?;
         let mut history = Vec::new();
         for (platform, entries) in groups {
             let platform: Platform = platform.parse()?;
@@ -1349,14 +1433,24 @@ impl Store {
                     target.platform == platform,
                     "Imported history platform does not match its room"
                 );
+                let played_at = entry.at_utc_ticks.and_then(timestamp_from_utc_ticks);
+                // C# uses an empty display name when the room is neither
+                // favourited nor known to the anchor cache.
+                let name = match entry.name {
+                    Some(name) if !name.trim().is_empty() => normalized_name(name)?,
+                    _ => target.to_string(),
+                };
                 history.push(HistoryEntry {
-                    name: normalized_name(entry.name)?,
+                    name,
                     target,
-                    played_at: None,
-                    legacy_time: entry.at,
+                    played_at,
+                    legacy_time: if played_at.is_none() { entry.at } else { None },
                 });
             }
         }
+        // Merge per-platform lists before truncation. Preserve source order
+        // for equal timestamps and undated legacy entries.
+        history.sort_by_key(|entry| std::cmp::Reverse(entry.played_at));
         self.import_data(ImportData {
             favorites: Vec::new(),
             history,
@@ -1446,10 +1540,26 @@ struct LegacyFavorite {
 struct LegacyHistory {
     #[serde(rename = "Room", alias = "room")]
     room: String,
-    #[serde(rename = "Name", alias = "name")]
-    name: String,
+    #[serde(default, rename = "Name", alias = "name")]
+    name: Option<String>,
     #[serde(default, rename = "At", alias = "at")]
     at: Option<String>,
+    #[serde(default, rename = "AtUtcTicks", alias = "atUtcTicks")]
+    at_utc_ticks: Option<i64>,
+    // Used only for C# writer tie-breaking. Never persist it in the Rust store.
+    #[serde(default, rename = "EventId", alias = "eventId")]
+    _event_id: Option<String>,
+}
+
+fn timestamp_from_utc_ticks(ticks: i64) -> Option<Timestamp> {
+    // DateTime ticks are 100 ns from 0001-01-01. A zero from C# means
+    // the row had no UTC timestamp when read from the older format.
+    const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    const MAX_TICKS: i64 = 3_155_378_975_999_999_999;
+    if !(1..=MAX_TICKS).contains(&ticks) {
+        return None;
+    }
+    Timestamp::from_nanosecond(i128::from(ticks - UNIX_EPOCH_TICKS) * 100).ok()
 }
 
 fn parse_legacy_favorites(value: serde_json::Value, skipped: &mut usize) -> Result<Vec<Favorite>> {
@@ -1747,6 +1857,52 @@ impl Drop for StoreLock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_favorite_delete_and_undo_preserve_another_windows_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let mut first = Store::open(root.clone()).unwrap();
+        let target = Target::new(Platform::Bili, "123").unwrap();
+        first.add_favorite("原收藏".into(), target.clone()).unwrap();
+        let expected = first.favorites()[0].clone();
+        let mut second = Store::open(root.clone()).unwrap();
+        let mut updated = target;
+        updated.quality = Quality::Low;
+        second.add_favorite("新名称".into(), updated).unwrap();
+        let before = fs::read(root.join(STATE_FILE)).unwrap();
+        assert!(!first.remove_favorite_if_unchanged(&expected).unwrap());
+        assert!(!first.restore_favorite_if_absent(expected).unwrap());
+        assert_eq!(first.favorites(), second.favorites());
+        assert_eq!(fs::read(root.join(STATE_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_undo_restores_one_favorite_without_overwriting_the_winner() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let handles = ["窗口一", "窗口二"].map(|name| {
+            let mut store = Store::open(root.clone()).unwrap();
+            let start = start.clone();
+            thread::spawn(move || {
+                let entry = Favorite {
+                    name: name.into(),
+                    target: Target::new(Platform::Bili, "123").unwrap(),
+                };
+                start.wait();
+                let restored = store.restore_favorite_if_absent(entry).unwrap();
+                (name, restored, store.favorites().to_vec())
+            })
+        });
+        let results = handles.map(|worker| worker.join().unwrap());
+        assert_ne!(results[0].1, results[1].1);
+        let winner = results.iter().find(|(_, restored, _)| *restored).unwrap();
+        let final_store = Store::open(root).unwrap();
+        assert_eq!(final_store.favorites().len(), 1);
+        assert_eq!(final_store.favorites()[0].name, winner.0);
+        assert_eq!(results[0].2, results[1].2);
+    }
 
     #[test]
     fn store_turns_are_fifo_per_directory_and_skip_cancelled_waiters() {

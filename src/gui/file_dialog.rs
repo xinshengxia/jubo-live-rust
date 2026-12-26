@@ -464,6 +464,13 @@ fn native_save(
 
     let mut file_buffer = vec![0u16; 32_768];
     fill_save_buffer(&mut file_buffer, default_name);
+    // Let the native dialog append the extension *before* checking whether
+    // the file exists, so typing a bare name still prompts on replacement.
+    let extension = Path::new(default_name).extension().map(|ext| {
+        ext.encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    });
     let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let initial_wide: Vec<u16> = initial_dir
         .map(|path| {
@@ -498,7 +505,9 @@ fn native_save(
             | OFN_DONT_ADD_TO_RECENT,
         n_file_offset: 0,
         n_file_extension: 0,
-        lpstr_def_ext: std::ptr::null(),
+        lpstr_def_ext: extension
+            .as_ref()
+            .map_or(std::ptr::null(), |ext| ext.as_ptr()),
         l_cust_data: 0,
         lpfn_hook: std::ptr::null_mut(),
         lp_template_name: std::ptr::null(),

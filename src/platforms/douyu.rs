@@ -38,7 +38,7 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
         .filter_map(|item| {
             let rate = int_field(item, "rate")?;
             let bit = int_field(item, "bit")?;
-            (rate > 0 && bit > 0).then_some((bit, rate))
+            (rate > 0 && bit > 0 && u32::try_from(bit).is_ok()).then_some((bit, rate))
         })
         .collect();
     rates.sort_unstable();
@@ -51,6 +51,27 @@ pub fn pick_douyu_rate(data: &Value, quality: &Quality) -> i64 {
         rates.len() / 2
     }]
     .1
+}
+
+pub(super) fn bitrate_for_rate(data: &Value, wanted: i64) -> Option<u32> {
+    data.as_array()?.iter().find_map(|item| {
+        let rate = int_field(item, "rate")?;
+        let bit = u32::try_from(int_field(item, "bit")?).ok()?;
+        (rate == wanted && bit > 0).then_some(bit)
+    })
+}
+
+fn play_address(play: &Value) -> Option<String> {
+    let host = play["rtmp_url"].as_str()?.trim().trim_end_matches('/');
+    let path = play["rtmp_live"].as_str()?.trim().trim_start_matches('/');
+    if host.is_empty() || path.is_empty() || path.starts_with('?') {
+        return None;
+    }
+    Some(format!("{host}/{path}"))
+}
+
+fn valid_play_address(play: &Value) -> bool {
+    play_address(play).is_some_and(|url| validate_media_address_syntax(&url).is_ok())
 }
 
 /// Only the validated numeric quality selection is reused. Signed links,
@@ -83,10 +104,9 @@ fn select_play(
             Ok(play)
                 if int_field(&play, "rate") == Some(rate)
                     && pick_douyu_rate(&play["multirates"], &target.quality) == rate
-                    && !str_field(&play, "rtmp_url").is_empty()
-                    && !str_field(&play, "rtmp_live").is_empty() =>
+                    && valid_play_address(&play) =>
             {
-                let kbps = douyu_selected_bitrate(&play["multirates"], &target.quality);
+                let kbps = bitrate_for_rate(&play["multirates"], rate);
                 return Ok((play, kbps));
             }
             Err(error) => {
@@ -102,30 +122,98 @@ fn select_play(
                 .retain(|h| !same(h)),
         }
     }
-    let mut play = fetch(0)?;
-    let selected = pick_douyu_rate(&play["multirates"], &target.quality);
-    let kbps = douyu_selected_bitrate(&play["multirates"], &target.quality);
-    if selected > 0 {
-        play = fetch(selected)?;
-        if int_field(&play, "rate") == Some(selected)
-            && pick_douyu_rate(&play["multirates"], &target.quality) == selected
-            && !str_field(&play, "rtmp_url").is_empty()
-            && !str_field(&play, "rtmp_live").is_empty()
-        {
-            let mut entries = hints.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|h| !same(h) && h.at.elapsed() < Duration::from_secs(60));
-            if entries.len() >= 32 {
-                entries.remove(0);
+    let original = fetch(0)?;
+    let selected = pick_douyu_rate(&original["multirates"], &target.quality);
+    let original_rate = int_field(&original, "rate")
+        .filter(|r| *r >= 0)
+        .unwrap_or(0);
+    let original_kbps = bitrate_for_rate(&original["multirates"], original_rate);
+    if selected == 0 {
+        return Ok((original, original_kbps));
+    }
+    // An empty second response must not discard a usable URL from this same
+    // resolve. Explicit offline, replay and verification errors still propagate.
+    let play = fetch(selected)?;
+    if !valid_play_address(&play) && valid_play_address(&original) {
+        return Ok((original, original_kbps));
+    }
+    let actual = int_field(&play, "rate")
+        .filter(|r| *r >= 0)
+        .unwrap_or_else(|| {
+            if play_address(&play) == play_address(&original) {
+                original_rate
+            } else {
+                selected
             }
-            entries.push(RateHint {
-                room: target.room.clone(),
-                quality: target.quality,
-                rate: selected,
-                at: Instant::now(),
-            });
+        });
+    let kbps = bitrate_for_rate(&play["multirates"], actual)
+        .or_else(|| bitrate_for_rate(&original["multirates"], actual));
+    if int_field(&play, "rate") == Some(selected)
+        && pick_douyu_rate(&play["multirates"], &target.quality) == selected
+        && valid_play_address(&play)
+    {
+        let mut entries = hints.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|h| !same(h) && h.at.elapsed() < Duration::from_secs(60));
+        if entries.len() >= 32 {
+            entries.remove(0);
         }
+        entries.push(RateHint {
+            room: target.room.clone(),
+            quality: target.quality,
+            rate: selected,
+            at: Instant::now(),
+        });
     }
     Ok((play, kbps))
+}
+
+#[test]
+fn douyu_bitrate_describes_the_returned_stream_and_empty_selection_falls_back() {
+    let mut target = Target::parse("douyu:123").unwrap();
+    target.quality = Quality::Low;
+    let original = serde_json::json!({
+        "rate": 0, "rtmp_url":"https://media.example.test/", "rtmp_live":"original.flv",
+        "multirates":[{"rate":0,"bit":8000},{"rate":-1,"bit":5},{"rate":2,"bit":1200}]
+    });
+    assert_eq!(
+        douyu_selected_bitrate(&original["multirates"], &Quality::Low),
+        Some(1200)
+    );
+    let select = |second: Value| {
+        select_play(&target, &Mutex::new(Vec::new()), |rate| match rate {
+            0 => Ok(original.clone()),
+            2 => Ok(second.clone()),
+            _ => panic!("invalid rate"),
+        })
+        .unwrap()
+    };
+    let (play, kbps) = select(serde_json::json!({"rate":2,"rtmp_live":"   "}));
+    assert_eq!(play, original);
+    assert_eq!(kbps, Some(8000));
+    let (play, kbps) = select(serde_json::json!({
+        "rate":0, "rtmp_url":"https://media.example.test/", "rtmp_live":"/other.flv"
+    }));
+    assert_eq!(
+        play_address(&play).as_deref(),
+        Some("https://media.example.test/other.flv")
+    );
+    assert_eq!(kbps, Some(8000));
+    let (_, kbps) = select(serde_json::json!({
+        "rate":2, "rtmp_url":"https://media.example.test/", "rtmp_live":"selected.flv",
+        "multirates":[{"rate":2,"bit":1650}]
+    }));
+    assert_eq!(kbps, Some(1650));
+    let result = select_play(&target, &Mutex::new(Vec::new()), |rate| {
+        if rate == 0 {
+            Ok(original.clone())
+        } else {
+            Err(AdapterError::Offline.into())
+        }
+    });
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<AdapterError>(),
+        Some(AdapterError::Offline)
+    ));
 }
 
 #[test]
@@ -261,20 +349,12 @@ pub(super) fn resolve_douyu(target: &Target) -> Result<(ResolvedStream, StreamHi
         }
     };
     let (play, bitrate_kbps) = select_play(target, &RATES, fetch)?;
-    let base = str_field(&play, "rtmp_url");
-    let path = str_field(&play, "rtmp_live");
-    if base.is_empty() || path.is_empty() {
-        return Err(douyu_unavailable(room_state()).into());
-    }
+    let address = play_address(&play).ok_or_else(|| douyu_unavailable(room_state()))?;
     let anchor = clean_title(&str_field(&play, "nickname"));
     let room_title = clean_title(&str_field(&play, "room_name"));
     let title = join_title(anchor.clone(), room_title.clone())
         .unwrap_or_else(|| format!("斗鱼 · {}", target.room));
-    let stream = stream(
-        format!("{}/{path}", base.trim_end_matches('/')),
-        title,
-        "https://www.douyu.com/",
-    )?;
+    let stream = stream(address, title, "https://www.douyu.com/")?;
     Ok((
         stream,
         StreamHints {

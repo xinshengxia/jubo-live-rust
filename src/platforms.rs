@@ -494,17 +494,18 @@ pub fn huya_page_replay(page: &str) -> bool {
 pub(crate) fn huya_page_state(page: &str) -> crate::room_state::RoomState {
     use crate::room_state::RoomState;
     static CLASS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?is)<[a-z][a-z0-9:-]*\b[^<>]*?\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
-            .unwrap()
+        regex::Regex::new(concat!(
+            r"(?is)<!--.*?(?:-->|\z)|<(?:script|style)\b.*?(?:</(?:script|style)\s*>|\z)",
+            r#"|<[a-z][a-z0-9:-]*\b[^<>]*?\sclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        ))
+        .unwrap()
     });
     for found in CLASS.captures_iter(page) {
-        for class in found
-            .get(1)
-            .or_else(|| found.get(2))
-            .unwrap()
-            .as_str()
-            .split_ascii_whitespace()
-        {
+        // Comments and script/style templates do not describe this room.
+        let Some(classes) = found.get(1).or_else(|| found.get(2)) else {
+            continue;
+        };
+        for class in classes.as_str().split_ascii_whitespace() {
             if class.eq_ignore_ascii_case("liveStatus-replay") {
                 return RoomState::Replay;
             }
@@ -2320,30 +2321,11 @@ pub fn douyu_title_from_json(root: &Value) -> Option<String> {
 /// its `bit` is used as-is; the other entries are sorted by bitrate and the
 /// middle one (high) / lowest one (smooth) is selected. `bit` is already kbps.
 pub fn douyu_selected_bitrate(multirates: &Value, quality: &Quality) -> Option<u32> {
-    let mut rates: Vec<(u64, u64)> = multirates
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let rate = int_field(item, "rate")?;
-            let bit = int_field(item, "bit")?;
-            (bit > 0).then_some((bit as u64, rate as u64))
-        })
-        .collect();
-    let original = rates
-        .iter()
-        .find(|(_, rate)| *rate == 0)
-        .map(|(bit, _)| *bit);
-    rates.retain(|(_, rate)| *rate > 0);
-    rates.sort_unstable();
-    let selected = match quality {
-        Quality::Best => original,
-        Quality::Low => rates.first().map(|(bit, _)| *bit),
-        Quality::High => rates.get(rates.len() / 2).map(|(bit, _)| *bit),
-    };
-    selected
-        .and_then(|bit| u32::try_from(bit).ok())
-        .filter(|bit| *bit > 0)
+    let rate = pick_douyu_rate(multirates, quality);
+    if rate == 0 && *quality != Quality::Best {
+        return None;
+    }
+    douyu::bitrate_for_rate(multirates, rate)
 }
 
 /// Recursively find the first string value for a key, bounded in depth.
@@ -2624,8 +2606,8 @@ use douyu::resolve_douyu;
 pub use douyu::{douyu_auth, pick_douyu_rate};
 
 mod douyin;
-pub(crate) use douyin::pace_payloads;
 use douyin::resolve_douyin;
+pub(crate) use douyin::{limited_pace_payloads, pace_payloads};
 pub use douyin::{parse_douyin_page, parse_douyin_page_with_hints};
 
 pub fn search(platform: Platform, keyword: &str) -> Result<Vec<LookupCandidate>> {

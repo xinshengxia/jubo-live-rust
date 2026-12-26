@@ -678,11 +678,28 @@ pub(super) fn field_label(ui: &mut Ui, rect: Rect, label: &str, scope: Option<&s
 }
 
 fn fresh_enter(input: &egui::InputState) -> bool {
-    input.events.iter().any(|event| {
-        matches!(event,
-            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
-            if !modifiers.command && !modifiers.alt && !modifiers.ctrl
-        )
+    fresh_enter_shift(input).is_some()
+}
+
+/// Use the modifiers from the actual key press. Shift may already be up by
+/// frame end. An IME confirmation in this frame belongs to the text editor.
+fn fresh_enter_shift(input: &egui::InputState) -> Option<bool> {
+    if input
+        .events
+        .iter()
+        .any(|event| matches!(event, egui::Event::Ime(_)))
+    {
+        return None;
+    }
+    input.events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if !modifiers.command && !modifiers.alt && !modifiers.ctrl => Some(modifiers.shift),
+        _ => None,
     })
 }
 

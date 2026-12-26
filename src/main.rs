@@ -1073,7 +1073,7 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
         } => {
             let mut store = Store::open(data_root(data_dir.clone())?)?;
             use live_hub_rust::core::PlayerTool;
-            store.save_tool_paths(
+            store.configure_players(
                 [
                     mpv.map(|path| (PlayerTool::Mpv, path)),
                     potplayer.map(|path| (PlayerTool::PotPlayer, path)),
@@ -1081,17 +1081,9 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                 ]
                 .into_iter()
                 .flatten(),
+                mpv_args,
+                potplayer_args,
             )?;
-            if !mpv_args.is_empty() {
-                let mut preferences = store.settings().playback.clone();
-                preferences.mpv_extra_args = mpv_args;
-                store.save_playback_preferences(preferences)?;
-            }
-            if !potplayer_args.is_empty() {
-                let mut preferences = store.settings().playback.clone();
-                preferences.potplayer_extra_args = potplayer_args;
-                store.save_playback_preferences(preferences)?;
-            }
             println!("{}", serde_json::json!({"configured":true}));
         }
         Action::Play {

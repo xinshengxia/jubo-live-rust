@@ -21,6 +21,20 @@ fn empty_huya_stream_data_needs_an_explicit_offline_marker() {
 }
 
 #[test]
+fn huya_status_ignores_script_and_comment_templates() {
+    use crate::room_state::RoomState;
+    let placeholders = r#"<script>const tpl = '<div class="liveStatus-off">';</script>
+        <!-- <span class='liveStatus-off'></span> --><span data-class='liveStatus-off'>"#;
+    assert_eq!(huya_page_state(placeholders), RoomState::Unknown);
+    assert_eq!(
+        huya_page_state(&format!(
+            "{placeholders}<span class='active liveStatus-replay'>"
+        )),
+        RoomState::Replay
+    );
+}
+
+#[test]
 fn bili_uid_binding_checks_canonical_room_alias_and_owner_identity() {
     assert_eq!(
         bili_account_room(&serde_json::json!({"code":0,"data":{"roomid":123}})).unwrap(),
@@ -502,6 +516,45 @@ fn douyin_flight_payloads_are_found_under_every_inline_script_marker() {
             .unwrap_or_else(|error| panic!("marker {marker}: {error}"));
         assert!(parsed.url.contains("douyincdn.com"), "marker {marker}");
     }
+}
+
+#[test]
+fn douyin_flight_rows_survive_split_and_combined_pushes() {
+    fn chunk(marker: &str, data: &str) -> String {
+        let literal = serde_json::to_string(data).unwrap();
+        format!("<script>{marker}.push([ 1 , {literal}])</script>")
+    }
+    let body = format!(
+        "7:{}",
+        serde_json::json!({"state":{"roomStore":{"roomInfo":{"room":{
+            "status": 2, "title": "合成 \"A\"",
+            "stream_url": {"flv_pull_url": {
+                "HD1": "https://pull-flv-l1.douyincdn.com/synthetic.flv"
+            }}
+        }}}}})
+    );
+    let cut = body.find("roomStore").unwrap() + 4;
+    let head = chunk("window.__next_f", &format!("6:{{}}\n{}", &body[..cut]));
+    let tail = chunk("self.__next_f", &format!("{}\n8:{{}}\n", &body[cut..]));
+    let other = chunk("self.__pace_f", "1:{}\n");
+    let split = format!("{head}{other}{tail}sec_sdk_build");
+    let packed = chunk("window.__pace_f", &format!("1:{{}}\n{body}\n2:{{}}\n"));
+    for page in [&split, &packed] {
+        assert_eq!(classify_douyin_page(page), DouyinPageClass::Room);
+        let parsed = parse_douyin_page(page, &Quality::High).unwrap();
+        assert!(parsed.url.ends_with("/synthetic.flv"));
+        assert_eq!(parsed.title, "合成 \"A\"");
+        assert_eq!(
+            crate::room_state::parse_douyin_page(page).state,
+            crate::room_state::RoomState::Live
+        );
+    }
+    assert!(!douyin_page_has_room(
+        &(head + &tail.replace("__next_f", "__pace_f"))
+    ));
+    assert!(limited_pace_payloads(&split, 2).is_empty());
+    assert!(pace_payloads(&packed.replace("window.", "notwindow.")).is_empty());
+    assert!(pace_payloads(&(packed + &"x".repeat(MAX_BODY))).is_empty());
 }
 
 #[test]

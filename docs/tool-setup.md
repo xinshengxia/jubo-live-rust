@@ -2,7 +2,7 @@
 
 ## mpv
 
-在主界面左下角点 **更新 mpv**，首次使用也能一键安装。应用从 [shinchiro 正式发布页](https://github.com/shinchiro/mpv-winbuild-cmake/releases/latest) 获取普通 Windows x64 构建（约 35 MB），核对大小和 SHA-256，检测 OpenAL 后切换播放器。取消或失败时保留原设置。
+在主界面左下角点 **更新 mpv**，首次使用也能一键安装。应用从 [shinchiro 正式发布页](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 查找近期可用的普通 Windows x64 构建（约 35 MB），跳过仅有其他架构或编译日志的版本，核对大小和 SHA-256，检测 OpenAL 后切换播放器。取消或失败时保留原设置。
 
 推荐 [20261210](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) 或后续正式版。GitHub 接口限流时使用内置的 20261210 信息。可在「播放器与画质」手动选回已有的 mpv.exe。
 
@@ -11,6 +11,16 @@
 在程序目录中运行 `live-hub-rust.exe --check-update` 检查聚播版本，运行 `live-hub-rust.exe --update` 更新聚播，运行 `live-hub-rust.exe --update-mpv` 只安装或更新 mpv。
 
 聚播更新沿用签名通告和原安装类型。请先退出其他实例。命令返回 0 表示无需更新或已校验安装包并交给安装器，安装器随后替换程序、重启并检查启动结果。可重定向标准输出查看版本和交接记录。mpv 更新等到检测和路径保存完成才返回 0。
+
+### mpv 全屏计时
+
+按 **i** 临时查看统计，按 **Shift+I** 打开或关闭常驻统计。正常情况下显示 mpv 提供的 Presentation。若非独占全屏下 D3D11 持续缺少反馈，普通模式会在计时页临时排除窗口左上角一个像素，关闭或换页后恢复。
+
+**Ctrl+i** 切换实验性完整全屏计时。未打开统计时，第一次开启会打开统计页。再次按 **Ctrl+i** 恢复普通模式。按 **Shift+I** 只关闭常驻统计，计时模式保留到本次播放器退出。也可用 mpv 参数 `--script-opts-append=jubo-qpc=yes` 选择实验模式。
+
+实验模式优先显示原生反馈。原生值缺失时，脚本尝试按已显示的帧号匹配播放器的目标时间，显示 **Presentation (QPC Lua)**。临时页显示最近有效样本，常驻页按最多五秒内的有效时段显示均值和标准差。正值表示偏晚，负值表示偏早。这个数值不能用来判断直播端到端延迟或屏幕发光时间。
+
+此选项依赖 shinchiro 20261210 普通 x64 版、LuaJIT、gpu-next 和 D3D11 非独占全屏。它会核对当前 mpv 的版本及 SHA-256，只读取当前播放器的内部帧记录。其他构建校验不通过时会回到普通统计。暂停、切换视频、缓存等待或缺少可靠样本时可能暂时留空。该接口随播放器构建而变化，重建视频输出时存在崩溃风险，因此默认关闭。
 
 ## PotPlayer
 

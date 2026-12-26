@@ -167,13 +167,13 @@ impl Launcher {
                         if ui.button("取消（默认）").clicked() {
                             cancel = true;
                         }
-                        if ui.button("确认删除").clicked() {
-                            self.send_store(StoreAction::RemoveFavorite(
-                                entry.target.platform,
-                                entry.target.room.clone(),
-                            ));
-                            self.favorite_undo = Some((entry.clone(), std::time::Instant::now()));
-                            self.favorite_selected = None;
+                        if ui
+                            .add_enabled(self.storage_pending == 0, egui::Button::new("确认删除"))
+                            .clicked()
+                            && !escape
+                            && self.send_store(StoreAction::RemoveFavorite(entry.clone()))
+                        {
+                            self.set_status("正在移除收藏…", false);
                             cancel = true;
                         }
                     });
@@ -194,13 +194,15 @@ impl Launcher {
                     .show(context, |ui| {
                         ui.label(format!("已删除“{}”。", entry.name));
                         ui.horizontal(|ui| {
-                            if ui.button("撤销删除").clicked() {
-                                self.send_store(StoreAction::AddFavorite(
-                                    entry.name.clone(),
-                                    entry.target.clone(),
-                                ));
-                                self.favorite_undo = None;
-                                self.set_status("已撤销删除并恢复收藏。", false);
+                            if ui
+                                .add_enabled(
+                                    self.storage_pending == 0,
+                                    egui::Button::new("撤销删除"),
+                                )
+                                .clicked()
+                                && self.send_store(StoreAction::RestoreFavorite(entry.clone()))
+                            {
+                                self.set_status("正在恢复收藏…", false);
                             }
                             if ui.button("关闭").clicked() {
                                 self.favorite_undo = None;
@@ -278,7 +280,6 @@ impl Launcher {
             {
                 if self.platform != platform {
                     self.favorite_selected = None;
-                    self.favorite_name.clear();
                     self.platform = platform;
                 }
             }
@@ -298,12 +299,12 @@ impl Launcher {
         }
         y += 30.0 + 8.0;
         let compact = inner < 700.0;
-        let mut input_rect;
-        let mut mpv_rect;
-        let mut pot_rect;
-        let mut cancel_rect;
+        let input_rect;
+        let mpv_rect;
+        let pot_rect;
+        let cancel_rect;
+        let cancel_width = 88.0;
         if !compact {
-            let cancel_width = 72.0;
             let pot_width = 160.0;
             let mpv_width = 155.0;
             let input_width = (inner - mpv_width - pot_width - cancel_width - gap * 3.0).max(120.0);
@@ -318,13 +319,12 @@ impl Launcher {
             );
             cancel_rect = Rect::from_min_size(
                 pos2(pot_rect.right() + gap, input_rect.top()),
-                vec2((width - pad - pot_rect.right() - gap).max(56.0), 38.0),
+                vec2(cancel_width, 38.0),
             );
             y += 38.0 + 10.0;
         } else {
             input_rect = Rect::from_min_size(launch_origin + vec2(pad, y), vec2(inner, 36.0));
             y += 36.0 + 6.0;
-            let cancel_width = 56.0;
             let play_width = ((inner - gap * 2.0 - cancel_width) / 2.0).max(110.0);
             mpv_rect = Rect::from_min_size(launch_origin + vec2(pad, y), vec2(play_width, 32.0));
             pot_rect = Rect::from_min_size(
@@ -333,7 +333,7 @@ impl Launcher {
             );
             cancel_rect = Rect::from_min_size(
                 pos2(pot_rect.right() + gap, mpv_rect.top()),
-                vec2((width - pad - pot_rect.right() - gap).max(48.0), 32.0),
+                vec2(cancel_width, 32.0),
             );
             y += 32.0 + 10.0;
         }
@@ -348,7 +348,6 @@ impl Launcher {
         if input_response.changed() {
             self.cancel_favorite_share();
             self.favorite_selected = None;
-            self.favorite_name.clear();
             if let Some(platform) = detected_platform(self.room_input.as_str()) {
                 self.platform = platform;
             }
@@ -724,7 +723,10 @@ impl Launcher {
         }
         let browser_rect =
             Rect::from_min_size(host.min + vec2(0.0, y), vec2(browser_width, browser_height));
-        self.favorite_grid(ui, browser_rect, context, pal, &platform_favorites, short);
+        if self.favorite_grid(ui, browser_rect, context, pal, &platform_favorites, short) && short {
+            // The compact layout has a second, outer scroll area.
+            ui.scroll_to_rect(browser_rect, None);
+        }
         let hint_top = browser_rect.bottom() + 4.0;
         let favorites_hint = Rect::from_min_size(
             host.min + vec2(0.0, hint_top - host.min.y),
@@ -749,33 +751,14 @@ impl Launcher {
         // ---- keyboard shortcuts -----------------------------------------
         // The original form uses an AcceptButton: Enter starts mpv and
         // Shift+Enter starts PotPlayer even while the room input has focus.
-        // Arrow keys move the card selection when the user is not typing.
-        let (enter, shift, up, down, left, right, escape) = ui.input(|input| {
-            (
-                fresh_enter(input),
-                input.modifiers.shift,
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::Escape),
-            )
-        });
-        let popup_open = egui::Popup::is_any_open(ui.ctx());
-        // The delete confirmation must swallow Enter/arrow shortcuts: launching a
-        // player while answering a destructive dialog is never intended.
-        let confirm_open = self.favorite_delete_confirm.is_some()
-            || self.favorite_editor.is_some()
-            || self.format_help_open
-            || self.favorite_share.is_some()
-            || self.player_setup_for_room.is_some();
-        if escape && !confirm_open {
+        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && !self.favorite_shortcuts_blocked(context)
+        {
             self.favorite_selected = None;
         }
-        if enter
-            && !popup_open
-            && !confirm_open
-            && (input_response.has_focus() || !context.wants_keyboard_input())
+        if let Some(shift) = ui.input(fresh_enter_shift)
+            && !self.favorite_shortcuts_blocked(context)
+            && (input_response.has_focus() || !context.egui_wants_keyboard_input())
         {
             if shift {
                 self.launch_with(Player::PotPlayer, context);
@@ -783,44 +766,59 @@ impl Launcher {
                 self.launch_with(Player::Mpv, context);
             }
         }
-        if !ui.ctx().wants_keyboard_input()
-            && !popup_open
-            && !confirm_open
-            && !platform_favorites.is_empty()
-        {
-            let columns = if short {
-                1
-            } else if inner >= 660.0 {
-                3
-            } else if inner >= 420.0 {
-                2
-            } else {
-                1
-            };
-            let current = self.favorite_selected.and_then(|selected| {
-                platform_favorites
-                    .iter()
-                    .position(|(index, _, _)| *index == selected)
-            });
-            let next = if up {
-                current.map(|position| position.saturating_sub(columns))
-            } else if down {
-                current.map(|position| (position + columns).min(platform_favorites.len() - 1))
-            } else if left {
-                current.map(|position| position.saturating_sub(1))
-            } else if right {
-                current.map(|position| (position + 1).min(platform_favorites.len() - 1))
-            } else {
-                None
-            };
-            if let Some(position) = next
-                && let Some((index, name, target)) = platform_favorites.get(position).cloned()
-            {
-                self.favorite_selected = Some(index);
-                self.fill_room(&name, &target);
-            }
-        }
         home_rect.bottom().max(favorites_hint.bottom())
+    }
+
+    fn favorite_shortcuts_blocked(&self, context: &egui::Context) -> bool {
+        self.page != Page::Favorites
+            || egui::Popup::is_any_open(context)
+            || self.favorite_delete_confirm.is_some()
+            || self.favorite_editor.is_some()
+            || self.format_help_open
+            || self.favorite_share.is_some()
+            || self.player_setup_for_room.is_some()
+    }
+
+    /// Resolve arrow keys against the sorted, visible grid before handling Enter.
+    fn navigate_favorites(
+        &mut self,
+        ui: &Ui,
+        favorites: &[(usize, String, Target)],
+        columns: usize,
+    ) -> Option<usize> {
+        if favorites.is_empty()
+            || ui.ctx().egui_wants_keyboard_input()
+            || self.favorite_shortcuts_blocked(ui.ctx())
+        {
+            return None;
+        }
+        let direction = ui.input(|input| {
+            if input.modifiers.any() {
+                return None;
+            }
+            [
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+            ]
+            .into_iter()
+            .find(|&key| input.key_pressed(key))
+        })?;
+        let current = self.favorite_selected.and_then(|selected| {
+            favorites
+                .iter()
+                .position(|(index, _, _)| *index == selected)
+        });
+        let position = current.map_or(0, |position| match direction {
+            egui::Key::ArrowUp => position.saturating_sub(columns),
+            egui::Key::ArrowDown => (position + columns).min(favorites.len() - 1),
+            egui::Key::ArrowLeft => position.saturating_sub(1),
+            _ => (position + 1).min(favorites.len() - 1),
+        });
+        let (index, name, target) = &favorites[position];
+        self.fill_room(name, target);
+        Some(*index)
     }
 
     /// 3-column card grid (WorkbenchRoomBrowser with Cards=true).
@@ -832,20 +830,30 @@ impl Launcher {
         pal: &Pal,
         favorites: &[(usize, String, Target)],
         compact_rows: bool,
-    ) {
+    ) -> bool {
         let painter = ui.painter();
         rounded(painter, rect, 0.0, pal.surface);
         let mut area = child(ui, rect);
         let mut action: Option<(usize, bool)> = None; // (index, shift)
-        let mut hovered_text: Option<&'static str> = None;
+        let mut reveal = None;
         scroll_area(&mut area, "favorites-grid", |ui| {
             let client_width = ui.available_width();
             let inset = CARD_INSET;
             let gap = CARD_GAP;
             let available = (client_width - inset * 2.0).max(1.0);
+            let columns = if compact_rows {
+                1
+            } else if available >= 660.0 {
+                3
+            } else if available >= 420.0 {
+                2
+            } else {
+                1
+            };
+            reveal = self.navigate_favorites(ui, favorites, columns);
             if compact_rows && !favorites.is_empty() {
                 for (index, name, target) in favorites {
-                    ui.push_id(*index, |ui| {
+                    ui.push_id((target.platform, &target.room), |ui| {
                         ui.horizontal(|ui| {
                             let selected = self.favorite_selected == Some(*index);
                             let response = ui.add_sized(
@@ -861,8 +869,10 @@ impl Launcher {
                             {
                                 note.show(&response);
                             }
+                            if reveal == Some(*index) || response.gained_focus() {
+                                response.scroll_to_me(None);
+                            }
                             if response.clicked() {
-                                self.favorite_selected = Some(*index);
                                 self.fill_room(name, target);
                             }
                             let mpv = ui.button("mpv");
@@ -877,13 +887,6 @@ impl Launcher {
                 }
                 return;
             }
-            let columns = if available >= 660.0 {
-                3
-            } else if available >= 420.0 {
-                2
-            } else {
-                1
-            };
             let card_width = ((available - (columns as f32 - 1.0) * gap) / columns as f32).max(1.0);
             let rows = favorites.len().div_ceil(columns);
             let content_height = if rows == 0 {
@@ -912,14 +915,22 @@ impl Launcher {
                         ),
                     vec2(card_width, CARD_HEIGHT),
                 );
-                let id = ui.id().with(("favorite-card", *favorite_index));
+                let id = ui
+                    .id()
+                    .with(("favorite-card", target.platform, &target.room));
                 let response = ui.interact(card, id, Sense::click());
+                if reveal == Some(*favorite_index) || response.gained_focus() {
+                    response.scroll_to_me(None);
+                }
                 let selected = self.favorite_selected == Some(*favorite_index);
                 let badge = self.badge_label(target);
                 if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) {
                     note.show(&response);
                 }
-                let texture = self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0);
+                let texture = ui
+                    .is_rect_visible(card)
+                    .then(|| self.avatar_texture(ui.ctx(), target.platform, &target.room, 36.0))
+                    .flatten();
                 self.paint_room_card(
                     ui,
                     card,
@@ -949,19 +960,25 @@ impl Launcher {
                     ),
                     vec2(52.0, 24.0),
                 );
-                let mpv_hot = ui
+                let mpv_button = ui
                     .interact(mpv, id.with("mpv"), Sense::click())
-                    .on_hover_text("用 mpv 打开")
-                    .hovered();
-                let pot_hot = ui
+                    .on_hover_text("用 mpv 打开");
+                let pot_button = ui
                     .interact(pot, id.with("pot"), Sense::click())
-                    .on_hover_text("用 PotPlayer 打开")
-                    .hovered();
-                let choose_hot = ui
+                    .on_hover_text("用 PotPlayer 打开");
+                let choose_button = ui
                     .interact(choose, id.with("choose"), Sense::click())
-                    .hovered();
-                self.paint_card_button(ui, mpv, "mpv", true, pal, selected, mpv_hot);
-                self.paint_card_button(ui, pot, "PotPlayer", false, pal, selected, pot_hot);
+                    .on_hover_text("填入房间号");
+                self.paint_card_button(ui, mpv, "mpv", true, pal, selected, mpv_button.hovered());
+                self.paint_card_button(
+                    ui,
+                    pot,
+                    "PotPlayer",
+                    false,
+                    pal,
+                    selected,
+                    pot_button.hovered(),
+                );
                 // The 选择 pill paints above the state pill slot.
                 let choose_fill = if selected { pal.selection } else { pal.card };
                 rounded(ui.painter(), choose, 6.0, choose_fill);
@@ -990,30 +1007,18 @@ impl Launcher {
                     },
                     Align2::CENTER_CENTER,
                 );
-                if choose_hot {
-                    hovered_text = Some("填入房间号");
+                for button in [&mpv_button, &pot_button, &choose_button] {
+                    focus_outline(ui, button, 6.0, pal);
+                    if button.gained_focus() {
+                        response.scroll_to_me(None);
+                    }
                 }
-                if response.double_clicked() {
+                focus_outline(ui, &response, CARD_RADIUS, pal);
+                if response.double_clicked() || mpv_button.clicked() {
                     action = Some((*favorite_index, false));
-                } else if response.clicked() {
-                    self.favorite_selected = Some(*favorite_index);
-                    self.fill_room(name, target);
-                }
-                if ui
-                    .interact(mpv, id.with("mpv"), Sense::click())
-                    .double_clicked()
-                    || ui.interact(mpv, id.with("mpv"), Sense::click()).clicked()
-                {
-                    action = Some((*favorite_index, false));
-                }
-                if ui.interact(pot, id.with("pot"), Sense::click()).clicked() {
+                } else if pot_button.clicked() {
                     action = Some((*favorite_index, true));
-                }
-                if ui
-                    .interact(choose, id.with("choose"), Sense::click())
-                    .clicked()
-                {
-                    self.favorite_selected = Some(*favorite_index);
+                } else if response.clicked() || choose_button.clicked() {
                     self.fill_room(name, target);
                 }
             }
@@ -1021,11 +1026,12 @@ impl Launcher {
                 ui.allocate_space(vec2(client_width, content_height));
             }
         });
-        let _ = hovered_text;
         if let Some((index, potplayer)) = action
             && let Some((_, _, target)) = favorites.iter().find(|(i, _, _)| *i == index).cloned()
         {
-            self.favorite_selected = Some(index);
+            // A failed or cancelled launch should leave Enter pointing at the
+            // highlighted room, including its saved quality.
+            self.set_launch_target(&target);
             let settings = self.launch_settings();
             let player = if potplayer {
                 Player::PotPlayer
@@ -1034,6 +1040,7 @@ impl Launcher {
             };
             self.start_playback_with(target, player, settings, context);
         }
+        reveal.is_some()
     }
 
     fn paint_room_card(
@@ -1664,13 +1671,14 @@ impl Launcher {
             self.set_status("已取消导出。", false);
             return;
         };
+        let root = self.snapshot.root.clone();
         let sender = self.event_sender.clone();
         let context = self.gui_context.clone();
         if self.file_jobs.submit(move || {
-            let result = crate::favorites_transfer::export_favorites_json(&favorites)
-                .and_then(|text| crate::core::write_atomic_file(&path, text.as_bytes()))
-                .map(|()| (path, favorites.len()))
-                .map_err(|error| format!("{error:#}"));
+            let result =
+                crate::favorites_transfer::write_favorites_export(&root, &path, &favorites)
+                    .map(|()| (path, favorites.len()))
+                    .map_err(|error| format!("{error:#}"));
             let _ = sender.send(crate::gui::Event::FavoritesExport(result));
             context.request_repaint();
         }) {
@@ -1728,6 +1736,270 @@ mod tests {
             .show(ctx, |ui| {
                 app.favorites_page(ui, host, ctx, &Pal::of(theme::ThemeMode::Dark));
             });
+    }
+
+    fn favorite_app() -> (Launcher, tempfile::TempDir, egui::Context) {
+        let (mut app, dir, context) = synthetic_launcher();
+        app.snapshot.settings.mpv = Some(dir.path().join("missing-mpv.exe"));
+        app.snapshot.settings.potplayer = Some(dir.path().join("missing-potplayer.exe"));
+        for index in 1..=10 {
+            let mut target = Target::new(Platform::Bili, format!("10{index:02}")).unwrap();
+            target.quality = Quality::High;
+            app.snapshot.favorites.push(Favorite {
+                name: format!("合成主播 {index:02}"),
+                target,
+            });
+        }
+        (app, dir, context)
+    }
+
+    #[test]
+    fn cancel_buttons_fit_the_scrolled_viewport_with_horizontal_padding() {
+        let (mut app, _dir, ctx) = favorite_app();
+        for (page, label, button_width) in [
+            (Page::Favorites, "取消启动", 88.0),
+            (Page::Lookup, "取消", 86.0),
+        ] {
+            app.show_page(page);
+            for size in [[780.0, 520.0], DESIGN_SIZE] {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.5);
+                let _ = ctx.run_ui(raw.clone(), |ui| app.render(ui.ctx()));
+                let output = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+                let (clip, text_width) = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                            Some((shape.clip_rect, text.galley.size().x))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    clip.width() >= button_width - 0.5,
+                    "{label} was clipped at {size:?}"
+                );
+                assert!(
+                    clip.width() >= text_width + 16.0,
+                    "{label} needs side padding"
+                );
+                assert!(
+                    clip.right() <= size[0] - CONTENT_PAD - 8.0,
+                    "{label} touches the scrollbar"
+                );
+            }
+        }
+    }
+
+    // Draw the actual controls without polling the asynchronous store. This
+    // distinguishes an enqueued operation from a successful disk commit.
+    fn click_dialog_action(app: &mut Launcher, ctx: &egui::Context, label: &str, time: f64) {
+        let _ = ctx.run_ui(raw_input(time, vec![]), |ui| draw(app, ui.ctx()));
+        let output = ctx.run_ui(raw_input(time + 0.1, vec![]), |ui| draw(app, ui.ctx()));
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing dialog action {label}"));
+        for raw in [click(pos, true, time + 0.2), click(pos, false, time + 0.3)] {
+            let _ = ctx.run_ui(raw, |ui| draw(app, ui.ctx()));
+        }
+        assert_eq!(
+            app.storage_pending, 1,
+            "expected exactly one queued {label}"
+        );
+    }
+
+    fn finish_favorite_action(app: &mut Launcher, removed: bool) {
+        let replies = (0..if removed { 2 } else { 1 })
+            .map(|_| app.events.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect::<Vec<_>>();
+        for event in replies {
+            app.event_sender.send(event).unwrap();
+        }
+        app.poll_events();
+        assert_eq!(app.storage_pending, 0);
+    }
+
+    #[test]
+    fn favorite_undo_follows_commits_survives_failure_and_never_replaces_a_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let state = root.join("state.json");
+        let ctx = egui::Context::default();
+        let mut store = Store::open(root.clone()).unwrap();
+        let target = Target::new(Platform::Bili, "123").unwrap();
+        store
+            .add_favorite("合成收藏".into(), target.clone())
+            .unwrap();
+        let mut app = Launcher::from_context(&ctx, store);
+        app.set_launch_target(&target);
+        let original = std::fs::read(&state).unwrap();
+        let favorite = app.snapshot.favorites[0].clone();
+        std::fs::write(&state, b"invalid synthetic state").unwrap();
+        app.favorite_delete_confirm = Some(favorite.clone());
+        click_dialog_action(&mut app, &ctx, "确认删除", 0.0);
+        assert!(app.favorite_undo.is_none() && app.status.contains("正在移除"));
+        finish_favorite_action(&mut app, false);
+        assert!(app.status_error && app.favorite_undo.is_none());
+        assert_eq!(app.favorite_selected, Some(0));
+        std::fs::write(&state, original).unwrap();
+        app.favorite_delete_confirm = Some(favorite.clone());
+        click_dialog_action(&mut app, &ctx, "确认删除", 1.0);
+        assert!(app.favorite_undo.is_none());
+        finish_favorite_action(&mut app, true);
+        assert_eq!(app.favorite_undo.as_ref().unwrap().0, favorite);
+        assert!(app.favorite_selected.is_none() && app.snapshot.favorites.is_empty());
+
+        let deleted = std::fs::read(&state).unwrap();
+        std::fs::write(&state, b"invalid synthetic state").unwrap();
+        click_dialog_action(&mut app, &ctx, "撤销删除", 2.0);
+        assert!(app.favorite_undo.is_some() && app.status.contains("正在恢复"));
+        finish_favorite_action(&mut app, false);
+        assert!(app.status_error && app.favorite_undo.is_some());
+        std::fs::write(&state, deleted).unwrap();
+        let mut other = Store::open(root.clone()).unwrap();
+        other.add_favorite("新的名称".into(), target).unwrap();
+        click_dialog_action(&mut app, &ctx, "撤销删除", 3.0);
+        finish_favorite_action(&mut app, false);
+        assert!(!app.status_error && app.status.contains("保留现有"));
+        assert!(app.favorite_undo.is_none());
+        assert_eq!(app.snapshot.favorites[0].name, "新的名称");
+        assert_eq!(Store::open(root).unwrap().favorites(), other.favorites());
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn browsing_another_platform_does_not_retarget_a_bare_room_or_reopen_delete() {
+        let (mut app, _dir, _ctx) = favorite_app();
+        let first = app.snapshot.favorites[0].clone();
+        app.set_launch_target(&first.target);
+        app.favorite_delete_confirm = Some(first.clone());
+        app.show_page(Page::Lookup);
+        app.platform = Platform::Douyin;
+        app.show_page(Page::Favorites);
+        assert_eq!(app.current_target().unwrap(), first.target);
+        assert!(app.favorite_delete_confirm.is_none());
+        app.show_page(Page::Recent);
+        let recent = Target::new(Platform::Huya, "5678").unwrap();
+        app.set_launch_target(&recent);
+        app.platform = Platform::Douyu;
+        app.show_page(Page::Favorites);
+        assert_eq!(app.current_target().unwrap(), recent);
+        assert!(app.favorite_selected.is_none());
+    }
+
+    #[test]
+    fn cancelled_card_launch_keeps_the_room_and_honors_shift_at_keydown() {
+        let (mut app, _dir, ctx) = favorite_app();
+        let first = app.snapshot.favorites[0].target.clone();
+        app.set_launch_target(&app.snapshot.favorites[1].target.clone());
+        let output = ctx.run_ui(raw_input(0.0, vec![]), |ui| app.render(ui.ctx()));
+        let mpv = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "mpv" && shape.clip_rect.is_positive() =>
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for raw in [
+            click(mpv, true, 0.1),
+            click(mpv, false, 0.2),
+            raw_input(0.3, vec![]),
+        ] {
+            let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        }
+        assert!(app.player_setup_for_room.is_some());
+        assert_eq!(app.favorite_selected, Some(0));
+        assert_eq!(app.current_target().unwrap(), first);
+        let escape = key(egui::Key::Escape, egui::Modifiers::NONE);
+        let _ = ctx.run_ui(raw_input(0.4, vec![escape]), |ui| app.render(ui.ctx()));
+        assert!(app.player_setup_for_room.is_none());
+        let shift_enter = key(egui::Key::Enter, egui::Modifiers::SHIFT);
+        let _ = ctx.run_ui(raw_input(0.5, vec![shift_enter]), |ui| app.render(ui.ctx()));
+        let output = ctx.run_ui(raw_input(0.6, vec![]), |ui| app.render(ui.ctx()));
+        for expected in ["配置 PotPlayer", "选好后继续播放 B站 房间 1001"] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == expected)
+            }), "missing setup label {expected}");
+        }
+        assert!(app.sessions.snapshots().is_empty());
+    }
+
+    #[test]
+    fn arrow_keys_select_and_reveal_the_correct_favorite_before_enter() {
+        let (mut app, _dir, ctx) = favorite_app();
+        let wide_input = |time, events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into())),
+            ..raw_input(time, events)
+        };
+        for step in 0..4 {
+            let mut events = vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)];
+            if step == 3 {
+                events.push(key(egui::Key::Enter, egui::Modifiers::NONE));
+            }
+            let _ = ctx.run_ui(wide_input(step as f64, events), |ui| app.render(ui.ctx()));
+            assert_eq!(app.favorite_selected, Some(step * 3));
+        }
+        // ScrollArea lays out with the previous offset before advancing its
+        // animation. Render the subsequent paint, not just the offset update.
+        let _ = ctx.run_ui(wide_input(4.0, vec![]), |ui| app.render(ui.ctx()));
+        let output = ctx.run_ui(wide_input(4.1, vec![]), |ui| app.render(ui.ctx()));
+        let visible_title = output.shapes.iter().any(|shape| {
+            shape.clip_rect.height() >= 19.0 && shape.clip_rect.width() >= 100.0
+                && matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == "合成主播 10")
+        });
+        assert!(
+            visible_title,
+            "the selected card's title must scroll fully into view"
+        );
+        assert!(output.shapes.iter().any(|shape| {
+            shape.clip_rect.is_positive()
+                && matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == "选好后继续播放 B站 房间 1010")
+        }), "Enter must open the newly selected room");
+        assert!(app.sessions.snapshots().is_empty());
+    }
+
+    #[test]
+    fn ime_confirmation_and_modified_enter_do_not_launch_a_player() {
+        for events in [
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("合成".into())),
+                key(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+            vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
+        ] {
+            let (mut app, _dir, ctx) = favorite_app();
+            app.room_input = "1001".into();
+            let _ = ctx.run_ui(raw_input(0.0, events), |ui| app.render(ui.ctx()));
+            assert!(app.player_setup_for_room.is_none() && app.sessions.snapshots().is_empty());
+        }
     }
 
     #[test]

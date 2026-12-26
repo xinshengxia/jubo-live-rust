@@ -52,7 +52,7 @@ impl Launcher {
             "检测全部平台",
             Btn::Secondary,
             &pal,
-            !self.health_busy,
+            !self.health_busy && !self.login_busy,
         )
         .clicked()
         {
@@ -63,6 +63,8 @@ impl Launcher {
         let grid_top = 43.0;
         let card_width = ((width - CARD_GAP) / 2.0).max(200.0);
         let now = health_now();
+        let mut reveal_details = false;
+        let mut reveal_logout = false;
         for (index, platform) in Platform::ALL.into_iter().enumerate() {
             let column = index % 2;
             let row = index / 2;
@@ -165,7 +167,9 @@ impl Launcher {
                 let id = ui
                     .id()
                     .with(("account-action", platform.to_string(), action_index));
-                let enabled = action_index >= 2 || !self.account_exit_pending.contains(&platform);
+                let enabled = action_index == 2
+                    || (!self.account_exit_pending.contains(&platform)
+                        && (action_index == 3 || !self.login_busy));
                 let sense = if enabled {
                     Sense::click()
                 } else {
@@ -198,27 +202,29 @@ impl Launcher {
                     Align2::CENTER_CENTER,
                 );
                 focus_outline(ui, &response, 6.0, &pal);
+                if action_index < 2 && self.login_busy {
+                    response
+                        .clone()
+                        .on_hover_text("请先完成或取消当前登录操作。");
+                }
                 if response.clicked() {
-                    if self.login_busy && self.platform != platform {
-                        self.cancel_login();
-                    }
-                    self.platform = platform;
+                    // Inspecting another platform or opening a confirmation is
+                    // not a request to cancel an active login or change rooms.
+                    self.logout_confirm = None;
                     match action_index {
-                        0 => {
-                            let kind = match platform {
-                                Platform::Bili => 0,
-                                Platform::Douyin => 3,
-                                Platform::Huya | Platform::Douyu => 1,
+                        0 | 1 => {
+                            self.platform = platform;
+                            let kind = match (action_index, platform) {
+                                (1, _) => 2,
+                                (_, Platform::Bili) => 0,
+                                (_, Platform::Douyin) => 3,
+                                (_, Platform::Huya | Platform::Douyu) => 1,
                             };
                             self.start_login(context, kind);
                         }
-                        1 => self.start_login(context, 2),
                         2 => {
-                            let detail = match self.login_health.get(&platform) {
-                                Some(health) => health.detail_text(now),
-                                None => self.observations.detail_text(platform, now),
-                            };
-                            self.account_details = Some(detail);
+                            self.account_details = Some(platform);
+                            reveal_details = true;
                             self.set_status(
                                 format!("{} · 已显示状态详情（见卡片下方说明）", platform.label()),
                                 false,
@@ -226,6 +232,7 @@ impl Launcher {
                         }
                         _ => {
                             self.logout_confirm = Some(platform);
+                            reveal_logout = true;
                         }
                     }
                 }
@@ -244,32 +251,47 @@ impl Launcher {
         // ---- logout confirmation (when requested) -------------------------
         let mut y = note_top + 26.0;
         if let Some(platform) = self.logout_confirm {
-            let dialog = Rect::from_min_size(host.min + vec2(0.0, y), vec2(width, 48.0));
-            rounded(ui.painter(), dialog, 8.0, pal.card);
-            rounded_stroke(ui.painter(), dialog, 8.0, Stroke::new(1.0_f32, pal.border));
-            text_in(
-                ui.painter(),
-                Rect::from_min_size(dialog.min + vec2(14.0, 0.0), vec2(width - 280.0, 48.0)),
+            let warning = ui.painter().layout(
                 format!(
-                    "退出 {} 并清除该平台 Cookie 与独立登录资料？现有播放/弹幕会话需自行关闭。",
+                    "退出 {} 并清除该平台 Cookie 与独立登录资料？现有播放和弹幕会话需自行关闭。",
                     platform.label()
                 ),
                 font(12.0),
                 pal.text,
-                Align2::LEFT_CENTER,
+                (width - 226.0).max(1.0),
+            );
+            let dialog = Rect::from_min_size(
+                host.min + vec2(0.0, y),
+                vec2(width, (warning.size().y + 16.0).max(48.0)),
+            );
+            if reveal_logout {
+                ui.scroll_to_rect(dialog, None);
+            }
+            rounded(ui.painter(), dialog, 8.0, pal.card);
+            rounded_stroke(ui.painter(), dialog, 8.0, Stroke::new(1.0_f32, pal.border));
+            ui.painter().galley(
+                pos2(
+                    dialog.left() + 14.0,
+                    dialog.center().y - warning.size().y * 0.5,
+                ),
+                warning,
+                pal.text,
             );
             let cancel = Rect::from_min_size(
-                pos2(dialog.right() - 14.0 - 88.0, dialog.top() + 8.0),
+                pos2(dialog.right() - 14.0 - 88.0, dialog.center().y - 16.0),
                 vec2(88.0, 32.0),
             );
             let confirm = Rect::from_min_size(
-                pos2(cancel.left() - 8.0 - 88.0, dialog.top() + 8.0),
+                pos2(cancel.left() - 8.0 - 88.0, cancel.top()),
                 vec2(88.0, 32.0),
             );
-            if button(ui, cancel, "取消", Btn::Secondary, &pal, true).clicked() {
+            if button(ui, cancel, "取消", Btn::Secondary, &pal, true).clicked()
+                || ui.input(|input| input.key_pressed(egui::Key::Escape))
+            {
                 self.logout_confirm = None;
             }
             if button(ui, confirm, "确认退出", Btn::Primary, &pal, true).clicked()
+                && self.logout_confirm == Some(platform)
                 && self.send_store(StoreAction::AccountLogout(platform))
             {
                 self.logout_confirm = None;
@@ -278,14 +300,19 @@ impl Launcher {
                     false,
                 );
             }
-            y += 56.0;
+            y += dialog.height() + 8.0;
         }
         // ---- Rust extras: login activity, QR and status details -----------
         let show_activity =
             self.login_busy || self.login_qr.is_some() || !self.login_message.is_empty();
-        let detail_text = self.account_details.clone();
         if show_activity {
-            let panel_height = if self.login_qr.is_some() { 176.0 } else { 88.0 };
+            let panel_height = if self.login_qr.is_some() {
+                176.0
+            } else if self.login_busy {
+                108.0
+            } else {
+                88.0
+            };
             let panel = Rect::from_min_size(host.min + vec2(0.0, y), vec2(width, panel_height));
             rounded(ui.painter(), panel, 10.0, pal.card);
             rounded_stroke(ui.painter(), panel, 10.0, Stroke::new(1.0_f32, pal.border));
@@ -303,7 +330,10 @@ impl Launcher {
                 ui.painter(),
                 Rect::from_min_size(
                     panel.min + vec2(text_left, 16.0),
-                    vec2(panel.width() - text_left - 230.0, 60.0),
+                    vec2(
+                        panel.width() - text_left - if self.login_busy { 244.0 } else { 16.0 },
+                        panel_height - 28.0,
+                    ),
                 ),
                 &self.login_message,
                 font(12.0),
@@ -335,16 +365,23 @@ impl Launcher {
                 }
             }
             y += panel_height + 10.0;
-        } else if let Some(detail) = detail_text {
-            wrap_text(
-                ui.painter(),
-                Rect::from_min_size(host.min + vec2(0.0, y), vec2(width, 44.0)),
-                &detail,
-                font(11.0),
-                pal.text_secondary,
-            );
         }
-        ui.allocate_space(vec2(width, y + if show_activity { 16.0 } else { 66.0 }));
+        if let Some(platform) = self.account_details {
+            let detail = match self.login_health.get(&platform) {
+                Some(health) => health.detail_text(now),
+                None => self.observations.detail_text(platform, now),
+            };
+            let galley = ui
+                .painter()
+                .layout(detail, font(11.0), pal.text_secondary, width);
+            let rect = Rect::from_min_size(host.min + vec2(0.0, y), galley.size());
+            ui.painter().galley(rect.min, galley, pal.text_secondary);
+            if reveal_details {
+                ui.scroll_to_rect(rect, None);
+            }
+            y += rect.height();
+        }
+        ui.allocate_space(vec2(width, y + 16.0));
     }
 
     /// Current Cookie verdict + reason for one platform card.
@@ -388,5 +425,64 @@ impl Launcher {
                 "未保存本程序可用的登录凭据。".to_owned(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspecting_another_account_keeps_login_active_and_displays_the_full_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.show_page(Page::Accounts);
+        let cancel = login::Cancellation::new();
+        app.login_busy = true;
+        app.login_active = Some(Platform::Bili);
+        app.login_cancel = Some(cancel.clone());
+        app.login_message = "合成操作进行中".into();
+        let card_width = (DESIGN_SIZE[0] - SIDEBAR_W - 2.0 * CONTENT_PAD - CARD_GAP) / 2.0;
+        let action_width = (card_width - 28.0) / 4.0;
+        let x = SIDEBAR_W + CONTENT_PAD + card_width + CARD_GAP + 14.0;
+        let y = CHROME_H + 50.0 + 43.0 + 94.0 + 12.0;
+        let mut frame = 0;
+        let mut draw = |app: &mut Launcher, click: Option<(f32, bool)>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into())),
+                time: Some(frame as f64 * 0.1),
+                ..Default::default()
+            };
+            frame += 1;
+            if let Some((action, pressed)) = click {
+                let pos = pos2(x + action_width * (action + 0.5), y);
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            ctx.run_ui(raw, |ui| app.render(ui.ctx()))
+        };
+        let _ = draw(&mut app, None);
+        let _ = draw(&mut app, Some((2.0, true)));
+        let output = draw(&mut app, Some((2.0, false)));
+        assert!(app.login_busy && !cancel.is_cancelled());
+        assert_eq!(app.platform, Platform::Bili);
+        assert_eq!(app.account_details, Some(Platform::Huya));
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text)
+                if text.galley.text().starts_with("虎牙\n") && text.galley.text().contains("弹幕连接"))
+        }));
+        let _ = draw(&mut app, Some((3.0, true)));
+        let _ = draw(&mut app, Some((3.0, false)));
+        assert_eq!(app.logout_confirm, Some(Platform::Huya));
+        assert!(app.login_busy && !cancel.is_cancelled());
+        app.show_page(Page::Favorites);
+        assert!(app.logout_confirm.is_none() && app.account_details.is_none());
+        assert_eq!(app.storage_pending, 0);
     }
 }

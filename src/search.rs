@@ -804,60 +804,42 @@ fn bili_profile_candidate(text: &str) -> Option<LookupCandidate> {
     ))
 }
 
-/// Extract the first Douyin short share link from pasted share copy. The link is
-/// returned as an https URL only; nothing else from the copy is trusted.
+/// Match complete pasted URLs before testing the host. A short-link hostname
+/// inside someone else's path or query must not become a new destination.
+pub(crate) fn pasted_room_links(text: &str) -> impl Iterator<Item = (&str, url::Url)> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:https?://|(?:b23\.tv|v\.(?:douyin|iesdouyin)\.com)/)[^\s，。；、！？：（）【】《》“”‘’<>"'()\[\]{}]+"#).unwrap()
+    });
+    LINK.find_iter(text).filter_map(move |hit| {
+        if text[..hit.start()].chars().next_back().is_some_and(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | '_' | '@' | '-')
+        }) {
+            return None;
+        }
+        let link = hit.as_str().trim_end_matches([',', ';', '.', '!', '?']);
+        let url = if link.contains("://") {
+            url::Url::parse(link)
+        } else {
+            url::Url::parse(&format!("https://{link}"))
+        }
+        .ok()?;
+        (matches!(url.scheme(), "http" | "https")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some((link, url))
+    })
+}
+
+/// Extract the first Douyin short link in the order it appears in the copy.
 pub fn douyin_share_link(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for host in DOUYIN_SHARE_HOSTS {
-        let mut cursor = 0_usize;
-        while let Some(found) = lower[cursor..].find(host) {
-            let start = cursor + found;
-            cursor = start + host.len();
-            // Reject a match that is only the tail of a longer hostname.
-            if text[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-            {
-                continue;
-            }
-            let tail = &text[start + host.len()..];
-            let end = tail
-                .find(|ch: char| {
-                    ch.is_whitespace()
-                        || matches!(
-                            ch,
-                            '，' | '。'
-                                | '；'
-                                | '、'
-                                | '）'
-                                | '】'
-                                | '（'
-                                | '【'
-                                | '“'
-                                | '”'
-                                | '"'
-                                | '\''
-                                | '<'
-                                | '>'
-                        )
-                })
-                .unwrap_or(tail.len());
-            let link = &text[start..start + host.len() + end];
-            if link.contains('@') || link.contains("..") {
-                continue;
-            }
-            let Ok(url) = url::Url::parse(&format!("https://{link}")) else {
-                continue;
-            };
-            if url.host_str().is_some_and(is_douyin_share_host)
-                && url.path().len() > 1
-                && url.path().len() <= 256
-                && url.username().is_empty()
-                && url.password().is_none()
-            {
-                return Some(url.to_string());
-            }
+    static SHORT_PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^/[A-Za-z0-9_-]{1,128}/?$").unwrap());
+    for (_, mut url) in pasted_room_links(text) {
+        if url.host_str().is_some_and(is_douyin_share_host) && SHORT_PATH.is_match(url.path()) {
+            url.set_scheme("https").ok()?;
+            url.set_fragment(None);
+            return Some(url.to_string());
         }
     }
     None
@@ -968,11 +950,18 @@ fn share_candidate(url: &url::Url, share: &str) -> Option<LookupCandidate> {
                 ));
             }
         }
-        let room = url
-            .query_pairs()
-            .find(|(key, _)| key.as_ref() == "room_id")
-            .map(|(_, value)| value.to_string())
-            .filter(|value| looks_like_room_text(value));
+        let path = url.path().trim_end_matches('/');
+        let room = path
+            .strip_prefix("/reflow/")
+            .or_else(|| path.strip_prefix("/room/"))
+            .filter(|value| value.len() >= 6 && looks_like_room_text(value))
+            .map(str::to_owned)
+            .or_else(|| {
+                url.query_pairs()
+                    .find(|(key, _)| key.as_ref() == "room_id")
+                    .map(|(_, value)| value.to_string())
+                    .filter(|value| looks_like_room_text(value))
+            });
         let sec = url
             .query_pairs()
             .find(|(key, _)| key.as_ref() == "sec_user_id")
@@ -1007,7 +996,11 @@ pub fn resolve_douyin_share(share_url: &str) -> Result<LookupCandidate> {
     const MAX_HOPS: usize = 4;
     let mut current = url::Url::parse(share_url).map_err(|_| anyhow!("分享链接格式无效"))?;
     ensure!(
-        current.scheme() == "https" && current.host_str().is_some_and(is_douyin_share_host),
+        current.scheme() == "https"
+            && current.host_str().is_some_and(is_douyin_share_host)
+            && current.port().is_none()
+            && current.username().is_empty()
+            && current.password().is_none(),
         "只支持抖音短分享链接（v.douyin.com）"
     );
     let client = reqwest::blocking::Client::builder()
@@ -1041,6 +1034,7 @@ pub fn resolve_douyin_share(share_url: &str) -> Result<LookupCandidate> {
                 .map_err(|_| anyhow!("分享链接跳转地址无效"))?;
             ensure!(
                 next.scheme() == "https"
+                    && next.port().is_none()
                     && next.host_str().is_some_and(
                         |host| is_douyin_share_host(host) || is_douyin_official_host(host)
                     )
@@ -1753,6 +1747,36 @@ mod tests {
         assert!(douyin_share_link("https://evilv.douyin.com/abc/").is_none());
         assert!(douyin_share_link("https://v.douyin.com/").is_none());
         assert!(douyin_share_link("普通昵称 https://example.com/x").is_none());
+        for other in [
+            "https://example.invalid/v.douyin.com/Fake/",
+            "https://example.invalid/?next=https://v.douyin.com/Fake/",
+            "https://user@v.douyin.com/Fake/",
+            "https://v.douyin.com:8888/Fake/",
+            "https://v.douyin.com/Fake/nested",
+        ] {
+            assert!(douyin_share_link(other).is_none(), "{other}");
+        }
+        assert_eq!(
+            douyin_share_link("复制 v.iesdouyin.com/First/（分享） https://v.douyin.com/Second/")
+                .as_deref(),
+            Some("https://v.iesdouyin.com/First/")
+        );
+    }
+
+    #[test]
+    fn douyin_reflow_redirect_never_uses_a_session_as_a_web_room() {
+        for path in ["reflow/987654321", "room/987654321"] {
+            let url = url::Url::parse(&format!(
+                "https://webcast.amemv.com/{path}?sec_user_id=MS4wLjfixture"
+            ))
+            .unwrap();
+            let candidate = share_candidate(&url, "https://v.douyin.com/Fixture/").unwrap();
+            assert_eq!(candidate.sec_uid.as_deref(), Some("MS4wLjfixture"));
+            assert!(candidate.room.is_empty());
+            assert_eq!(candidate.verified_at, 0);
+        }
+        let missing_owner = url::Url::parse("https://webcast.amemv.com/reflow/987654321").unwrap();
+        assert!(share_candidate(&missing_owner, "https://v.douyin.com/Fixture/").is_none());
     }
 
     #[test]

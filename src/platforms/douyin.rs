@@ -12,61 +12,32 @@ pub(super) fn resolve_douyin(
     parse_douyin_page_with_hints(&page, &target.quality)
 }
 
-/// RSC Flight payloads embedded in a Douyin room/account page.
-///
-/// Douyin serves the same inline payload through more than one script name. The
-/// legacy page uses self.__pace_f, while newer Next.js builds can emit
-/// self.__next_f (and window-qualified variants); the danmaku page parser already
-/// accepts both. Collecting only one marker made the alternate pages look like
-/// "page format changed" and fail even though the room payload was present.
+/// Decode roomStore records without evaluating the page's inline scripts.
 pub(crate) fn pace_payloads(page: &str) -> Vec<String> {
-    const MARKERS: [&str; 4] = [
-        "self.__pace_f.push([",
-        "self.__next_f.push([",
-        "window.__pace_f.push([",
-        "window.__next_f.push([",
-    ];
-    let mut values = Vec::new();
-    for marker in MARKERS {
-        collect_pace_payloads(page, marker, &mut values);
-    }
-    values
+    limited_pace_payloads(page, usize::MAX)
 }
 
-fn collect_pace_payloads(page: &str, marker: &str, values: &mut Vec<String>) {
+/// Text pushes can contain several newline-delimited Flight records or only
+/// part of one. Keep complete legacy pushes (which may omit the newline) and
+/// rebuild split records within each queue. self and window alias one another.
+pub(crate) fn limited_pace_payloads(page: &str, limit: usize) -> Vec<String> {
+    if page.len() > MAX_BODY {
+        return Vec::new();
+    }
+    static HEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b(?:self|window)\.__(pace|next)_f\.push\(\[\s*([0-9]+)\s*,\s*""#)
+            .expect("valid Flight push header")
+    });
     let bytes = page.as_bytes();
+    let mut values = Vec::new();
+    let mut channels = [String::new(), String::new()];
     let mut index = 0;
-    while index < bytes.len() {
-        let Some(found) = page[index..].find(marker) else {
+    for _ in 0..limit {
+        let Some(head) = HEAD.captures_at(page, index) else {
             break;
         };
-        index += found + marker.len();
-        let mut cursor = index;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
-        }
-        let first_digit = cursor;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
-            cursor += 1;
-        }
-        if cursor == first_digit {
-            continue;
-        }
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b',') {
-            continue;
-        }
-        cursor += 1;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b'"') {
-            continue;
-        }
-        let start = cursor;
-        cursor += 1;
+        let start = head.get(0).unwrap().end() - 1;
+        let mut cursor = start + 1;
         let mut escaped = false;
         let mut end = None;
         while cursor < bytes.len() {
@@ -84,11 +55,28 @@ fn collect_pace_payloads(page: &str, marker: &str, values: &mut Vec<String>) {
         let Some(end) = end else {
             break;
         };
-        if let Ok(payload) = serde_json::from_str::<String>(&page[start..end]) {
+        index = end;
+        let Ok(payload) = serde_json::from_str::<String>(&page[start..end]) else {
+            continue;
+        };
+        if &head[2] == "1" {
+            channels[usize::from(&head[1] == "next")].push_str(&payload);
+        }
+        if payload.contains("roomStore") {
             values.push(payload);
         }
-        index = end;
     }
+    let mut seen: HashSet<&str> = values.iter().map(|s| s.trim()).collect();
+    let extra: Vec<_> = channels
+        .iter()
+        .flat_map(|text| text.lines())
+        .map(str::trim)
+        .filter(|line| line.contains("roomStore") && seen.insert(line))
+        .take(limit.saturating_sub(values.len()))
+        .map(str::to_owned)
+        .collect();
+    values.extend(extra);
+    values
 }
 
 pub fn parse_douyin_page(page: &str, quality: &Quality) -> Result<ResolvedStream> {

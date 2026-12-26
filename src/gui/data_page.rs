@@ -79,7 +79,7 @@ pub struct DataCategoryView {
     pub note: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataSnapshot {
     pub categories: Vec<DataCategoryView>,
     pub warning: Option<String>,
@@ -335,10 +335,7 @@ fn scan_runtime(root: &Path) -> (Vec<DataFile>, Vec<DataFile>, Option<String>) {
     let mut visited = 0;
     for (folder, kind) in [("runtime", 0), ("logs", 1), ("avatars", 2)] {
         let directory = root.join(folder);
-        let Ok(dir_meta) = fs::symlink_metadata(&directory) else {
-            continue;
-        };
-        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        if !matches!(plain_metadata(&directory, true), Ok(Some(_))) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&directory) else {
@@ -357,12 +354,9 @@ fn scan_runtime(root: &Path) -> (Vec<DataFile>, Vec<DataFile>, Option<String>) {
                 continue;
             }
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
+            let Ok(Some(metadata)) = plain_metadata(&path, false) else {
                 continue;
             };
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                continue;
-            }
             visited += 1;
             let is_log = kind == 1 || name.ends_with(".log");
             let file = DataFile {
@@ -673,6 +667,14 @@ pub fn config_rows(settings: &Settings) -> Vec<Vec<String>> {
 
 /// Credential-free line filter for the diagnostic log and its preview.
 pub fn sanitize_line(line: &str) -> String {
+    // Match in text order. Looking for http before https used to expose the
+    // earlier URL on lines containing both schemes.
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:https?|wss?)://[^\s"'<>]*"#).expect("diagnostic URL pattern")
+    });
+    static TOKEN_FIELD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)token["']?\s*[:=]"#).expect("diagnostic token field")
+    });
     let cleaned: String = line
         .chars()
         .map(|character| {
@@ -691,6 +693,8 @@ pub fn sanitize_line(line: &str) -> String {
         "api-key",
         "api_key",
         "api key",
+        "apikey",
+        "access_key",
         "password",
         "private key",
         "private_key",
@@ -705,23 +709,10 @@ pub fn sanitize_line(line: &str) -> String {
     if protected {
         return "[已隐藏包含凭据字段的日志行]".to_owned();
     }
-    let mut output = String::new();
-    let mut rest = cleaned.as_str();
-    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
-        output.push_str(&rest[..index]);
-        let after = &rest[index..];
-        let end = after
-            .char_indices()
-            .find(|(_, character)| {
-                character.is_whitespace()
-                    || matches!(character, '"' | '\'' | '<' | '>' | ')' | '（' | '）')
-            })
-            .map(|(offset, _)| offset)
-            .unwrap_or(after.len());
-        output.push_str("[URL]");
-        rest = &after[end..];
+    let output = URL.replace_all(&cleaned, "[URL]");
+    if TOKEN_FIELD.is_match(&output) {
+        return "[已隐藏包含凭据字段的日志行]".to_owned();
     }
-    output.push_str(rest);
     let mut chars = output.chars();
     let bounded: String = chars.by_ref().take(MAX_LINE_CHARS).collect();
     if chars.next().is_some() {
@@ -972,6 +963,13 @@ pub fn executable_modified() -> Option<std::time::SystemTime> {
 }
 
 impl Launcher {
+    pub(super) fn invalidate_data_snapshot(&mut self) {
+        self.data_snapshot_revision = self.data_snapshot_revision.wrapping_add(1);
+        self.data_snapshot = None;
+        self.data_log_index = None;
+        self.data_file_preview = None;
+    }
+
     pub(super) fn refresh_data_snapshot(&mut self) {
         if self.data_snapshot_pending {
             return;
@@ -980,19 +978,50 @@ impl Launcher {
         let favorites = self.snapshot.favorites.clone();
         let history = self.snapshot.history.clone();
         let settings = self.snapshot.settings.clone();
+        let revision = self.data_snapshot_revision;
         let sender = self.event_sender.clone();
         let context = self.gui_context.clone();
         self.data_snapshot_pending = self.file_jobs.submit(move || {
             let snapshot = build_snapshot(&root, &favorites, &history, &settings);
-            let _ = sender.send(super::Event::DataSnapshot(snapshot));
+            let _ = sender.send(super::Event::DataSnapshot { revision, snapshot });
             context.request_repaint();
         });
+        if !self.data_snapshot_pending && self.data_snapshot.is_none() {
+            self.gui_context
+                .request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Coalesce quick changes of selection. A completion always requests a
+    /// repaint, at which point the currently selected file wins.
+    fn request_file_preview(&mut self, index: usize, path: &Path) {
+        if self.data_file_preview_pending || self.data_file_preview.is_some() {
+            return;
+        }
+        let revision = self.data_snapshot_revision;
+        let sender = self.event_sender.clone();
+        let context = self.gui_context.clone();
+        let path = path.to_owned();
+        self.data_file_preview_pending = self.file_jobs.submit(move || {
+            let text = read_log_preview(&path);
+            let _ = sender.send(super::Event::DataFilePreview {
+                revision,
+                index,
+                text,
+            });
+            context.request_repaint();
+        });
+        if !self.data_file_preview_pending {
+            self.gui_context
+                .request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     pub(super) fn refresh_diagnostic_preview(&mut self) {
         if self.data_log_preview_pending {
             return;
         }
+        self.data_log_preview = None;
         let log = self.diagnostics.clone();
         let sender = self.event_sender.clone();
         let context = self.gui_context.clone();
@@ -1000,6 +1029,10 @@ impl Launcher {
             let _ = sender.send(super::Event::DataLogPreview(log.preview()));
             context.request_repaint();
         });
+        if !self.data_log_preview_pending {
+            self.gui_context
+                .request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     pub(super) fn record_diagnostic(&self, message: String) {
@@ -1077,9 +1110,11 @@ impl Launcher {
             }
         });
         ui.add_space(10.0);
-        let snapshot = self.data_snapshot.clone().unwrap_or(DataSnapshot {
-            categories: Vec::new(),
-            warning: Some("本地数据清单尚未读取。".to_owned()),
+        let snapshot = self.data_snapshot.clone().unwrap_or_else(|| {
+            Arc::new(DataSnapshot {
+                categories: Vec::new(),
+                warning: Some("本地数据清单尚未读取。".to_owned()),
+            })
         });
         for category in &snapshot.categories {
             card(ui, self.dark, |ui| {
@@ -1187,6 +1222,7 @@ impl Launcher {
                     {
                         self.data_category = value;
                         self.data_log_index = None;
+                        self.data_file_preview = None;
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1229,18 +1265,21 @@ impl Launcher {
                 });
             if let Some(index) = selected_log {
                 self.data_log_index = Some(index);
+                self.data_file_preview = None;
             }
             if category.category == DataCategory::Logs {
                 ui.add_space(8.0);
-                let preview = match self
-                    .data_log_index
-                    .and_then(|index| category.files.get(index))
+                let preview = if let Some(index) = self.data_log_index
+                    && let Some(file) = category.files.get(index)
                 {
-                    Some(file) => read_log_preview(&file.path),
-                    None => "选择日志文件查看末尾内容。".to_owned(),
+                    self.request_file_preview(index, &file.path);
+                    self.data_file_preview.as_deref().unwrap_or("正在读取日志…")
+                } else {
+                    "选择日志文件查看末尾内容，再次点击可刷新。"
                 };
                 egui::ScrollArea::vertical()
                     .id_salt("local_data_log_preview")
+                    .stick_to_bottom(true)
                     .max_height(180.0)
                     .show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(preview).monospace().small()).wrap());
@@ -1441,6 +1480,14 @@ impl Launcher {
 }
 
 fn read_log_preview(path: &Path) -> String {
+    // The selected file may have changed since the list was produced.
+    if !path
+        .parent()
+        .is_some_and(|dir| matches!(plain_metadata(dir, true), Ok(Some(_))))
+        || !matches!(plain_metadata(path, false), Ok(Some(_)))
+    {
+        return "日志位置已变化，请刷新列表。".to_owned();
+    }
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) => return format!("日志暂不可读：{error}"),
@@ -1490,6 +1537,98 @@ fn read_log_preview(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data_app() -> (Launcher, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("data")).unwrap();
+        (
+            Launcher::from_context(&egui::Context::default(), store),
+            directory,
+        )
+    }
+
+    // The file queue has one worker. A marker avoids sleeps and leaves all
+    // completed GUI events in their original order.
+    fn finish_reads(app: &mut Launcher) {
+        let (tx, rx) = mpsc::channel();
+        assert!(app.file_jobs.submit(move || {
+            tx.send(()).unwrap();
+        }));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.poll_events();
+    }
+
+    #[test]
+    fn data_snapshot_rejects_results_captured_before_a_store_commit() {
+        let (mut app, _dir) = data_app();
+        app.refresh_data_snapshot();
+        finish_reads(&mut app);
+        let before = app.data_snapshot.as_ref().unwrap().as_ref().clone();
+        assert_eq!(before.categories[0].count, 0);
+        let revision = app.data_snapshot_revision;
+        app.data_snapshot_pending = true;
+        let mut saved = app.snapshot.clone();
+        saved.favorites.push(Favorite {
+            name: "新增收藏".into(),
+            target: Target::new(Platform::Bili, "123").unwrap(),
+        });
+        app.event_sender
+            .send(Event::Storage {
+                snapshot: saved,
+                message: Ok("已添加收藏".into()),
+                quiet: false,
+                resume_room: None,
+            })
+            .unwrap();
+        app.event_sender
+            .send(Event::DataSnapshot {
+                revision,
+                snapshot: before,
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(!app.data_snapshot_pending && app.data_snapshot.is_none());
+        app.refresh_data_snapshot();
+        finish_reads(&mut app);
+        assert_eq!(
+            app.data_snapshot.as_ref().unwrap().categories[0].rows[0][0],
+            "新增收藏"
+        );
+    }
+
+    #[test]
+    fn log_preview_reads_once_and_discards_replies_for_another_row_or_snapshot() {
+        let (mut app, _dir) = data_app();
+        let logs = app.snapshot.root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let first = logs.join("relay.log");
+        let second = logs.join("window.log");
+        fs::write(&first, "旧日志").unwrap();
+        fs::write(&second, "新日志 HTTPS://example.invalid/stream").unwrap();
+        app.data_log_index = Some(0);
+        app.request_file_preview(0, &first);
+        app.data_log_index = Some(1);
+        finish_reads(&mut app);
+        assert!(!app.data_file_preview_pending && app.data_file_preview.is_none());
+        app.request_file_preview(1, &second);
+        finish_reads(&mut app);
+        assert_eq!(app.data_file_preview.as_deref(), Some("新日志 [URL]\n"));
+        fs::write(&second, "替换内容").unwrap();
+        app.request_file_preview(1, &second);
+        assert!(
+            !app.data_file_preview_pending,
+            "a repaint must reuse the preview"
+        );
+        app.data_file_preview = None;
+        app.request_file_preview(1, &second);
+        app.invalidate_data_snapshot();
+        app.data_log_index = Some(1);
+        finish_reads(&mut app);
+        assert!(app.data_file_preview.is_none());
+        app.request_file_preview(1, &second);
+        finish_reads(&mut app);
+        assert_eq!(app.data_file_preview.as_deref(), Some("替换内容\n"));
+    }
 
     fn synthetic_settings() -> Settings {
         Settings {
@@ -1661,6 +1800,21 @@ mod tests {
         assert!(sanitize_line("打开 https://example.invalid/x 失败").contains("[URL]"));
         assert!(!sanitize_line("control\u{7}character").contains('\u{7}'));
         assert_eq!(sanitize_line(&"x".repeat(2_000)).chars().count(), 513);
+    }
+
+    #[test]
+    fn diagnostic_redaction_handles_mixed_schemes_case_and_interleaved_text() {
+        assert_eq!(
+            sanitize_line(
+                "一 https://one.invalid/x 二 http://two.invalid/y 三 WSS://three.invalid/z 四 HTTPS://four.invalid/"
+            ),
+            "一 [URL] 二 [URL] 三 [URL] 四 [URL]"
+        );
+        assert!(sanitize_line("access_token=synthetic").contains("已隐藏"));
+        assert!(sanitize_line("TOKEN : synthetic").contains("已隐藏"));
+        assert_eq!(sanitize_line("输入 20 tokens"), "输入 20 tokens");
+        assert!(sanitize_line("APIKEY: synthetic").contains("已隐藏"));
+        assert!(sanitize_line("https://example.invalid/?cookie= synthetic").contains("已隐藏"));
     }
 
     #[test]

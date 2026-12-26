@@ -208,8 +208,13 @@ fn validate_capabilities(success: bool, output: &[u8], truncated: bool) -> Resul
     bail!("当前 mpv 构建不含本应用默认需要的 OpenAL 音频输出，请获取兼容构建或选择其他播放器")
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, any(feature = "gui", test)))]
 pub(crate) fn check_capabilities(executable: &Path) -> Result<()> {
+    check_capabilities_with(executable, || Ok(()))
+}
+
+#[cfg(windows)]
+fn check_capabilities_with(executable: &Path, check_start: impl Fn() -> Result<()>) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -219,6 +224,7 @@ pub(crate) fn check_capabilities(executable: &Path) -> Result<()> {
     const TIMEOUT: Duration = Duration::from_secs(3);
     const MAX_BYTES: usize = 64 * 1024;
 
+    check_start()?;
     let mut child = Command::new(executable)
         .args(["--no-config", "--load-scripts=no", "--ao=help"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW; no playback is opened.
@@ -257,6 +263,11 @@ pub(crate) fn check_capabilities(executable: &Path) -> Result<()> {
     drop(sender);
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
+        if let Err(cancelled) = check_start() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
@@ -276,8 +287,17 @@ pub(crate) fn check_capabilities(executable: &Path) -> Result<()> {
     let mut truncated = false;
     let mut failure: Option<anyhow::Error> = None;
     for _ in 0..2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match receiver.recv_timeout(remaining) {
+        // A helper may inherit the probe's pipes after the probe exits.
+        // Cancellation should still be immediate while draining the readers.
+        let response = loop {
+            check_start()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                response => break response,
+            }
+        };
+        match response {
             Ok(Ok(bytes)) => {
                 if bytes.len() > MAX_BYTES {
                     truncated = true;
@@ -305,16 +325,12 @@ pub(crate) fn configure_launch(
     executable: &Path,
     arguments: &[OsString],
     command: &mut Command,
+    check_start: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let launcher = std::env::current_exe().context("无法定位启动器程序")?;
-    configure_launch_at(
-        player,
-        &launcher,
-        executable,
-        arguments,
-        command,
-        check_capabilities,
-    )
+    configure_launch_at(player, &launcher, executable, arguments, command, |path| {
+        check_capabilities_with(path, check_start)
+    })
 }
 
 /// The testable core of configure_launch: the explicit launcher, packaged
@@ -722,6 +738,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn cancellation_interrupts_an_active_audio_probe() {
+        // The test executable is a synthetic probe. Cancel on its first poll,
+        // before even a fast process exit can mask cancellation as bad output.
+        let began = std::cell::Cell::new(false);
+        let result = check_capabilities_with(&std::env::current_exe().unwrap(), || {
+            if began.replace(true) {
+                return Err(crate::playback::LaunchCancelled.into());
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().is::<crate::playback::LaunchCancelled>());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn launch_policy_guards_potplayer_and_non_openal_paths() {
         // The production wrapper must not require the packaged profile (or the
         // real probe) for PotPlayer and for explicitly overridden outputs.
@@ -731,6 +762,7 @@ mod tests {
             Path::new("synthetic-potplayer.exe"),
             &args(&["--ao=openal"]),
             &mut potplayer,
+            || panic!("PotPlayer must not run the mpv probe"),
         )
         .unwrap();
         assert_eq!(potplayer.get_envs().count(), 0);
@@ -741,6 +773,7 @@ mod tests {
             Path::new("synthetic-mpv.exe"),
             &args(&["--ao=null"]),
             &mut mpv_override,
+            || panic!("null output must not run the mpv probe"),
         )
         .unwrap();
         assert_eq!(mpv_override.get_envs().count(), 0);

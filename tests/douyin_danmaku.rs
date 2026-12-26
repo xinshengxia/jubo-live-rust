@@ -752,6 +752,19 @@ fn room_page_parsing_handles_array_payload_next_marker_and_escaped_uid() {
 }
 
 #[test]
+fn room_page_parsing_reassembles_split_flight_without_crossing_queues() {
+    let body = room_entry(2, "723910165684");
+    let cut = body.find("roomStore").unwrap() + 4;
+    let first = flight_page(&body[..cut], "1:{}\n7:", "__next_f", "").replace("self.", "window.");
+    let last = flight_page(&body[cut..], "", "__next_f", "sec_sdk_build");
+    let page = format!("{first}{last}");
+    assert_eq!(parse_room_page(&page).unwrap().room_id, "723910165684");
+    assert!(parse_room_page(&(first + &last.replace("__next_f", "__pace_f"))).is_err());
+    let many = flight_page("{}", "1:", "__next_f", "").repeat(256);
+    assert!(parse_room_page(&(many + &page)).is_err());
+}
+
+#[test]
 fn room_page_parsing_reports_missing_room_and_captcha_pages() {
     let shell = serde_json::json!({ "state": { "roomStore": { "roomInfo": {} } } });
     let page = flight_page(&shell.to_string(), "7:", "__pace_f", "");

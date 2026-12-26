@@ -186,7 +186,6 @@ pub fn run_ui_shot(data_root: PathBuf, options: UiShotOptions) -> Result<()> {
                 launcher.favorite_selected = Some(0);
                 launcher.platform = entry.target.platform;
                 launcher.room_input = entry.target.room.clone();
-                launcher.favorite_name = entry.name;
             }
             // Diagnostic seam: inject synthetic live states so a screenshot shows
             // the room-state pill without any network request. The states cycle
@@ -825,7 +824,8 @@ struct SessionLaunch {
 
 enum StoreAction {
     AddFavorite(String, Target),
-    RemoveFavorite(Platform, String),
+    RemoveFavorite(Favorite),
+    RestoreFavorite(Favorite),
     RecordPlay(String, Target),
     SavePlayerPath(file_dialog::ToolKind, PathBuf, Option<u64>),
     SaveFont(Option<String>, Option<u8>),
@@ -889,11 +889,20 @@ enum Event {
         id: u64,
         result: std::result::Result<platforms::LookupCandidate, String>,
     },
-    DataSnapshot(data_page::DataSnapshot),
+    DataSnapshot {
+        revision: u64,
+        snapshot: data_page::DataSnapshot,
+    },
+    DataFilePreview {
+        revision: u64,
+        index: usize,
+        text: String,
+    },
     DataLogPreview(String),
     AccountLogoutFinished(Platform),
     DataCleanup(std::result::Result<u64, String>),
     FavoritesExport(std::result::Result<(PathBuf, usize), String>),
+    FavoriteRemoved(Favorite),
     Storage {
         snapshot: Snapshot,
         message: std::result::Result<String, String>,
@@ -1034,11 +1043,12 @@ struct Launcher {
     lookup_web_search_open: bool,
     /// Selected AI research source on the "查找主播" page.
     lookup_source: Option<usize>,
-    /// Whether the players page's Rust-only advanced cards are expanded.
+    /// Draft for the selected lookup row only. The launch card edits a separate Favorite.
+    lookup_favorite_name: String,
     /// Result platform filter on the "查找主播" page (None = all platforms).
     lookup_filter: Option<Platform>,
-    /// "状态详情" result shown under the account cards (explicit user request).
-    account_details: Option<String>,
+    /// The details panel follows fresh results for the explicitly selected account.
+    account_details: Option<Platform>,
     /// Frame-driven ui-shot capture driver; None on a normal launch.
     ui_shot: Option<ui_shot::Driver>,
     /// True only for a ui-shot run; render-time diagnostics read this instead of
@@ -1049,7 +1059,9 @@ struct Launcher {
     snapshot: Snapshot,
     platform: Platform,
     room_input: String,
-    favorite_name: String,
+    // Other pages have their own platform choices. Retain the launch draft's
+    // platform when navigating away, especially for an unqualified room number.
+    room_draft_platform: Option<Platform>,
     quality: Quality,
     player: Player,
     dark: bool,
@@ -1152,13 +1164,17 @@ struct Launcher {
     data_tab: data_page::DataTab,
     data_category: data_page::DataCategory,
     data_detail: bool,
-    data_snapshot: Option<data_page::DataSnapshot>,
+    data_platform_detail: bool,
+    data_snapshot: Option<Arc<data_page::DataSnapshot>>,
+    data_snapshot_revision: u64,
     data_snapshot_pending: bool,
     data_log_preview: Option<String>,
     data_log_preview_pending: bool,
     data_cleanup_pending: bool,
     favorites_export_pending: bool,
     data_log_index: Option<usize>,
+    data_file_preview: Option<String>,
+    data_file_preview_pending: bool,
     cleanup_confirm: bool,
     logout_confirm: Option<Platform>,
     account_exit_pending: BTreeSet<Platform>,
@@ -1261,6 +1277,7 @@ impl Launcher {
             lookup_more_open: false,
             lookup_web_search_open: false,
             lookup_source: None,
+            lookup_favorite_name: String::new(),
             lookup_filter: None,
             account_details: None,
             ui_shot: None,
@@ -1270,7 +1287,7 @@ impl Launcher {
             rendered_first_frame: false,
             platform: Platform::Bili,
             room_input: String::new(),
-            favorite_name: String::new(),
+            room_draft_platform: None,
             quality: Quality::Best,
             player: Player::Mpv,
             dark,
@@ -1339,13 +1356,17 @@ impl Launcher {
             data_tab: data_page::DataTab::default(),
             data_category: data_page::DataCategory::default(),
             data_detail: false,
+            data_platform_detail: false,
             data_snapshot: None,
+            data_snapshot_revision: 0,
             data_snapshot_pending: false,
             data_log_preview: None,
             data_log_preview_pending: false,
             data_cleanup_pending: false,
             favorites_export_pending: false,
             data_log_index: None,
+            data_file_preview: None,
+            data_file_preview_pending: false,
             cleanup_confirm: false,
             logout_confirm: None,
             account_exit_pending: BTreeSet::new(),
@@ -1441,6 +1462,17 @@ impl Launcher {
     pub(crate) fn show_page(&mut self, page: Page) {
         if page != self.page {
             self.cancel_favorite_share();
+            self.logout_confirm = None;
+            self.account_details = None;
+            self.favorite_delete_confirm = None;
+            if self.page == Page::Favorites {
+                self.room_draft_platform =
+                    (!self.room_input.trim().is_empty()).then_some(self.platform);
+            } else if page == Page::Favorites
+                && let Some(platform) = self.room_draft_platform.take()
+            {
+                self.platform = platform;
+            }
             if let Some(pending) = self.player_setup_for_room.take() {
                 pending.cancel.store(true, Ordering::Release);
             }
@@ -1596,8 +1628,9 @@ impl Launcher {
                             // matching the legacy "last candidates retained" rule.
                             self.clear_lookup_selection();
                             let has_candidates = !result.candidates.is_empty();
-                            if optimize || has_candidates {
+                            if has_candidates {
                                 self.search_results = result.candidates.clone();
+                                self.lookup_filter = None;
                             }
                             self.search_has_more = false;
                             self.search_caption = if has_candidates {
@@ -1621,7 +1654,7 @@ impl Launcher {
                                         result.sources.len()
                                     )
                                 },
-                                !has_candidates && !optimize,
+                                !has_candidates,
                             );
                             self.ai_result = Some(result);
                         }
@@ -1690,10 +1723,26 @@ impl Launcher {
                         }
                     }
                 }
-                Event::DataSnapshot(snapshot) => {
+                Event::DataSnapshot { revision, snapshot } => {
                     self.data_snapshot_pending = false;
-                    self.data_snapshot = Some(snapshot);
-                    self.data_log_index = None;
+                    // The store can commit while the file worker is scanning.
+                    // Only one scan runs at a time. A discarded scan leaves the
+                    // page empty so its next render requests the newest state.
+                    if revision == self.data_snapshot_revision {
+                        self.invalidate_data_snapshot();
+                        self.data_snapshot = Some(Arc::new(snapshot));
+                    }
+                }
+                Event::DataFilePreview {
+                    revision,
+                    index,
+                    text,
+                } => {
+                    self.data_file_preview_pending = false;
+                    if revision == self.data_snapshot_revision && self.data_log_index == Some(index)
+                    {
+                        self.data_file_preview = Some(text);
+                    }
                 }
                 Event::AccountLogoutFinished(platform) => {
                     self.account_exit_pending.remove(&platform);
@@ -1704,10 +1753,11 @@ impl Launcher {
                 }
                 Event::DataCleanup(result) => {
                     self.data_cleanup_pending = false;
+                    // Even a partial cleanup can change the files being previewed.
+                    self.invalidate_data_snapshot();
+                    self.data_log_preview = None;
                     match result {
                         Ok(freed) => {
-                            self.refresh_data_snapshot();
-                            self.data_log_preview = None;
                             self.set_status(
                                 format!(
                                     "已清理本程序的运行缓存与日志（{}）。",
@@ -1730,6 +1780,9 @@ impl Launcher {
                         }
                         Err(error) => self.set_status(format!("导出收藏失败：{error}"), true),
                     }
+                }
+                Event::FavoriteRemoved(entry) => {
+                    self.favorite_undo = Some((entry, std::time::Instant::now()));
                 }
                 Event::Storage {
                     snapshot,
@@ -1845,6 +1898,22 @@ impl Launcher {
                                 crate::core::same_room(&selected.target, &favorite.target)
                             })
                         });
+                    if let Some((removed, _)) = &self.favorite_undo
+                        && snapshot
+                            .favorites
+                            .iter()
+                            .any(|entry| crate::core::same_room(&entry.target, &removed.target))
+                    {
+                        // Restored here, re-added in another window or imported.
+                        self.favorite_undo = None;
+                    }
+                    if (self.data_snapshot.is_some() || self.data_snapshot_pending)
+                        && (self.snapshot.favorites != snapshot.favorites
+                            || self.snapshot.history != snapshot.history
+                            || self.snapshot.settings != snapshot.settings)
+                    {
+                        self.invalidate_data_snapshot();
+                    }
                     self.snapshot = snapshot;
                     if let Some(id) = resume_room {
                         self.resume_room_after_save(id, &message);
@@ -1928,7 +1997,7 @@ impl Launcher {
                                 if self.search_results.is_empty() {
                                     "本次搜索没有返回主播。可尝试完整昵称、补充线索或直接输入房间号。"
                                 } else {
-                                    "搜索完成。核对主播和房间后，可填入工作台或直接播放。"
+                                    "搜索完成。选中主播并通过核验后，可填入播放栏或加入收藏。"
                                 },
                                 false,
                             );
@@ -2170,6 +2239,7 @@ impl Launcher {
                             self.platform = candidate.platform;
                             self.search_all = false;
                             self.clear_lookup_selection();
+                            self.lookup_filter = None;
                             self.search_results = vec![candidate.clone()];
                             self.search_outcomes.clear();
                             self.search_cached_at = None;
@@ -2187,7 +2257,10 @@ impl Launcher {
                                 false,
                             );
                         }
-                        Err(error) => self.set_status(format!("分享链接解析未完成：{error}"), true),
+                        Err(error) => {
+                            self.search_caption = "抖音分享链接解析失败，请检查链接后重试。".into();
+                            self.set_status(format!("分享链接解析未完成：{error}"), true);
+                        }
                     }
                 }
                 Event::Verification {
@@ -2208,6 +2281,14 @@ impl Launcher {
                             .map_err(|error| format!("{error:#}"))
                     }) {
                         Ok((room, platform, avatar_url)) => {
+                            // A direct link starts with a generic room/account label.
+                            // Update the default after verification, but keep an edited alias.
+                            if self.lookup_favorite_name == selected.name
+                                && let Some(candidate) = self.selected_lookup_candidate()
+                                && !candidate.name.trim().is_empty()
+                            {
+                                self.lookup_favorite_name = candidate.name.clone();
+                            }
                             // Verification enriched the candidate with its real room
                             // and avatar URL; keep the latter in the avatar index so
                             // the favourites card can use it after a restart.
@@ -2215,7 +2296,9 @@ impl Launcher {
                                 let _ = self.avatar_service.remember(platform, &room, url);
                             }
                             self.set_status(
-                                format!("账号与直播间核验完成：房间 {room}。核对后可填入或播放。"),
+                                format!(
+                                    "账号与直播间核验完成：房间 {room}。可填入播放栏或加入收藏。"
+                                ),
                                 false,
                             );
                         }
@@ -2538,17 +2621,25 @@ impl Launcher {
         }
     }
 
-    fn fill_room(&mut self, name: &str, target: &Target) {
-        // Selecting a room is an explicit request for its current live state.
-        self.request_room_badge(target);
+    fn set_launch_target(&mut self, target: &Target) {
+        self.room_draft_platform = (self.page != Page::Favorites).then_some(target.platform);
         self.platform = target.platform;
         self.room_input = target.room.clone();
         self.quality = target.quality;
-        self.favorite_name = name.to_owned();
+        self.favorite_selected = self
+            .snapshot
+            .favorites
+            .iter()
+            .position(|favorite| crate::core::same_room(&favorite.target, target));
+    }
+
+    fn fill_room(&mut self, name: &str, target: &Target) {
         self.show_page(Page::Favorites);
+        self.set_launch_target(target);
+        self.request_room_badge(target);
         self.set_status(
             format!(
-                "已填入 {} · {}，点击“打开直播”开始播放。",
+                "已填入 {} · {}，按回车用 mpv 播放，Shift+回车用 PotPlayer 播放。",
                 target.platform.label(),
                 name
             ),
@@ -2561,7 +2652,7 @@ impl Launcher {
         self.verification_pending = false;
         self.lookup_selected = None;
         self.lookup_source = None;
-        self.favorite_name.clear();
+        self.lookup_favorite_name.clear();
     }
 
     fn select_lookup_candidate(&mut self, index: usize) {
@@ -2569,6 +2660,11 @@ impl Launcher {
             self.verification_generation = self.verification_generation.wrapping_add(1);
             self.verification_pending = false;
             self.lookup_source = None;
+            self.lookup_favorite_name = self
+                .search_results
+                .get(index)
+                .map(|row| row.name.clone())
+                .unwrap_or_default();
         }
         self.lookup_selected = Some(index);
     }
@@ -2582,19 +2678,24 @@ impl Launcher {
             })
     }
 
+    fn verified_lookup_target(&self) -> Option<Target> {
+        let candidate = self.selected_lookup_candidate()?;
+        if self.verification_pending || candidate.verified_at == 0 {
+            return None;
+        }
+        Target::new(candidate.platform, candidate.room.clone()).ok()
+    }
+
     fn lookup_can_add(&self) -> bool {
-        !self.searching
-            && !self.verification_pending
-            && self.storage_pending == 0
-            && self.selected_lookup_candidate().is_some_and(|candidate| {
-                candidate.verified_at > 0
-                    && Target::new(candidate.platform, candidate.room.clone()).is_ok()
-            })
+        !self.searching && self.storage_pending == 0 && self.verified_lookup_target().is_some()
     }
 
     fn cancel_search(&mut self) {
         self.clear_lookup_selection();
         self.search_generation = self.search_generation.wrapping_add(1);
+        if self.searching && self.search_results.is_empty() {
+            self.search_caption = "查询已取消。".into();
+        }
         self.searching = false;
         self.verification_pending = false;
         self.search_batch = None;
@@ -2621,6 +2722,7 @@ impl Launcher {
         self.verification_pending = false;
         self.search_batch = None;
         self.search_results = vec![candidate.clone()];
+        self.lookup_filter = None;
         self.search_outcomes.clear();
         self.search_cached_at = None;
         self.search_has_more = false;
@@ -2688,7 +2790,7 @@ impl Launcher {
         self.search_page = 1;
         self.search_next_pages.clear();
         self.search_has_more = false;
-        self.search_page_query = None;
+        let previous_query = self.search_page_query.take();
         // Pasted official links, account pages/uids and Douyin share copy are
         // classified before the nickname search, mirroring the legacy SearchCore
         // direct/uid/share branches. Every candidate they produce still has to
@@ -2729,6 +2831,14 @@ impl Launcher {
         if query.is_empty() || query.platform_terms().chars().count() > 200 {
             self.set_status("请输入 1–200 字的主播昵称，或补充外号/曾用名。", true);
             return;
+        }
+        // Result filters apply to one query. A refresh of the same all-platform
+        // list can keep its filter, but a different scope must show its own rows.
+        if !refresh
+            || !self.search_all
+            || !matches!(previous_query, Some((previous, true, _)) if previous == query)
+        {
+            self.lookup_filter = None;
         }
         self.search_page_query = Some((query.clone(), self.search_all, self.platform));
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -2889,6 +2999,7 @@ impl Launcher {
             }) {
                 self.searching = false;
                 self.search_cancel = None;
+                self.search_caption = "平台查询队列繁忙，请稍后刷新。".into();
                 self.set_status("平台查询队列繁忙，可稍后刷新。", true);
             }
         }
@@ -3620,15 +3731,25 @@ fn spawn_store_worker(
                 StoreAction::AccountLogout(platform) => Some(*platform),
                 _ => None,
             };
+            let mut removed = None;
             let result: std::result::Result<String, String> = match action {
                 StoreAction::AddFavorite(name, target) => store
                     .add_favorite(name, target)
                     .map(|_| "收藏已保存。".to_owned())
                     .map_err(|error| format!("保存收藏失败：{error:#}")),
-                StoreAction::RemoveFavorite(platform, room) => store
-                    .remove_favorite(platform, &room)
-                    .map(|_| "已移除收藏。".to_owned())
-                    .map_err(|error| format!("移除收藏失败：{error:#}")),
+                StoreAction::RemoveFavorite(entry) => match store.remove_favorite_if_unchanged(&entry) {
+                    Ok(true) => {
+                        removed = Some(entry);
+                        Ok("已移除收藏。".into())
+                    }
+                    Ok(false) => Err("该收藏已变更或移除，已刷新列表，请核对后重试。".into()),
+                    Err(error) => Err(format!("移除收藏失败：{error:#}")),
+                },
+                StoreAction::RestoreFavorite(entry) => match store.restore_favorite_if_absent(entry) {
+                    Ok(true) => Ok("已撤销删除并恢复收藏。".into()),
+                    Ok(false) => Ok("该房间已有收藏，已保留现有名称和画质。".into()),
+                    Err(error) => Err(format!("恢复收藏失败：{error:#}")),
+                },
                 StoreAction::RecordPlay(name, target) => store
                     .record_play(name, target)
                     .map(|_| "播放历史已更新。".to_owned())
@@ -3738,6 +3859,9 @@ fn spawn_store_worker(
             if let Some(platform) = exiting {
                 let _ = sender.send(Event::AccountLogoutFinished(platform));
             }
+            if let Some(entry) = removed {
+                let _ = sender.send(Event::FavoriteRemoved(entry));
+            }
             context.request_repaint();
         }
     });
@@ -3805,7 +3929,8 @@ mod tests {
             }],
         );
         app.lookup_selected = Some(0);
-        app.favorite_name = "旧名字".into();
+        app.lookup_favorite_name = "旧名字".into();
+        app.lookup_filter = Some(Platform::Bili);
         app.event_sender
             .send(Event::Ai {
                 id: 1,
@@ -3845,7 +3970,8 @@ mod tests {
         );
         // R05: a replaced list must not keep the previous index/name selection.
         assert!(app.lookup_selected.is_none());
-        assert!(app.favorite_name.is_empty());
+        assert!(app.lookup_favorite_name.is_empty());
+        assert!(app.lookup_filter.is_none());
         assert!(!app.search_has_more);
         // R05: the favourite gate stays closed until platform verification.
         assert!(!app.lookup_can_add());
@@ -3904,7 +4030,7 @@ mod tests {
         app.search_page = 1;
         app.search_has_more = true;
         app.lookup_selected = Some(0);
-        app.favorite_name = "旧名字".into();
+        app.lookup_favorite_name = "旧名字".into();
         synthetic_lookups(
             &mut app,
             vec![platforms::LookupCandidate {
@@ -3952,7 +4078,7 @@ mod tests {
         assert_eq!(app.search_results[1].room, "290001");
         assert!(app.status.contains("平台未完成"), "{}", app.status);
         assert!(!app.lookup_selected.is_some());
-        assert!(app.favorite_name.is_empty());
+        assert!(app.lookup_favorite_name.is_empty());
         // A fully failed page keeps the same page retryable.
         app.event_sender
             .send(Event::SearchMore {
@@ -4062,6 +4188,7 @@ mod tests {
         let mut app = Launcher::from_context(&egui::Context::default(), store);
         app.search_generation = 2;
         app.searching = true;
+        app.lookup_filter = Some(Platform::Bili);
         app.event_sender
             .send(Event::ShareResolved {
                 id: 2,
@@ -4079,10 +4206,70 @@ mod tests {
         assert!(!app.searching);
         assert_eq!(app.platform, Platform::Douyin);
         assert!(!app.search_all);
+        assert!(app.lookup_filter.is_none());
         assert_eq!(app.search_results.len(), 1);
         assert_eq!(app.search_results[0].verified_at, 0);
         assert!(app.status.contains("分享链接"), "{}", app.status);
         assert!(!app.lookup_can_add());
+    }
+
+    #[test]
+    fn cancelled_or_failed_share_no_longer_displays_a_pending_query() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        app.searching = true;
+        app.search_caption = "正在解析抖音分享链接…".into();
+        app.cancel_search();
+        assert!(!app.searching && app.search_caption.contains("已取消"));
+
+        app.searching = true;
+        app.search_caption = "正在解析抖音分享链接…".into();
+        app.event_sender
+            .send(Event::ShareResolved {
+                id: app.search_generation,
+                result: Err("合成错误".into()),
+            })
+            .unwrap();
+        app.poll_events();
+        assert!(!app.searching && app.search_caption.contains("解析失败"));
+        assert!(app.status_error);
+    }
+
+    #[test]
+    fn lookup_draft_follows_verified_name_without_overwriting_an_alias() {
+        let (mut app, _directory) = synthetic_context_launcher();
+        for alias in [None, Some("手动收藏名")] {
+            app.lookup_filter = Some(Platform::Douyin);
+            app.search_input = "https://live.bilibili.com/123".into();
+            app.start_search(&egui::Context::default(), false);
+            app.select_lookup_candidate(0);
+            let selected = app.selected_lookup_candidate().unwrap().clone();
+            assert_eq!(app.lookup_favorite_name, selected.name);
+            if let Some(alias) = alias {
+                app.lookup_favorite_name = alias.into();
+            }
+            let verified = platforms::LookupCandidate {
+                name: "已核验主播".into(),
+                verified_at: 1,
+                ..selected.clone()
+            };
+            app.verification_pending = true;
+            app.event_sender
+                .send(Event::Verification {
+                    id: app.verification_generation,
+                    selected,
+                    result: Ok(verified),
+                })
+                .unwrap();
+            app.poll_events();
+            assert!(app.lookup_can_add());
+            assert_eq!(app.lookup_favorite_name, alias.unwrap_or("已核验主播"));
+
+            app.fill_room("另一个收藏", &Target::new(Platform::Bili, "456").unwrap());
+            app.show_page(Page::Lookup);
+            app.select_lookup_candidate(0);
+            assert!(app.lookup_can_add());
+            assert_eq!(app.lookup_favorite_name, alias.unwrap_or("已核验主播"));
+        }
     }
 
     #[test]
@@ -4804,6 +4991,7 @@ mod tests {
         app.search_input = "合成主播".into();
         app.search_all = false;
         app.searching = true;
+        app.lookup_filter = Some(Platform::Douyin);
         let context = egui::Context::default();
         app.start_search(&context, false);
         assert!(
@@ -4811,6 +4999,7 @@ mod tests {
             "a cache hit must not leave the spinner running"
         );
         assert_eq!(app.search_results.len(), 1);
+        assert!(app.lookup_filter.is_none());
         assert!(app.search_caption.contains("缓存（原检索时间"));
         assert!(app.status.contains("近期搜索缓存"));
     }

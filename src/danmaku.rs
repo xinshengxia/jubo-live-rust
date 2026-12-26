@@ -41,7 +41,7 @@ pub const MAX_TEXT_CHARS: usize = 512;
 /// the legacy renderer used FixedUntil = createdAt + 4s.
 pub const FIXED_LIFETIME_SECS: f64 = 4.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DanmakuMode {
     Scroll,
     Top,
@@ -118,6 +118,10 @@ pub struct SuperChat {
     pub text: String,
     pub price_cents: u64,
     pub duration_secs: u32,
+    /// End of a validated platform interval, in Unix seconds. Untimed pushes
+    /// and older offline fixtures start a bounded lifetime on arrival.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<u64>,
     /// Platform-provided translation of the message, when present.
     #[serde(default)]
     pub message_trans: String,
@@ -319,9 +323,19 @@ impl EventSender {
     }
 }
 impl EventReceiver {
+    /// A visibility transition must not replay ordinary chat from a previous
+    /// frame. Paid messages, deletes and connection events keep their order.
+    pub(crate) fn clear_chat(&self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state
+                .queue
+                .retain(|event| !matches!(event, DanmakuEvent::Message(_)));
+        }
+    }
+
     /// Only the Bilibili worker publishes a resolved room. Fixtures and other
     /// platforms never start a request. Dropping the receiver discards the reply.
-    pub(crate) fn refresh_sc(&self) -> Option<mpsc::Receiver<Vec<(SuperChat, u64)>>> {
+    pub(crate) fn refresh_sc(&self) -> Option<mpsc::Receiver<Vec<SuperChat>>> {
         let room = self.0.bili_room.load(Ordering::Acquire);
         if room == 0 {
             return None;
@@ -484,7 +498,7 @@ fn decode_bili_json(bytes: &[u8], output: &mut Vec<DanmakuEvent>) -> Result<()> 
     decode_bili_value(serde_json::from_slice(bytes)?, output)
 }
 
-fn active_super_chats(mut body: Value) -> Vec<(SuperChat, u64)> {
+fn active_super_chats(mut body: Value) -> Vec<SuperChat> {
     if body["code"].as_i64() != Some(0) {
         return Vec::new();
     }
@@ -493,23 +507,24 @@ fn active_super_chats(mut body: Value) -> Vec<(SuperChat, u64)> {
     };
     let mut cards = Vec::new();
     for row in rows.iter_mut().take(200) {
-        let end = number(&row["end_time"]);
-        let start = number(&row["start_time"]);
-        if number(&row["id"]) == 0 || end <= start || start == 0 || end - start > 3600 {
+        if number(&row["id"]) == 0 {
             continue;
         }
         let mut events = Vec::new();
         let value = serde_json::json!({"cmd":"SUPER_CHAT_MESSAGE","data":row.take()});
         if decode_bili_value(value, &mut events).is_ok()
-            && let Some(DanmakuEvent::SuperChat(mut card)) = events.pop()
+            && let Some(DanmakuEvent::SuperChat(card)) = events.pop()
+            && card.end_time.is_some()
             && !card.text.trim().is_empty()
         {
-            // In this response time is the *remaining* interval, unlike a live push.
-            card.duration_secs = (end - start) as u32;
-            cards.push((card, end));
+            cards.push(card);
         }
     }
-    cards.sort_by_key(|(card, end)| end - u64::from(card.duration_secs));
+    cards.sort_by_key(|card| {
+        card.end_time
+            .unwrap_or_default()
+            .saturating_sub(u64::from(card.duration_secs))
+    });
     cards
 }
 
@@ -604,6 +619,11 @@ fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()>
         "SUPER_CHAT_MESSAGE" => {
             let data = &value["data"];
             let user_info = &data["user_info"];
+            // In a snapshot `time` is the remaining interval. In a replayed
+            // push it can still be the full duration. Prefer a valid pair.
+            let start = number(&data["start_time"]);
+            let end = number(&data["end_time"]);
+            let timed = start > 0 && end > start && end - start <= 3600;
             let medal = if data["medal_info"].is_object() {
                 let medal = &data["medal_info"];
                 Some(Medal {
@@ -620,7 +640,12 @@ fn decode_bili_value(value: Value, output: &mut Vec<DanmakuEvent>) -> Result<()>
                 user: text(&user_info["uname"]),
                 text: text(&data["message"]),
                 price_cents: number(&data["price"]).saturating_mul(100),
-                duration_secs: number(&data["time"]).clamp(1, 3600) as u32,
+                duration_secs: if timed {
+                    (end - start) as u32
+                } else {
+                    number(&data["time"]).clamp(1, 3600) as u32
+                },
+                end_time: timed.then_some(end),
                 message_trans: text(&data["message_trans"]),
                 face: user_info["face"]
                     .as_str()
@@ -1133,6 +1158,7 @@ impl DouyuDecoder {
                         } else {
                             n("cet").min(3600) as u32
                         },
+                        end_time: None,
                         message_trans: String::new(),
                         face: douyu_face(&value("ic")),
                         face_frame: String::new(),
@@ -2355,6 +2381,11 @@ impl LaneScheduler {
         &self.active
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn retain_messages(&mut self, keep: impl Fn(&DanmakuMessage) -> bool) {
+        self.active.retain(|item| keep(&item.message));
+    }
+
     /// Removes and returns every active item so the caller can re-measure and
     /// re-place them at a new font size (legacy ApplyConfig + Resize path).
     pub fn take_active(&mut self) -> Vec<FlyingDanmaku> {
@@ -2707,13 +2738,36 @@ mod tests {
         ]}});
         let rows = super::active_super_chats(body);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0.id, "42");
-        assert_eq!((rows[0].0.duration_secs, rows[0].1), (60, 160));
+        assert_eq!(rows[0].id, "42");
+        assert_eq!((rows[0].duration_secs, rows[0].end_time), (60, Some(160)));
         assert!(super::active_super_chats(serde_json::json!({"code":-1})).is_empty());
         assert!(super::bounded_channel(2).1.refresh_sc().is_none());
     }
 
     use super::*;
+
+    #[test]
+    fn bili_sc_live_push_uses_valid_intervals_and_bounds_malformed_times() {
+        for (start, end, expected) in [
+            ("100", "160", (60, Some(160))),
+            ("bad", "160", (40, None)),
+            ("160", "100", (40, None)),
+            ("1", "18446744073709551615", (40, None)),
+        ] {
+            let mut events = Vec::new();
+            decode_bili_value(
+                serde_json::json!({"cmd":"SUPER_CHAT_MESSAGE","data":{
+                    "id": 42,"message":"synthetic","time":40,"start_time": start, "end_time": end
+                }}),
+                &mut events,
+            )
+            .unwrap();
+            let DanmakuEvent::SuperChat(card) = &events[0] else {
+                panic!("missing card")
+            };
+            assert_eq!((card.duration_secs, card.end_time), expected);
+        }
+    }
 
     #[test]
     fn emoticon_snapshots_are_isolated_by_connection_and_replaced_by_generation() {

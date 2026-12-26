@@ -38,7 +38,18 @@ pub struct PendingMessage {
 }
 struct Group {
     id: String,
-    last: f64,
+    first: f64,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MergeKey {
+    mode: DanmakuMode,
+    color: u32,
+    font_size: u16,
+    prefix: String,
+    text: String,
+    image: Option<String>,
+    large: bool,
 }
 
 /// Token-bucket admission gate for the legacy smooth-admission options.
@@ -118,7 +129,7 @@ impl AdmissionGate {
 
 pub struct ChatPipeline {
     settings: DanmakuBehavior,
-    groups: BTreeMap<String, Group>,
+    groups: BTreeMap<MergeKey, Group>,
     counts: BTreeMap<String, u32>,
     sequence: u64,
     rules: crate::danmaku_rules::CompiledRules,
@@ -177,42 +188,86 @@ impl ChatPipeline {
     /// `local-merge-N` (the merge group id). Callers that keep per-message state
     /// keyed by id — e.g. the overlay's highlight colour set — must key it off
     /// the *returned* id, never the wire id, or merged messages lose that state.
-    pub fn admit(&mut self, mut message: DanmakuMessage, now: f64) -> Option<PendingMessage> {
-        if self.rules.is_blocked(&message) {
-            return None;
+    pub fn admit(&mut self, message: DanmakuMessage, now: f64) -> Option<PendingMessage> {
+        self.admit_inner(message, now, String::new(), true)
+    }
+
+    /// Only the display copy needs a stable sprite key when merging is off.
+    /// Some platforms send no ID at all or reuse one for different messages.
+    pub(crate) fn admit_for_display(
+        &mut self,
+        message: DanmakuMessage,
+        now: f64,
+        prefix: String,
+        has_capacity: bool,
+    ) -> Option<PendingMessage> {
+        let mut pending = self.admit_inner(message, now, prefix, has_capacity)?;
+        if !self.settings.merge_duplicates {
+            self.sequence = self.sequence.wrapping_add(1);
+            pending.message.id = format!("local-chat-{}", self.sequence);
         }
-        if !self.mode_visible(message.mode) {
-            return None;
+        Some(pending)
+    }
+
+    /// A settings reload rechecks in-flight and queued messages without
+    /// charging another admission slot or modifying a merge count.
+    pub(crate) fn allows_message(&self, message: &DanmakuMessage) -> bool {
+        if self.rules.is_blocked(message) || !self.mode_visible(message.mode) {
+            return false;
         }
         if !self.settings.show_colored
             && message.color != 0
             && (message.color & 0xffffff) != 0xffffff
         {
-            return None;
+            return false;
         }
         if message.user_level > 0 && message.user_level < u16::from(self.settings.min_user_level) {
-            return None;
+            return false;
         }
         let medal_level = message.medal.as_ref().map(|medal| medal.level).unwrap_or(0);
-        if medal_level < u16::from(self.settings.min_medal_level) {
+        medal_level >= u16::from(self.settings.min_medal_level)
+    }
+
+    fn admit_inner(
+        &mut self,
+        mut message: DanmakuMessage,
+        now: f64,
+        prefix: String,
+        has_capacity: bool,
+    ) -> Option<PendingMessage> {
+        if !self.allows_message(&message) {
             return None;
         }
-        if self.settings.merge_duplicates {
-            let key = format!(
-                "{:?}:{}:{}",
-                message.mode,
-                message.color,
-                normalize_for_merge(&message.text)
-            );
-            if let Some(group) = self.groups.get_mut(&key) {
-                if now - group.last <= f64::from(self.settings.merge_window_ms) / 1000.0 {
-                    if let Some(count) = self.counts.get_mut(&group.id) {
-                        *count = count.saturating_add(1).min(9999);
-                        group.last = now;
-                        return None;
-                    }
-                }
-            }
+        let key = self.settings.merge_duplicates.then(|| MergeKey {
+            mode: message.mode,
+            color: message.color,
+            font_size: message.font_size,
+            prefix,
+            text: normalize_for_merge(&message.text),
+            image: if self.settings.show_images {
+                message.image_url.clone()
+            } else {
+                None
+            },
+            large: self.settings.show_images && message.image_url.is_some() && message.image_large,
+        });
+        if let Some(group) = key.as_ref().and_then(|k| self.groups.get(k))
+            && now - group.first < f64::from(self.settings.merge_window_ms) / 1000.0
+            && let Some(count) = self.counts.get_mut(&group.id)
+        {
+            *count = count.saturating_add(1).min(9999);
+            return None;
+        }
+        // A rejected first message has no visible recipient for later repeats.
+        // Existing groups can still merge while the queue is full.
+        if !has_capacity {
+            return None;
+        }
+        let queued = match self.gate.as_mut() {
+            Some(gate) => gate.admit(now)?,
+            None => 0.0,
+        };
+        if let Some(key) = key {
             self.sequence = self.sequence.wrapping_add(1);
             message.id = format!("local-merge-{}", self.sequence);
             self.counts.insert(message.id.clone(), 1);
@@ -220,25 +275,18 @@ impl ChatPipeline {
                 key,
                 Group {
                     id: message.id.clone(),
-                    last: now,
+                    first: now,
                 },
             );
             if self.groups.len() > 1024 {
                 if let Some(key) = self
                     .groups
                     .iter()
-                    .min_by(|a, b| a.1.last.total_cmp(&b.1.last))
+                    .min_by(|a, b| a.1.first.total_cmp(&b.1.first))
                     .map(|(k, _)| k.clone())
                 {
                     self.groups.remove(&key);
                 }
-            }
-        }
-        let mut queued = 0.0;
-        if let Some(gate) = self.gate.as_mut() {
-            match gate.admit(now) {
-                Some(delay) => queued = delay,
-                None => return None,
             }
         }
         Some(PendingMessage {
@@ -246,13 +294,39 @@ impl ChatPipeline {
             release_at: now + f64::from(self.settings.delay_ms) / 1000.0 + queued,
         })
     }
-    /// Whether the configured display mode includes this message position.
     /// Updates the arrival delay without touching merge/gate state (used by the
     /// legacy delay hotkeys while the overlay is running).
     pub fn set_delay_ms(&mut self, delay_ms: u16) {
         self.settings.delay_ms = delay_ms.min(15_000);
     }
 
+    /// Keep local merge IDs unique across a settings reload. A queued or
+    /// on-screen message may outlive the settings that admitted it.
+    pub(crate) fn reconfigure(&mut self, mut next: Self) {
+        next.sequence = self.sequence;
+        if next.settings.merge_duplicates {
+            next.groups = std::mem::take(&mut self.groups);
+            next.counts = std::mem::take(&mut self.counts);
+        }
+        if let (Some(old), Some(new)) = (&self.gate, &next.gate)
+            && old.rate == new.rate
+            && old.capacity == new.capacity
+            && old.queue_wait == new.queue_wait
+        {
+            next.gate = self.gate.take();
+        }
+        *self = next;
+    }
+
+    /// Dropping the waiting queue also refunds the reserved admission slots.
+    pub(crate) fn reset_admission(&mut self) {
+        if let Some(gate) = &mut self.gate {
+            gate.tokens = 1.0;
+            gate.last = None;
+        }
+    }
+
+    /// Whether the configured display mode includes this message position.
     pub fn mode_visible(&self, mode: DanmakuMode) -> bool {
         match mode {
             DanmakuMode::Scroll => self.settings.show_scrolling,
@@ -287,8 +361,10 @@ impl ChatPipeline {
         self.counts.get(id).copied().unwrap_or(1)
     }
     pub fn retain<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
-        let keep: BTreeSet<_> = ids.map(str::to_owned).collect();
-        self.counts.retain(|id, _| keep.contains(id));
+        let keep: BTreeSet<_> = ids.collect();
+        self.counts.retain(|id, _| keep.contains(id.as_str()));
+        self.groups
+            .retain(|_, group| keep.contains(group.id.as_str()));
     }
 }
 #[cfg(test)]
@@ -544,6 +620,59 @@ mod tests {
         pipe.admit(message(), 0.2);
         assert_eq!(pipe.count(&first.message.id), 2);
         assert_eq!(pipe.count(&other.message.id), 1);
+    }
+
+    #[test]
+    fn merge_window_starts_at_the_first_message_and_rejected_groups_do_not_linger() {
+        let mut pipe = ChatPipeline::new(DanmakuBehavior {
+            merge_window_ms: 1000,
+            admission_per_second: 2,
+            queue_wait_ms: 0,
+            ..Default::default()
+        });
+        let first = pipe.admit(message(), 0.0).unwrap();
+        let other = DanmakuMessage {
+            text: "other".into(),
+            ..message()
+        };
+        assert!(pipe.admit(other.clone(), 0.1).is_none());
+        assert!(
+            pipe.admit_for_display(other.clone(), 0.5, String::new(), false)
+                .is_none()
+        );
+        assert!(pipe.admit(other, 0.5).is_some());
+        assert!(
+            pipe.admit_for_display(message(), 0.9, String::new(), false)
+                .is_none()
+        );
+        assert_eq!(pipe.count(&first.message.id), 2);
+        let next = pipe.admit(message(), 1.0).expect("the first window ended");
+        assert_ne!(first.message.id, next.message.id);
+        pipe.retain(std::iter::once(next.message.id.as_str()));
+        assert_eq!((pipe.groups.len(), pipe.counts.len()), (1, 1));
+        pipe.retain(std::iter::empty());
+        assert!(pipe.groups.is_empty() && pipe.counts.is_empty());
+    }
+
+    #[test]
+    fn unmerged_display_ids_are_unique_even_when_platform_ids_are_missing_or_reused() {
+        let mut pipe = ChatPipeline::new(DanmakuBehavior {
+            merge_duplicates: false,
+            smooth_admission: false,
+            ..Default::default()
+        });
+        let mut ids = BTreeSet::new();
+        for id in ["", "", "repeat", "repeat"] {
+            let wire = DanmakuMessage {
+                id: id.into(),
+                ..message()
+            };
+            assert_eq!(pipe.admit(wire.clone(), 0.0).unwrap().message.id, id);
+            let pending = pipe
+                .admit_for_display(wire, 0.0, String::new(), true)
+                .unwrap();
+            assert!(ids.insert(pending.message.id));
+        }
     }
 
     #[test]

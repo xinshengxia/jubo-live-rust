@@ -23,6 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 // ---- display policy constants (pure, offline-testable) --------------------
 
@@ -1309,7 +1310,7 @@ fn record_native_wheel(notches: f32) {
 
 /// Publishes the painted paid-message rectangles in physical client pixels.
 fn publish_sc_hits(
-    hits: &[(Rect, Rect, String)],
+    hits: &[(ScCardRect, u64)],
     pixels_per_point: f32,
     viewport: Rect,
     enabled: bool,
@@ -1321,7 +1322,7 @@ fn publish_sc_hits(
         if !enabled {
             return;
         }
-        for (rect, close, _) in hits {
+        for (ScCardRect { rect, close }, _) in hits {
             // Clip to the visible band before publishing: a card that is
             // scrolled partially out of view must not reserve the whole
             // off-screen rectangle for the mouse (that made the overlay seem
@@ -1560,6 +1561,8 @@ pub fn live_event_label(event: &LiveEvent) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScCard {
     pub id: String,
+    /// Local click target only. A platform delete still uses the wire ID.
+    display_id: u64,
     pub user: String,
     pub text: String,
     pub price_cents: u64,
@@ -1593,7 +1596,7 @@ pub fn card_lifetime_secs(duration_secs: u32) -> f64 {
     f64::from(duration_secs.clamp(1, 3600))
 }
 
-/// Character-aware truncation: never splits a UTF-8 sequence and marks the cut.
+/// Keep the existing scalar budget without splitting a displayed grapheme.
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -1602,7 +1605,15 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let mut result: String = text.chars().take(max_chars - 1).collect();
+    let mut remaining = max_chars - 1;
+    let mut result = String::new();
+    for cluster in text.graphemes(true) {
+        let Some(left) = remaining.checked_sub(cluster.chars().count()) else {
+            break;
+        };
+        result.push_str(cluster);
+        remaining = left;
+    }
     result.push('…');
     result
 }
@@ -1693,6 +1704,7 @@ pub fn sc_card_width_points(scale: f32) -> f32 {
 pub struct ScCardStack {
     cards: Vec<ScCard>,
     seen: std::collections::VecDeque<String>,
+    next_display_id: u64,
     capacity: usize,
 }
 
@@ -1711,6 +1723,7 @@ impl ScCardStack {
         Self {
             cards: Vec::new(),
             seen: Default::default(),
+            next_display_id: 0,
             capacity: capacity.max(1),
         }
     }
@@ -1739,7 +1752,38 @@ impl ScCardStack {
         super_chat: &SuperChat,
         duration_scale_percent: u16,
     ) -> Option<ScCard> {
+        let unix = super_chat.end_time.and_then(|_| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|time| time.as_secs_f64())
+        });
+        self.push_at(now, unix, super_chat, duration_scale_percent)
+    }
+
+    fn push_at(
+        &mut self,
+        now: f64,
+        unix: Option<f64>,
+        super_chat: &SuperChat,
+        duration_scale_percent: u16,
+    ) -> Option<ScCard> {
         if !now.is_finite() {
+            return None;
+        }
+        // Convert the platform deadline to the monotonic overlay clock once.
+        // A live push arriving ahead of the local clock gets at most one full
+        // lifetime. A late replay must not restart the card or its progress.
+        let mut created = now;
+        if let (Some(end), Some(unix)) = (super_chat.end_time, unix) {
+            let remaining = end as f64 - unix;
+            if remaining <= 0.0 {
+                return None;
+            }
+            created -= (f64::from(super_chat.duration_secs) - remaining).max(0.0);
+        }
+        let expires = created + sc_card_lifetime(super_chat.duration_secs, duration_scale_percent);
+        if expires <= now {
             return None;
         }
         self.prune(now);
@@ -1749,16 +1793,21 @@ impl ScCardStack {
         {
             return None;
         }
+        if self.cards.len() >= self.capacity && self.cards[0].created > created {
+            return None;
+        }
         while self.cards.len() >= self.capacity {
             self.cards.remove(0);
         }
+        self.next_display_id = self.next_display_id.wrapping_add(1);
         let card = ScCard {
             id,
+            display_id: self.next_display_id,
             user: truncate_chars(&super_chat.user, SC_USER_MAX_CHARS),
             text: truncate_chars(&super_chat.text, SC_TEXT_MAX_CHARS),
             price_cents: super_chat.price_cents,
-            created: now,
-            expires: now + sc_card_lifetime(super_chat.duration_secs, duration_scale_percent),
+            created,
+            expires,
             message_trans: truncate_chars(&super_chat.message_trans, SC_TEXT_MAX_CHARS),
             face: super_chat.face.clone(),
             face_frame: super_chat.face_frame.clone(),
@@ -1784,7 +1833,8 @@ impl ScCardStack {
             name_color: super_chat.name_color,
         };
         self.remember(&card.id);
-        self.cards.push(card.clone());
+        let index = self.cards.partition_point(|old| old.created <= created);
+        self.cards.insert(index, card.clone());
         Some(card)
     }
 
@@ -1799,23 +1849,21 @@ impl ScCardStack {
         }
     }
 
-    fn restore(&mut self, now: f64, unix: u64, rows: Vec<(SuperChat, u64)>) {
-        for (card, end) in rows {
-            let remaining = end.saturating_sub(unix);
-            if remaining == 0
-                || remaining > u64::from(card.duration_secs)
-                || self.seen.contains(&card.id)
-                || self.cards.len() >= self.capacity
-            {
+    fn restore(&mut self, now: f64, unix: f64, rows: Vec<SuperChat>, duration_scale_percent: u16) {
+        self.prune(now);
+        for card in rows {
+            if self.cards.len() >= self.capacity {
+                break;
+            }
+            let Some(end) = card.end_time else {
+                continue;
+            };
+            // A snapshot can only restore an already-started card.
+            if end as f64 - unix > f64::from(card.duration_secs) {
                 continue;
             }
-            if self.push(now, &card).is_some() {
-                let last = self.cards.last_mut().unwrap();
-                last.expires = now + remaining as f64;
-                last.created = last.expires - f64::from(card.duration_secs);
-            }
+            self.push_at(now, Some(unix), &card, duration_scale_percent);
         }
-        self.cards.sort_by(|a, b| a.created.total_cmp(&b.created));
     }
 
     /// Delete messages only address real platform ids; an empty id never matches.
@@ -1827,6 +1875,17 @@ impl ScCardStack {
         let before = self.cards.len();
         self.cards.retain(|card| card.id != id);
         self.cards.len() != before
+    }
+
+    fn dismiss(&mut self, display_id: u64) {
+        if let Some(index) = self
+            .cards
+            .iter()
+            .position(|card| card.display_id == display_id)
+        {
+            let card = self.cards.remove(index);
+            self.remember(&card.id);
+        }
     }
 
     /// Time-based eviction in insertion order; returns how many cards expired.
@@ -2283,7 +2342,7 @@ struct Overlay {
     settings: DisplaySettings,
     options: OverlaySettings,
     super_chats: ScCardStack,
-    sc_refresh: Option<Receiver<Vec<(SuperChat, u64)>>>,
+    sc_refresh: Option<Receiver<Vec<SuperChat>>>,
     last_sc_refresh: Option<Instant>,
     scheduler: LaneScheduler,
     metrics: SchedulerMetrics,
@@ -2313,15 +2372,12 @@ struct Overlay {
     /// Maximum scroll offset painted on the last frame.
     sc_max_scroll: f32,
     /// Last painted card rectangles (points) for click resolution.
-    sc_cards: Vec<(ScCardRect, String)>,
+    sc_cards: Vec<(ScCardRect, u64)>,
     /// Last paid-message viewport (points), used for hit testing.
     sc_area: Rect,
     /// Last painted scrollbar track/thumb (points) for the drag mapping.
     sc_bar_track: Option<Rect>,
     sc_bar_thumb: Option<Rect>,
-    /// Real vertical extent (points) of the last painted paid-message stack, so
-    /// fixed danmaku avoid the cards that are actually on screen.
-    sc_band: Option<(f32, f32)>,
     /// Paid-message card rectangle (y0, y1, x0, x1 relative to the overlay
     /// origin) used for the fixed-message obstacle check.
     sc_obstacle: Option<(f32, f32, f32, f32)>,
@@ -2478,7 +2534,6 @@ impl Overlay {
             sc_area: Rect::NOTHING,
             sc_bar_track: None,
             sc_bar_thumb: None,
-            sc_band: None,
             sc_obstacle: None,
             live_status: Default::default(),
             event_window: (f64::NEG_INFINITY, 0),
@@ -2527,18 +2582,26 @@ impl Overlay {
 
     /// Applies a new settings snapshot to the running overlay.
     fn apply_options(&mut self, options: OverlaySettings) {
-        self.settings.font_size = f32::from(options.font_size);
+        if options.font_size != self.options.font_size {
+            self.settings.font_size = f32::from(options.font_size);
+        }
         if options.superchat_enabled != self.options.superchat_enabled
             || options.sc_mode != self.options.sc_mode
         {
             self.settings.super_chat_visible =
                 options.superchat_enabled && options.sc_mode != ScMode::Off;
         }
-        self.pipeline = ChatPipeline::new_for_display(
+        self.set_chat_delay(options.behavior.delay_ms);
+        self.pipeline.reconfigure(ChatPipeline::new_for_display(
             options.behavior.clone(),
             options.max_visible,
             danmaku_duration_secs(options.speed_percent),
-        );
+        ));
+        self.pending
+            .retain(|entry| self.pipeline.allows_message(&entry.message));
+        self.scheduler
+            .retain_messages(|message| self.pipeline.allows_message(message));
+        self.retain_live_chat();
         self.rules = crate::danmaku_rules::compile_with_users(
             &options.behavior.blocked_keywords,
             &options.behavior.blocked_users,
@@ -2551,6 +2614,20 @@ impl Overlay {
             overlay_log(crate::diag::Level::Warn, &line);
         }
         self.highlighted_ids.clear();
+        for message in self
+            .scheduler
+            .active()
+            .iter()
+            .map(|entry| &entry.message)
+            .chain(self.pending.iter().map(|entry| &entry.message))
+        {
+            let verdict = self.rules.verdict(message);
+            remember_highlight(
+                &mut self.highlighted_ids,
+                verdict.highlighted || (verdict.pinned && options.behavior.show_top),
+                &message.id,
+            );
+        }
         self.scheduler
             .set_capacity(usize::from(options.max_visible));
         self.scheduler
@@ -2598,14 +2675,32 @@ impl Overlay {
         }
     }
 
+    /// Both the hotkeys and settings reload retime the same FIFO. Shift only
+    /// the playback delay, preserving any reserved smooth-admission spacing.
+    fn set_chat_delay(&mut self, next: u16) {
+        let delta = (f64::from(next) - f64::from(self.options.behavior.delay_ms)) / 1000.0;
+        for pending in &mut self.pending {
+            pending.release_at += delta;
+        }
+        self.options.behavior.delay_ms = next;
+        self.pipeline.set_delay_ms(next);
+    }
+
+    fn discard_waiting_chat(&mut self) {
+        self.receiver.clear_chat();
+        self.pending.clear();
+        self.pipeline.reset_admission();
+        self.retain_live_chat();
+    }
+
     /// Handles the configurable legacy hotkey actions that need overlay state
     /// (display area / speed / delay / SC form / overlay visibility).
     fn apply_extended_hotkey(&mut self, hotkey: OverlayHotkey) {
         let message = match hotkey {
             OverlayHotkey::ToggleOverlay => {
                 self.user_hidden = !self.user_hidden;
+                self.discard_waiting_chat();
                 if self.user_hidden {
-                    self.pending.clear();
                     clear_sc_hits();
                 }
                 if self.user_hidden {
@@ -2669,8 +2764,7 @@ impl Overlay {
                 } else {
                     current.saturating_add(DELAY_STEP_MS).min(15_000)
                 };
-                self.options.behavior.delay_ms = next;
-                self.pipeline.set_delay_ms(next);
+                self.set_chat_delay(next);
                 format!("弹幕延迟：{next} ms")
             }
             _ => return,
@@ -2681,19 +2775,24 @@ impl Overlay {
         self.feedback_at = Instant::now();
     }
 
-    /// Display label used for both measuring and painting, so the merge counter
-    /// ( ×N) is always included in the width the scheduler reserves.
-    fn display_label(&self, message: &danmaku::DanmakuMessage) -> String {
-        let mut label = message_label(message, &self.options);
-        let count = self.pipeline.count(&message.id);
+    /// A direct emote replaces the fallback text but keeps its prefix and count.
+    fn display_label(
+        &self,
+        message: &danmaku::DanmakuMessage,
+        image_ready: bool,
+        count: u32,
+    ) -> String {
+        let mut label = if image_ready {
+            message_prefix(message, &self.options)
+        } else {
+            message_label(message, &self.options)
+        };
         if count > 1 {
             label.push_str(&format!(" ×{count}"));
         }
         label
     }
 
-    /// Legacy merge heat level: every doubling of the repeat count adds a step,
-    /// capped at level 5 (danmaku-3-render.cs MergeLevel).
     /// Glyph scale contributed by the platform font size (server normally sends
     /// 25), clamped so a huge platform value cannot exceed one track row.
     fn message_font_scale(&self, message: &danmaku::DanmakuMessage) -> f32 {
@@ -2728,6 +2827,9 @@ impl Overlay {
                 | OverlayHotkey::ToggleDanmaku
                 | OverlayHotkey::ToggleSuperChat => {
                     let message = self.settings.apply(hotkey);
+                    if hotkey == OverlayHotkey::ToggleDanmaku {
+                        self.discard_waiting_chat();
+                    }
                     if hotkey == OverlayHotkey::ToggleSuperChat && self.settings.super_chat_visible
                     {
                         self.sc_scroll = 0.0;
@@ -2765,6 +2867,9 @@ impl Overlay {
             match self.receiver.try_recv() {
                 Ok(DanmakuEvent::Message(mut message)) => {
                     self.stats_received = self.stats_received.saturating_add(1);
+                    if self.user_hidden || !self.settings.danmaku_visible {
+                        continue;
+                    }
                     let verdict = self.rules.verdict(&message);
                     if verdict.blocked {
                         self.stats_dropped = self.stats_dropped.saturating_add(1);
@@ -2780,9 +2885,17 @@ impl Overlay {
                         message.mode = danmaku::DanmakuMode::Top;
                     }
                     let highlight = verdict.highlighted || pinned;
-                    if let Some(message) = self.pipeline.admit(message, now)
-                        && self.pending.len() < MAX_PENDING_DANMAKU
-                    {
+                    let prefix = if self.options.behavior.merge_duplicates {
+                        message_prefix(&message, &self.options)
+                    } else {
+                        String::new()
+                    };
+                    if let Some(message) = self.pipeline.admit_for_display(
+                        message,
+                        now,
+                        prefix,
+                        self.pending.len() < MAX_PENDING_DANMAKU,
+                    ) {
                         self.stats_admitted = self.stats_admitted.saturating_add(1);
                         remember_highlight(
                             &mut self.highlighted_ids,
@@ -2822,7 +2935,12 @@ impl Overlay {
                     if let Ok(time) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     {
-                        self.super_chats.restore(now, time.as_secs(), rows);
+                        self.super_chats.restore(
+                            now,
+                            time.as_secs_f64(),
+                            rows,
+                            self.options.sc_duration_scale_percent,
+                        );
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2997,6 +3115,23 @@ impl Overlay {
         message: &danmaku::DanmakuMessage,
         font: &FontId,
     ) -> f32 {
+        // Reserve the full counter once. The old 2.2-em estimate clipped
+        // four-digit counts and double-counted a suffix already on the item.
+        let count = if self.options.behavior.merge_duplicates {
+            9999
+        } else {
+            1
+        };
+        self.measured_message_width(painter, message, font, count) + 8.0
+    }
+
+    fn measured_message_width(
+        &self,
+        painter: &egui::Painter,
+        message: &danmaku::DanmakuMessage,
+        font: &FontId,
+        count: u32,
+    ) -> f32 {
         let show_images = self.options.behavior.show_images;
         let dictionary = show_images.then_some(&self.emoticons);
         let manifest = self
@@ -3009,15 +3144,13 @@ impl Overlay {
             .as_deref()
             .filter(|_| show_images)
             .and_then(|url| self.image_textures.ready(url));
-        let (image_width, label) = if let Some(texture) = direct_image {
+        let image_width = if let Some(texture) = direct_image {
             let mode = effective_emote_size(self.options.emote_size, message.image_large);
-            (
-                emote_texture_size(font.size, mode, texture, 8.0).x,
-                message_prefix(message, &self.options),
-            )
+            emote_texture_size(font.size, mode, texture, 8.0).x
         } else {
-            (0.0, self.display_label(message))
+            0.0
         };
+        let label = self.display_label(message, direct_image.is_some(), count);
         let text_width = measure_label_width(
             painter,
             &label,
@@ -3027,13 +3160,27 @@ impl Overlay {
             dictionary,
             manifest,
         );
-        // Keep the same counter allowance when admitting or reflowing a message.
-        let counter = if self.options.behavior.merge_duplicates {
-            font.size * 2.2
-        } else {
-            0.0
-        };
-        image_width + text_width + 8.0 + counter
+        image_width + text_width
+    }
+
+    fn merged_message_font(
+        &self,
+        painter: &egui::Painter,
+        item: &danmaku::FlyingDanmaku,
+        repeat: u32,
+    ) -> FontId {
+        let base = self.scaled_message_font(item.scale);
+        if repeat <= 1 || !self.options.behavior.enlarge_merged {
+            return base;
+        }
+        // The counter and the enlarged glyphs share the same reservation.
+        // Only grow into space actually left over by this label and image.
+        let width = self.measured_message_width(painter, &item.message, &base, repeat);
+        let scale = merge_scale(repeat, self.options.behavior.merged_max_scale_percent)
+            .min((item.width - 8.0) / width.max(1.0))
+            .min(item.height / (base.size * 1.35))
+            .max(1.0);
+        self.scaled_message_font(item.scale * scale)
     }
 
     fn message_rows(&self, message: &danmaku::DanmakuMessage) -> usize {
@@ -3166,18 +3313,7 @@ impl Overlay {
         };
         for item in items {
             let repeat = self.pipeline.count(&item.message.id);
-            let mut merge = 1.0_f32;
-            if repeat > 1 && self.options.behavior.enlarge_merged {
-                // Only use the width reserved for the counter so growth cannot
-                // push into a neighbour (the legacy renderer re-lays out instead).
-                let base = (base_font * item.scale).max(1.0);
-                let reserved = base * 2.2;
-                let cap = 1.0 + reserved / item.width.max(1.0);
-                merge = merge_scale(repeat, self.options.behavior.merged_max_scale_percent)
-                    .min(cap)
-                    .max(1.0);
-            }
-            let item_font = self.scaled_message_font(item.scale * merge);
+            let item_font = self.merged_message_font(painter, item, repeat);
             let font_points = item_font.size;
             let highlighted = self.highlighted_ids.contains(&item.message.id);
             let base_color = if highlighted {
@@ -3222,9 +3358,12 @@ impl Overlay {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                (message_prefix(&item.message, &self.options), left + size.x)
+                (
+                    self.display_label(&item.message, true, repeat),
+                    left + size.x,
+                )
             } else {
-                (self.display_label(&item.message), left)
+                (self.display_label(&item.message, false, repeat), left)
             };
             if !label.is_empty() {
                 let outline = danmaku_outline(&self.options, item_font.size);
@@ -3248,6 +3387,10 @@ impl Overlay {
                 batch.capture(painter, first, item, rect.left(), text_y);
             }
         }
+        self.retain_live_chat();
+    }
+
+    fn retain_live_chat(&mut self) {
         let live_ids: std::collections::BTreeSet<&str> = self
             .scheduler
             .active()
@@ -3256,18 +3399,25 @@ impl Overlay {
             .chain(self.pending.iter().map(|item| item.message.id.as_str()))
             .collect();
         self.pipeline.retain(live_ids.iter().copied());
-        if self.highlighted_ids.len() > live_ids.len() {
-            self.highlighted_ids
-                .retain(|id| live_ids.contains(id.as_str()));
-        }
+        self.highlighted_ids
+            .retain(|id| live_ids.contains(id.as_str()));
     }
 
     /// Applies a pending native click/wheel against the last painted SC layout.
     fn drain_sc_interaction(&mut self, pixels_per_point: f32) {
+        let mode = effective_sc_mode(self.settings.super_chat_visible, self.options.sc_mode);
         let (click, wheel, drag) = {
             let Ok(mut state) = self.interaction.lock() else {
                 return;
             };
+            // A click can arrive just before F10 or the overlay hide hotkey.
+            // Never apply it against an invisible card from the last frame.
+            if self.user_hidden || mode == ScMode::Off {
+                state.click = None;
+                state.wheel = 0.0;
+                state.bar_drag = None;
+                return;
+            }
             (
                 state.click.take(),
                 std::mem::take(&mut state.wheel),
@@ -3293,7 +3443,6 @@ impl Overlay {
             );
             return;
         }
-        let mode = effective_sc_mode(self.settings.super_chat_visible, self.options.sc_mode);
         if wheel != 0.0 && matches!(mode, ScMode::Full | ScMode::Compact) {
             self.sc_scroll = sc_scroll_after(self.sc_scroll, wheel, self.sc_max_scroll);
         }
@@ -3307,10 +3456,8 @@ impl Overlay {
         let rects: Vec<ScCardRect> = self.sc_cards.iter().map(|(rect, _)| *rect).collect();
         match resolve_sc_click(&rects, point, self.sc_area) {
             ScClick::Close(index) => {
-                if let Some((_, id)) = self.sc_cards.get(index) {
-                    if !id.is_empty() {
-                        let _ = self.super_chats.remove(id);
-                    }
+                if let Some((_, display_id)) = self.sc_cards.get(index) {
+                    self.super_chats.dismiss(*display_id);
                 }
             }
             ScClick::Toggle(_) => {
@@ -3380,19 +3527,23 @@ impl Overlay {
         if max_width <= 0.0 {
             return String::new();
         }
-        if self.sc_text_width(painter, text, font) <= max_width {
-            return text.to_string();
+        // Headers, compact messages and status labels use a plain egui galley.
+        let text = text.replace(['\r', '\n'], " ");
+        let measure = |s: &str| {
+            painter
+                .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        if measure(&text) <= max_width {
+            return text;
         }
-        let mut out = String::new();
-        for character in text.chars() {
-            out.push(character);
-            if self.sc_text_width(painter, &out, font) > max_width {
-                out.pop();
-                out.push('…');
-                break;
-            }
+        if measure("…") > max_width {
+            return String::new();
         }
-        if out.is_empty() { "…".into() } else { out }
+        let ends: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        let fit = ends.partition_point(|&end| measure(&format!("{}…", &text[..end])) <= max_width);
+        format!("{}…", &text[..ends[fit.saturating_sub(1)]])
     }
 
     /// Width of one paid-message text fragment, measured with the same segment
@@ -3427,27 +3578,50 @@ impl Overlay {
         max_lines: usize,
     ) -> Vec<String> {
         let flat = text.replace('\r', "").replace('\n', " ");
-        if flat.trim().is_empty() {
+        if flat.trim().is_empty() || max_lines == 0 {
             return Vec::new();
         }
-        let max_width = width.max(8.0);
         let mut lines: Vec<String> = Vec::new();
-        let mut current = String::new();
-        for character in flat.chars() {
-            current.push(character);
-            let measured = self.sc_text_width(painter, &current, font);
-            if measured >= max_width {
-                lines.push(std::mem::take(&mut current));
-                if lines.len() >= max_lines {
-                    if let Some(last) = lines.last_mut() {
-                        last.push('…');
-                    }
-                    return lines;
+        let mut start = 0;
+        let mut ends = Vec::new();
+        while start < flat.len() && lines.len() < max_lines {
+            ends.clear();
+            let mut end = start;
+            while end < flat.len() {
+                let next =
+                    if self.options.behavior.show_images && flat[end..].starts_with(['[', '［']) {
+                        self.emoticons
+                            .try_match_at(&flat, end)
+                            .map(|(_, next)| next)
+                    } else {
+                        None
+                    };
+                let next =
+                    next.unwrap_or_else(|| end + flat[end..].graphemes(true).next().unwrap().len());
+                if self.sc_text_width(painter, &flat[start..next], font) > width {
+                    break;
                 }
+                ends.push(next);
+                end = next;
             }
-        }
-        if !current.is_empty() {
-            lines.push(current);
+            if end == start || (lines.len() + 1 == max_lines && end < flat.len()) {
+                // Do not split a flag, joined emoji or emote code to make
+                // room for the marker. An exact fit needs no marker at all.
+                loop {
+                    let tail = format!("{}…", &flat[start..end]);
+                    if self.sc_text_width(painter, &tail, font) <= width {
+                        lines.push(tail);
+                        break;
+                    }
+                    if ends.pop().is_none() {
+                        break;
+                    }
+                    end = ends.last().copied().unwrap_or(start);
+                }
+                break;
+            }
+            lines.push(flat[start..end].to_owned());
+            start = end;
         }
         lines
     }
@@ -3493,7 +3667,7 @@ impl Overlay {
         let _ = full_uv;
         let initial = card
             .user
-            .chars()
+            .graphemes(true)
             .next()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
@@ -3522,18 +3696,7 @@ impl Overlay {
         let padx = 10.0 * scale;
         let pady = 8.0 * scale;
         let line_height = 20.0 * scale;
-        let avatar = if self.options.sc_show_avatar {
-            30.0 * scale
-        } else {
-            0.0
-        };
-        let text_x = padx
-            + if avatar > 0.0 {
-                avatar + 6.0 * scale
-            } else {
-                0.0
-            };
-        let text_width = (sc_card_width_points(scale) - padx - text_x).max(30.0);
+        let text_width = (sc_card_width_points(scale) - 2.0 * padx).max(30.0);
         let body_font = FontId::proportional((12.0 * scale).max(6.0));
         let lines = self.wrap_sc_lines(painter, &card.text, &body_font, text_width, 8);
         let trans_font = FontId::proportional((10.8 * scale).max(6.0));
@@ -3558,6 +3721,7 @@ impl Overlay {
         rect: Rect,
         scale: f32,
         now: f64,
+        content: &(Vec<String>, Vec<String>, f32),
     ) {
         let alpha = self.sc_surface_alpha();
         let padx = 10.0 * scale;
@@ -3578,8 +3742,8 @@ impl Overlay {
             };
         let body_size = (12.0 * scale).max(6.0);
         let body_font = FontId::proportional(body_size);
-        let (lines, trans_lines, content_height) = self.sc_full_content(painter, card, scale);
-        let _ = text_x;
+        let (lines, trans_lines, content_height) = content;
+        let content_height = *content_height;
         let radius = egui::CornerRadius::same((6.0 * scale).round().clamp(1.0, 24.0) as u8);
         // Both colors use the same outer silhouette and one physical-pixel
         // split. Clipping, unlike two antialiased fills, neither overlaps the
@@ -3618,8 +3782,19 @@ impl Overlay {
         let name_color = readable_text_color(card.name_color, card.background_color);
         let price_color = readable_text_color(0x333333, card.background_color);
         let name_font = FontId::proportional(body_size);
-        let name = truncate_chars(&card.user, SC_USER_MAX_CHARS);
+        let right_inset = if self.options.sc_clickable {
+            26.0 * scale
+        } else {
+            padx
+        };
+        let name = self.truncate_to_width(
+            painter,
+            &card.user,
+            &name_font,
+            rect.right() - text_x - right_inset,
+        );
         let name_galley = painter.layout_no_wrap(name, name_font.clone(), name_color);
+        let name_height = name_galley.size().y;
         painter.galley(
             Pos2::new(text_x, rect.top() + pady + 2.0 * scale),
             name_galley,
@@ -3630,14 +3805,6 @@ impl Overlay {
             name_font.clone(),
             price_color,
         );
-        let name_height = painter
-            .layout_no_wrap(
-                truncate_chars(&card.user, SC_USER_MAX_CHARS),
-                name_font.clone(),
-                name_color,
-            )
-            .size()
-            .y;
         painter.galley(
             Pos2::new(
                 text_x,
@@ -3777,13 +3944,14 @@ impl Overlay {
         let available = (right_limit - content_left).max(8.0);
         let price = price_label(card.price_cents);
         // The head keeps its price; the name shrinks (with ellipsis) when needed.
-        let mut user = truncate_chars(&card.user, SC_USER_MAX_CHARS);
         let head_for = |name: &str| format!("{name} {price} ");
-        if self.sc_text_width(painter, &head_for(&user), &font) > available * 0.6 {
-            let budget = (available * 0.6 - self.sc_text_width(painter, &head_for(""), &font))
-                .max(font_size * 2.0);
-            user = self.truncate_to_width(painter, &user, &font, budget);
-        }
+        let suffix = painter.layout_no_wrap(head_for(""), font.clone(), name_color);
+        let user = self.truncate_to_width(
+            painter,
+            &card.user,
+            &font,
+            available * 0.6 - suffix.size().x,
+        );
         let head = head_for(&user);
         let head_galley = painter.layout_no_wrap(head.clone(), font.clone(), name_color);
         let line_y = rect.top() + (height - head_galley.size().y) / 2.0;
@@ -3817,7 +3985,7 @@ impl Overlay {
         let count = self.super_chats.cards().len();
         let text = format!(
             "SC ×{count}  {}",
-            truncate_chars(&newest.text, SC_BADGE_PREVIEW_CHARS)
+            truncate_chars(&newest.text, SC_BADGE_PREVIEW_CHARS).replace(['\r', '\n'], " ")
         );
         let font = FontId::proportional((13.0 * scale).max(6.0));
         let color = color_with_alpha(newest.message_font_color, 255);
@@ -3870,7 +4038,6 @@ impl Overlay {
             self.sc_cards.clear();
             self.sc_scroll = 0.0;
             self.sc_max_scroll = 0.0;
-            self.sc_band = None;
             self.sc_obstacle = None;
             self.sc_bar_track = None;
             self.sc_bar_thumb = None;
@@ -3895,53 +4062,40 @@ impl Overlay {
                     rect: badge,
                     close: Rect::NOTHING,
                 },
-                String::new(),
+                0,
             )];
-            self.sc_band = Some((badge.top() - rect.top(), badge.bottom() - rect.top()));
-            self.sc_obstacle = Some((
-                badge.top() - rect.top(),
-                badge.bottom() - rect.top(),
-                badge.left() - rect.left(),
-                badge.right() - rect.left(),
-            ));
+            self.update_sc_obstacle(rect);
             self.sc_bar_track = None;
             self.sc_bar_thumb = None;
             publish_sc_bar(None, None, pixels_per_point);
-            let hits = vec![(badge, Rect::NOTHING, String::new())];
-            publish_sc_hits(&hits, pixels_per_point, rect, self.options.sc_clickable);
+            publish_sc_hits(
+                &self.sc_cards,
+                pixels_per_point,
+                rect,
+                self.options.sc_clickable,
+            );
             return;
         }
         // Newest first: the legacy stack paints the newest card closest to the
         // corner and pushes older cards away from it.
         let cards: Vec<ScCard> = self.super_chats.cards().iter().rev().cloned().collect();
-        let body_size = (12.0 * scale).max(6.0);
-        let body_font = FontId::proportional(body_size);
-        let line_height = 20.0 * scale;
-        let padx = 10.0 * scale;
-        let pady = 8.0 * scale;
-        let avatar = if self.options.sc_show_avatar {
-            30.0 * scale
+        // Use the same line breaks for the height pass and the paint pass.
+        let contents: Vec<_> = if mode == ScMode::Compact {
+            Vec::new()
         } else {
-            0.0
+            cards
+                .iter()
+                .map(|card| self.sc_full_content(painter, card, scale))
+                .collect()
         };
-        let text_x = padx
-            + if avatar > 0.0 {
-                avatar + 6.0 * scale
-            } else {
-                0.0
-            };
-        let text_width = (sc_card_width_points(scale) - padx - text_x).max(30.0);
-        let heights: Vec<f32> = cards
-            .iter()
-            .map(|card| {
-                if mode == ScMode::Compact {
-                    36.0 * scale
-                } else {
-                    let (_, _, content_height) = self.sc_full_content(painter, card, scale);
-                    50.0 * scale + content_height + 4.0 * scale + 4.0 * scale + 10.0 * scale
-                }
-            })
-            .collect();
+        let heights: Vec<f32> = if mode == ScMode::Compact {
+            vec![36.0 * scale; cards.len()]
+        } else {
+            contents
+                .iter()
+                .map(|(_, _, height)| 68.0 * scale + height)
+                .collect()
+        };
         let layout = sc_layout(
             rect,
             self.options.sc_corner,
@@ -3958,7 +4112,7 @@ impl Overlay {
         let scrollable = layout.max_scroll > 0.5;
         let clipped = painter.with_clip_rect(layout.view);
         let painter = &clipped;
-        let mut hits: Vec<(Rect, Rect, String)> = Vec::new();
+        self.sc_cards.clear();
         for (index, card) in cards.iter().enumerate() {
             let card_rect = layout.cards[index].rect;
             if !card_rect.intersects(layout.view) {
@@ -3967,7 +4121,7 @@ impl Overlay {
             if mode == ScMode::Compact {
                 self.paint_sc_compact(painter, card, card_rect, scale);
             } else {
-                self.paint_sc_full(painter, card, card_rect, scale, now);
+                self.paint_sc_full(painter, card, card_rect, scale, now, &contents[index]);
             }
             let close = if clickable {
                 Self::paint_sc_close(painter, layout.cards[index].close, scale);
@@ -3975,7 +4129,13 @@ impl Overlay {
             } else {
                 Rect::NOTHING
             };
-            hits.push((card_rect, close, card.id.clone()));
+            self.sc_cards.push((
+                ScCardRect {
+                    rect: card_rect,
+                    close,
+                },
+                card.display_id,
+            ));
         }
         let dragging = self
             .interaction
@@ -3997,35 +4157,46 @@ impl Overlay {
         self.sc_bar_track = layout.scrollbar;
         self.sc_bar_thumb = layout.thumb;
         publish_sc_bar(layout.scrollbar, layout.thumb, pixels_per_point);
-        self.sc_cards = cards
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| layout.cards[*index].rect.intersects(layout.view))
-            .map(|(index, card)| (layout.cards[index], card.id.clone()))
-            .collect();
-        self.sc_band = Some((
-            (layout.view.top() - rect.top()).max(0.0),
-            (layout.view.bottom() - rect.top()).max(0.0),
-        ));
-        let mut obstacle_left = f32::INFINITY;
-        let mut obstacle_right = f32::NEG_INFINITY;
-        for hit in &hits {
-            obstacle_left = obstacle_left.min(hit.0.left() - rect.left());
-            obstacle_right = obstacle_right.max(hit.0.right() - rect.left());
-        }
-        self.sc_obstacle =
-            (obstacle_left.is_finite() && obstacle_right > obstacle_left).then_some((
-                (layout.view.top() - rect.top()).max(0.0),
-                (layout.view.bottom() - rect.top()).max(0.0),
-                obstacle_left,
-                obstacle_right,
-            ));
+        self.update_sc_obstacle(rect);
         publish_sc_hits(
-            &hits,
+            &self.sc_cards,
             pixels_per_point,
             layout.view,
             clickable || scrollable,
         );
+    }
+
+    fn update_sc_obstacle(&mut self, canvas: Rect) {
+        // The scroll viewport can span the entire player even with one short
+        // card. Only the painted stack can obstruct a fixed line.
+        let visible = self
+            .sc_cards
+            .iter()
+            .map(|(card, _)| card.rect.intersect(self.sc_area))
+            .filter(Rect::is_positive)
+            .fold(Rect::NOTHING, Rect::union)
+            .translate(-canvas.min.to_vec2());
+        let obstacle = visible.is_positive().then_some((
+            visible.top(),
+            visible.bottom(),
+            visible.left(),
+            visible.right(),
+        ));
+        if obstacle != self.sc_obstacle
+            && obstacle.is_some()
+            && self.scheduler.active().iter().any(|item| {
+                matches!(
+                    item.message.mode,
+                    danmaku::DanmakuMode::Top | danmaku::DanmakuMode::Bottom
+                ) && visible.intersects(Rect::from_min_size(
+                    Pos2::new(item.x(item.start), item.y),
+                    Vec2::new(item.width, item.height),
+                ))
+            })
+        {
+            self.reflow_pending = true;
+        }
+        self.sc_obstacle = obstacle;
     }
 
     /// Window scale used by the live-event strip (legacy _uiScale): picture
@@ -4741,7 +4912,7 @@ impl Overlay {
         if self.user_hidden {
             clear_sc_hits();
             self.sc_cards.clear();
-            self.sc_band = None;
+            self.sc_obstacle = None;
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }

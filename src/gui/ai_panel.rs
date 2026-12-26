@@ -333,7 +333,6 @@ impl Launcher {
         });
         if let Some(index) = position {
             self.select_lookup_candidate(index);
-            self.favorite_name = candidate.name.clone();
             self.lookup_filter = None;
             self.start_verification(candidate.clone(), context);
         } else {

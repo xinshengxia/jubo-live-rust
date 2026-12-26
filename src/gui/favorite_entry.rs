@@ -13,25 +13,10 @@ fn share_room(url: &Url) -> Option<Target> {
     let host = url.host_str()?;
     let valid = match host {
         "live.bilibili.com" => NUMERIC_ROOM.is_match(path),
-        "live.douyin.com" => ROOM_PATH.is_match(path),
-        "douyu.com" | "www.douyu.com" | "m.douyu.com" | "huya.com" | "www.huya.com" => {
-            ROOM_PATH.is_match(path)
-                && !matches!(
-                    path.trim_matches('/').to_ascii_lowercase().as_str(),
-                    "search"
-                        | "video"
-                        | "g"
-                        | "l"
-                        | "u"
-                        | "about"
-                        | "download"
-                        | "index"
-                        | "activity"
-                        | "user"
-                        | "login"
-                        | "register"
-                )
-        }
+        "live.douyin.com" | "www.douyin.com" => ROOM_PATH.is_match(path),
+        // Target::parse also rejects platform navigation links.
+        "douyu.com" | "www.douyu.com" | "m.douyu.com" | "huya.com" | "www.huya.com"
+        | "m.huya.com" => ROOM_PATH.is_match(path),
         _ => false,
     };
     valid.then(|| Target::parse(url.as_str()).ok()).flatten()
@@ -46,6 +31,17 @@ mod tests {
         assert!(favorite_share_link("https://live.bilibili.com/7777").is_none());
         assert!(favorite_share_link("https://example.invalid/b23.tv/Example").is_none());
         assert!(favorite_share_link("https://b23.tv:8888/Example").is_none());
+        assert!(favorite_share_link("分享 https://www.huya.com/search?hsk=fixture").is_none());
+        assert!(favorite_share_link("分享 https://www.douyu.com/search/?kw=sample").is_none());
+        assert!(favorite_share_link("分享 https://m.douyu.com/sample_room-1（直播）").is_some());
+        assert!(favorite_share_link("分享 https://www.douyin.com/7777").is_some());
+        let mobile =
+            favorite_share_link("分享 https://m.huya.com/example_room-1?from=share，来看直播")
+                .unwrap();
+        assert_eq!(
+            share_room(&mobile).unwrap().to_string(),
+            "huya:example_room-1"
+        );
         assert_eq!(
             favorite_share_link("点击打开 v.douyin.com/Example/，来看直播")
                 .unwrap()
@@ -159,28 +155,11 @@ fn short_host(url: &Url) -> bool {
 }
 
 fn favorite_share_link(text: &str) -> Option<Url> {
-    static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)(?:https?://|(?:b23\.tv|v\.(?:douyin|iesdouyin)\.com)/)[^\s，。；、！？：）】）》“”‘’<>"'()\[\]{}]+"#).unwrap()
-    });
     if text.len() > 4096 {
         return None;
     }
-    for hit in LINK.find_iter(text) {
-        if text[..hit.start()].chars().next_back().is_some_and(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | '_' | '@' | '-')
-        }) {
-            continue;
-        }
-        let link = hit.as_str().trim_end_matches([',', ';', '.', '!', '?']);
-        let parsed = if link.contains("://") {
-            Url::parse(link)
-        } else {
-            Url::parse(&format!("https://{link}"))
-        };
-        if let Ok(mut url) = parsed
-            && public_web_link(&url)
-            && (short_host(&url) || (text.trim() != link && share_room(&url).is_some()))
-        {
+    for (link, mut url) in crate::search::pasted_room_links(text) {
+        if short_host(&url) || (text.trim() != link && share_room(&url).is_some()) {
             let _ = url.set_scheme("https");
             url.set_fragment(None);
             return Some(url);

@@ -435,6 +435,77 @@ fn healthy_continuous_body_outlives_each_read_timeout_without_reconnect() {
 }
 
 #[test]
+fn complete_tag_precedes_a_dripping_partial_tag_and_disconnect_stops_the_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/slow-body", listener.local_addr().unwrap());
+    let first = FlvTag::new(9, 40, &[0x27, 1, 7]).unwrap();
+    let mut body = HEADER.to_vec();
+    body.extend_from_slice(first.as_bytes());
+    let partial = FlvTag::new(9, 80, &[0x27; 4096]).unwrap();
+    body.extend_from_slice(&partial.as_bytes()[..12]);
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let upstream = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        stream.write_all(&body).unwrap();
+        // Short reads keep resetting a per-read timeout without completing a tag.
+        for _ in 0..200 {
+            if !matches!(
+                stopped.recv_timeout(Duration::from_millis(25)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) || stream.write_all(&[1]).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut cfg = config();
+    cfg.upstream_timeout = Duration::from_secs(3);
+    cfg.max_reconnects = 0;
+    let (address, relay, calls) = start(cfg, url);
+    let mut stream = player(address, "synthetic-session");
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+    }
+    flv::read_header(&mut stream).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1200)))
+        .unwrap();
+    let forwarded = flv::read_tag(&mut stream);
+    stream.shutdown(Shutdown::Both).unwrap();
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !relay.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let exited = relay.is_finished();
+    let _ = stop.send(());
+    upstream.join().unwrap();
+    relay.join().unwrap().unwrap();
+    assert_eq!(
+        forwarded.expect("complete tag was held behind a short read"),
+        Some(first)
+    );
+    assert!(exited, "partial upstream should not retain a closed player");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn stalled_partial_tag_and_player_disconnect_release_the_connection_within_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/stalled", listener.local_addr().unwrap());

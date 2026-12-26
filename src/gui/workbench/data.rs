@@ -4,8 +4,7 @@
 
 use super::*;
 use crate::gui::data_page::{
-    self, DataCategory, DataSnapshot, DataTab, build_time_text, build_version, executable_modified,
-    size_text,
+    self, DataCategory, DataTab, build_time_text, build_version, executable_modified, size_text,
 };
 
 const TAB_H: f32 = 44.0;
@@ -21,7 +20,7 @@ impl Launcher {
         _context: &egui::Context,
         pal: &Pal,
     ) {
-        if self.data_snapshot.is_none() {
+        if self.data_tab == DataTab::Local && self.data_snapshot.is_none() {
             self.refresh_data_snapshot();
         }
         let width = host.width();
@@ -60,6 +59,7 @@ impl Launcher {
         .clicked()
         {
             self.data_tab = DataTab::Platform;
+            self.cleanup_confirm = false;
         }
         // ---- scrolling content below the tabs ----------------------------
         let body = Rect::from_min_size(
@@ -188,10 +188,7 @@ impl Launcher {
             );
             x += table_width * fraction;
         }
-        let snapshot = self.data_snapshot.clone().unwrap_or(DataSnapshot {
-            categories: Vec::new(),
-            warning: None,
-        });
+        let snapshot = self.data_snapshot.clone().unwrap_or_default();
         let mut clicked_detail: Option<DataCategory> = None;
         for (index, category) in DataCategory::ALL.into_iter().enumerate() {
             let row = Rect::from_min_size(
@@ -285,6 +282,8 @@ impl Launcher {
         }
         let note = match &snapshot.warning {
             Some(warning) => warning.clone(),
+            None if self.data_snapshot_pending => "正在读取本地数据…".to_owned(),
+            None if self.data_snapshot.is_none() => "文件任务繁忙，稍后自动重试。".to_owned(),
             None => "就绪 · 本地数据只读预览，未修改任何文件。".to_owned(),
         };
         text_in(
@@ -391,6 +390,12 @@ impl Launcher {
         );
         // Rust diagnostics preview for the selected category.
         let mut height = CARD_H;
+        if let Some(category) = clicked_detail {
+            self.data_category = category;
+            self.data_detail = true;
+            self.data_log_index = None;
+            self.data_file_preview = None;
+        }
         if self.data_detail {
             // The detail drawer is taller than the old 190px stub: every row of
             // the selected category (not only the first eight) must be reachable
@@ -430,18 +435,17 @@ impl Launcher {
                 vec2(panel.width() - 16.0, 290.0),
             );
             let mut detail_ui = child(ui, detail_rect);
-            detail_ui.set_clip_rect(detail_rect);
+            detail_ui.shrink_clip_rect(detail_rect);
             egui::ScrollArea::vertical()
                 .id_salt("workbench-all-data-details")
                 .max_height(290.0)
                 .show(&mut detail_ui, |ui| {
                     self.data_detail_card(ui);
                 });
+            if clicked_detail.is_some() {
+                ui.scroll_to_rect(panel, Some(egui::Align::TOP));
+            }
             height += 340.0;
-        }
-        if let Some(category) = clicked_detail {
-            self.data_category = category;
-            self.data_detail = true;
         }
         ui.allocate_space(vec2(
             (card.width() + 17.0).max(ui.available_width()),
@@ -452,9 +456,8 @@ impl Launcher {
     fn data_platform_card(&mut self, ui: &mut Ui, origin: egui::Pos2, pal: &Pal) {
         let width = (ui.available_width() - 17.0).max(320.0);
         let now = health_now();
-        let observations = self.observations.rows(self.platform, now);
         let mut height = 360.0;
-        if self.data_detail {
+        if self.data_platform_detail {
             height += 220.0;
         }
         let card = Rect::from_min_size(origin, vec2(width, height));
@@ -495,6 +498,7 @@ impl Launcher {
         {
             self.platform = Platform::ALL[selected];
         }
+        let observations = self.observations.rows(self.platform, now);
         let table_x = card.left() + 17.0;
         let table_width = width - 34.0;
         let table_top = card.top() + 52.0;
@@ -573,11 +577,19 @@ impl Launcher {
         let logs =
             Rect::from_min_size(pos2(refresh.right() + 8.0, refresh.top()), vec2(96.0, 36.0));
         if button(ui, refresh, "刷新运行状态", Btn::Secondary, pal, true).clicked() {
+            if self.data_platform_detail {
+                self.refresh_diagnostic_preview();
+            }
             self.set_status("已刷新本地观测；此页不发起平台请求。", false);
         }
-        if button(ui, logs, "查看诊断日志", Btn::Secondary, pal, true).clicked() {
-            self.data_detail = !self.data_detail;
-            if self.data_detail {
+        let logs_label = if self.data_platform_detail {
+            "收起诊断日志"
+        } else {
+            "查看诊断日志"
+        };
+        if button(ui, logs, logs_label, Btn::Secondary, pal, true).clicked() {
+            self.data_platform_detail = !self.data_platform_detail;
+            if self.data_platform_detail {
                 self.refresh_diagnostic_preview();
             }
         }
@@ -592,7 +604,7 @@ impl Launcher {
             pal.text_secondary,
             Align2::LEFT_CENTER,
         );
-        if self.data_detail {
+        if self.data_platform_detail {
             if self.data_log_preview.is_none() {
                 self.refresh_diagnostic_preview();
             }
@@ -612,18 +624,29 @@ impl Launcher {
                 pal.text,
                 Align2::LEFT_CENTER,
             );
-            wrap_text(
-                ui.painter(),
-                Rect::from_min_size(
-                    panel.min + vec2(12.0, 32.0),
-                    vec2(panel.width() - 24.0, 130.0),
-                ),
-                self.data_log_preview
-                    .as_deref()
-                    .unwrap_or("正在读取诊断日志…"),
-                font(11.0),
-                pal.text_secondary,
+            let preview = Rect::from_min_size(
+                panel.min + vec2(12.0, 32.0),
+                vec2(panel.width() - 24.0, 130.0),
             );
+            let mut log_ui = child(ui, preview);
+            log_ui.shrink_clip_rect(preview);
+            egui::ScrollArea::vertical()
+                .id_salt("platform-diagnostics")
+                .stick_to_bottom(true)
+                .show(&mut log_ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                self.data_log_preview
+                                    .as_deref()
+                                    .unwrap_or("正在读取诊断日志…"),
+                            )
+                            .font(font(11.0))
+                            .color(pal.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
         }
         ui.allocate_space(vec2(
             (card.width() + 17.0).max(ui.available_width()),
@@ -650,5 +673,48 @@ impl Launcher {
         };
         self.send_store(StoreAction::Import(path, kind));
         self.set_status("正在导入原版数据…", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_data_tabs_neither_opens_logs_nor_leaves_cleanup_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        app.show_page(Page::Data);
+        app.data_snapshot = Some(Arc::new(data_page::build_snapshot(
+            &app.snapshot.root,
+            &[],
+            &[],
+            &app.snapshot.settings,
+        )));
+        app.data_detail = true;
+        app.cleanup_confirm = true;
+        let pos = pos2(SIDEBAR_W + CONTENT_PAD + 128.0, CHROME_H + 68.0);
+        for (step, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, DESIGN_SIZE.into())),
+                time: Some(step as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run_ui(raw, |ui| app.render(ui.ctx()));
+        }
+        assert_eq!(app.data_tab, DataTab::Platform);
+        assert!(!app.cleanup_confirm);
+        assert!(app.data_detail && !app.data_platform_detail);
+        assert!(!app.data_log_preview_pending && app.data_log_preview.is_none());
     }
 }

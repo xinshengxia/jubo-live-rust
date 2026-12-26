@@ -8,11 +8,13 @@
 //! unreadable. Any human-readable provenance must live in a separate sidecar
 //! file (for example `<export>.license.txt`), never inside this JSON.
 //!
-//! Nothing here reads or writes the store; the UI owns file paths and errors.
+//! The UI selects the output path. The writer protects the active store.
 
 use crate::core::Favorite;
 use anyhow::{Context, Result, ensure};
 use jiff::ZonedDateTime;
+#[cfg(feature = "gui")]
+use std::path::Path;
 
 /// Mirrors the importer's bound (`core::FAVORITES_LIMIT`). Keeping the export
 /// bounded means a corrupted state cannot produce a document that the importer
@@ -23,7 +25,7 @@ pub const MAX_EXPORT_FAVORITES: usize = 10_000;
 ///
 /// The output is pretty-printed with a trailing newline so manual inspection is
 /// pleasant; the importer ignores whitespace. Names and rooms are escaped by
-/// serde_json, so quotes, backslashes, tabs and newlines round-trip unchanged.
+/// serde_json, so quotes and backslashes round-trip unchanged.
 pub fn export_favorites_json(favorites: &[Favorite]) -> Result<String> {
     ensure!(
         favorites.len() <= MAX_EXPORT_FAVORITES,
@@ -60,6 +62,35 @@ pub fn export_favorites_json(favorites: &[Favorite]) -> Result<String> {
     Ok(text)
 }
 
+/// A plain favourites array is not a valid state file. Resolve the selected
+/// parent directory too, since the shell can navigate through junctions.
+#[cfg(feature = "gui")]
+pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favorite]) -> Result<()> {
+    let root = root.canonicalize().context("无法确认当前数据目录")?;
+    let destination = if path.try_exists()? {
+        path.canonicalize()?
+    } else {
+        let parent = path.parent().context("请选择有效的导出目录")?;
+        parent
+            .canonicalize()?
+            .join(path.file_name().context("请输入文件名")?)
+    };
+    if let Ok(relative) = destination.strip_prefix(&root)
+        && let Some(first) = relative.iter().next()
+    {
+        let name = first.to_string_lossy().to_ascii_lowercase();
+        ensure!(
+            !matches!(
+                name.as_str(),
+                "state.json" | ".store.lock" | "ai" | "credentials" | "runtime" | "tools"
+            ),
+            "请选择独立的收藏备份文件，避免覆盖应用正在使用的数据。"
+        );
+    }
+    let text = export_favorites_json(entries)?;
+    crate::core::write_atomic_file(path, text.as_bytes())
+}
+
 /// Stable, filesystem-safe default file name for the native save dialog.
 ///
 /// `live-hub-favorites-YYYYMMDD-HHMM.json` contains only ASCII letters, digits,
@@ -67,4 +98,28 @@ pub fn export_favorites_json(favorites: &[Favorite]) -> Result<String> {
 /// depending on the system locale.
 pub fn export_file_name(now: ZonedDateTime) -> String {
     format!("live-hub-favorites-{}.json", now.strftime("%Y%m%d-%H%M"))
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn exporting_cannot_replace_the_active_state_or_managed_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nested = root.join("credentials");
+    std::fs::create_dir(&nested).unwrap();
+    let state = root.join("state.json");
+    std::fs::write(&state, b"keep").unwrap();
+    for path in [
+        state.clone(),
+        nested.join("../state.json"),
+        root.join("STATE.JSON"),
+        nested.join("test.json"),
+        root.join(".store.lock"),
+    ] {
+        assert!(write_favorites_export(root, &path, &[]).is_err());
+    }
+    assert_eq!(std::fs::read(state).unwrap(), b"keep");
+    let backup = root.join("favorites.json");
+    write_favorites_export(root, &backup, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), "[]\n");
 }
