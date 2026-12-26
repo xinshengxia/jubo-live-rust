@@ -2421,6 +2421,156 @@ fn fixed_zones_limits_and_four_second_lifetime_are_enforced() {
 }
 
 #[test]
+fn status_avoids_bottom_fixed_chat_at_each_scale_without_moving_chat() {
+    use egui::epaint::Shape;
+    let ctx = egui::Context::default();
+    let paint = |overlay: &Overlay, canvas: Rect, dpi: f32| {
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            overlay.paint_status(&ctx.layer_painter(egui::LayerId::background()), canvas, dpi);
+        });
+        let hint = hint_text(&overlay.settings);
+        [
+            hint.as_str(),
+            overlay.status.as_str(),
+            overlay.feedback.as_str(),
+        ]
+        .map(|expected| {
+            frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == expected => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .fold(Rect::NOTHING, Rect::union)
+        })
+    };
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    overlay.options.scale_with_window = false;
+    overlay.options.show_shortcut_hint = false;
+    overlay.status = "斗鱼弹幕服务器已连接，等待新消息".into();
+    let bottom = DanmakuMessage {
+        mode: danmaku::DanmakuMode::Bottom,
+        ..chat_message("😀★😀")
+    };
+    for (dpi, safe) in [(1.0, 0), (1.5, 0), (2.0, 0), (1.0, 20), (2.0, 20)] {
+        let canvas = Rect::from_min_size(Pos2::new(13.0, 17.0), Vec2::new(320.0, 480.0) / dpi);
+        overlay.options.behavior.bottom_safe_percent = safe;
+        overlay.update_metrics(canvas, dpi, 0.0);
+        overlay.status_at = Instant::now();
+        let before = paint(&overlay, canvas, dpi)[1];
+        let row = overlay
+            .scheduler
+            .push_measured(bottom.clone(), 90.0 / dpi, 0.0)
+            .unwrap();
+        let after = paint(&overlay, canvas, dpi)[1];
+        assert!(before.is_positive() && after.is_positive());
+        assert_eq!(before.left(), after.left());
+        let fixed = Rect::from_min_size(
+            canvas.min + Vec2::new(row.x(0.0), row.y),
+            Vec2::new(row.width, row.height),
+        );
+        assert_eq!(before.intersect(fixed).is_positive(), safe == 0);
+        assert!(
+            !after.intersect(fixed).is_positive(),
+            "dpi={dpi} safe={safe} hint={after:?} row={fixed:?}"
+        );
+        if safe == 0 {
+            assert!(after.bottom() <= fixed.top() + 0.01);
+            assert!(after.top() < before.top());
+        } else {
+            assert!(after.top() >= fixed.bottom());
+            assert_eq!(after, before);
+        }
+        assert_eq!(overlay.scheduler.active()[0].y, row.y);
+        overlay.scheduler.advance(danmaku::FIXED_LIFETIME_SECS);
+        assert!(overlay.scheduler.active().is_empty());
+        assert_eq!(paint(&overlay, canvas, dpi)[1], before);
+    }
+
+    // Preserve all three lines and their relative positions, including errors.
+    overlay.options.show_shortcut_hint = true;
+    overlay.options.behavior.bottom_safe_percent = 0;
+    overlay.status = "弹幕连接中断，正在重试".into();
+    overlay.feedback = "保存失败".into();
+    overlay.status_at = Instant::now();
+    overlay.feedback_at = Instant::now();
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 480.0));
+    overlay.update_metrics(canvas, 1.0, 0.0);
+    let before = paint(&overlay, canvas, 1.0);
+    for _ in 0..3 {
+        overlay
+            .scheduler
+            .push_measured(bottom.clone(), 120.0, 0.0)
+            .unwrap();
+    }
+    let after = paint(&overlay, canvas, 1.0);
+    let lift = before[0].top() - after[0].top();
+    assert!(lift > 0.0);
+    for (original, moved) in before.into_iter().zip(after) {
+        assert!(moved.is_positive() && (original.top() - moved.top() - lift).abs() < 0.01);
+        assert!(
+            overlay
+                .scheduler
+                .active()
+                .iter()
+                .all(|row| moved.bottom() <= row.y + 0.01)
+        );
+    }
+    overlay.status_at -= Duration::from_secs(6);
+    overlay.feedback_at -= Duration::from_secs(3);
+    let expired = paint(&overlay, canvas, 1.0);
+    assert!(expired[0].is_positive() && !expired[1].is_positive() && !expired[2].is_positive());
+}
+
+#[test]
+fn status_lift_respects_individual_line_widths_gaps_and_tiny_windows() {
+    let mut scheduler = LaneScheduler::new(200.0, 200.0, 20.0, 8.0);
+    let mut row = scheduler
+        .push_measured(
+            DanmakuMessage {
+                mode: danmaku::DanmakuMode::Bottom,
+                ..chat_message("bottom")
+            },
+            80.0,
+            0.0,
+        )
+        .unwrap();
+    row.y = 160.0;
+    row.height = 20.0;
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0));
+    let narrow = Rect::from_min_size(Pos2::new(10.0, 169.0), Vec2::new(20.0, 10.0));
+    let wide = Rect::from_min_size(Pos2::new(10.0, 128.0), Vec2::new(80.0, 17.0));
+    assert_eq!(
+        status_lift(canvas, &[narrow, wide], std::slice::from_ref(&row)),
+        0.0
+    );
+    let line = Rect::from_min_size(narrow.min, Vec2::new(80.0, 10.0));
+    let mut upper = row.clone();
+    upper.y = 105.0;
+    // Leave the line in the first available gap even with unordered rows.
+    assert_eq!(
+        status_lift(canvas, &[line], &[upper.clone(), row.clone()]),
+        19.0
+    );
+    upper.y = 139.0;
+    assert_eq!(status_lift(canvas, &[line], &[upper, row.clone()]), 40.0);
+    row.message.mode = danmaku::DanmakuMode::Scroll;
+    assert_eq!(
+        status_lift(canvas, &[line], std::slice::from_ref(&row)),
+        0.0
+    );
+    row.message.mode = danmaku::DanmakuMode::Bottom;
+    row.viewport_width = 24.0;
+    row.y = 0.0;
+    let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(24.0, 20.0));
+    let error = Rect::from_min_size(Pos2::new(6.0, 4.0), Vec2::new(140.0, 10.0));
+    assert_eq!(status_lift(tiny, &[error], &[row]), 0.0);
+}
+
+#[test]
 fn reserved_areas_become_lane_bands_in_points() {
     let areas = vec![
         PercentRect {

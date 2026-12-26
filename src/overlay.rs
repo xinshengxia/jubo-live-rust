@@ -471,6 +471,43 @@ pub fn hint_text(settings: &DisplaySettings) -> String {
     )
 }
 
+/// Move all visible hints together. Each horizontally overlapping pair forbids
+/// a range of upward shifts. Merge just the ranges touching the original stack.
+fn status_lift(canvas: Rect, lines: &[Rect], active: &[danmaku::FlyingDanmaku]) -> f32 {
+    let blocked = active
+        .iter()
+        .filter(|item| item.message.mode == danmaku::DanmakuMode::Bottom)
+        .flat_map(|item| {
+            let row = Rect::from_min_size(
+                canvas.min + Vec2::new(item.x(item.start), item.y),
+                Vec2::new(item.width, item.height),
+            );
+            lines.iter().filter_map(move |line| {
+                (line.left() < row.right() && line.right() > row.left())
+                    .then_some((line.top() - row.bottom(), line.bottom() - row.top()))
+            })
+        });
+    // No allocation or sorting for ordinary frames, including subtitle-safe areas.
+    if !blocked.clone().any(|(start, end)| start < 0.0 && end > 0.0) {
+        return 0.0;
+    }
+    let mut blocked: Vec<_> = blocked.collect();
+    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut lift = 0.0_f32;
+    for (start, end) in blocked {
+        if start >= lift {
+            break;
+        }
+        lift = lift.max(end);
+    }
+    // In a tiny window, preserve the original notices instead of pushing an
+    // error off the top edge or taking another lane away from the chat.
+    if lines.iter().any(|line| line.top() - lift < canvas.top()) {
+        return 0.0;
+    }
+    lift
+}
+
 pub fn clamp_font_size(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
@@ -4536,57 +4573,54 @@ impl Overlay {
         let margin = (12.0 / dpi).clamp(6.0, 20.0);
         let status_font = FontId::proportional((15.0 / dpi).clamp(10.0, 19.0));
         let hint_font = FontId::proportional((13.0 / dpi).clamp(9.0, 17.0));
-        // The persistent shortcut hint is a Rust-only addition; users can turn
-        // it off in the danmaku/SC settings without losing status feedback.
+        let mut top = rect.bottom() - margin;
+        let mut line = |text, font, color, gap: f32| {
+            let galley = painter.layout_no_wrap(text, font, color);
+            top -= galley.size().y + gap;
+            let position = Pos2::new(rect.left() + margin, top);
+            (position, galley, color)
+        };
         let hint = self.options.show_shortcut_hint.then(|| {
-            painter.layout_no_wrap(
+            line(
                 hint_text(&self.settings),
                 hint_font,
                 Color32::from_white_alpha(150),
+                0.0,
             )
         });
-        let mut top = rect.bottom() - margin;
-        if let Some(hint) = hint {
-            top -= hint.size().y;
-            paint_galley_with_outline(
-                painter,
-                Pos2::new(rect.left() + margin, top),
-                hint,
-                Color32::from_white_alpha(150),
-                1.0,
-            );
-        }
-        if self.status_at.elapsed().as_secs_f32() < STATUS_VISIBLE_SECS && !self.status.is_empty() {
-            let status = painter.layout_no_wrap(
+        let status = (self.status_at.elapsed().as_secs_f32() < STATUS_VISIBLE_SECS
+            && !self.status.is_empty())
+        .then(|| {
+            line(
                 self.status.clone(),
                 status_font.clone(),
                 Color32::from_white_alpha(200),
-            );
-            top -= status.size().y + 3.0;
-            paint_galley_with_outline(
-                painter,
-                Pos2::new(rect.left() + margin, top),
-                status,
-                Color32::from_white_alpha(200),
-                1.0,
-            );
-        }
-        if !self.feedback.is_empty()
-            && self.feedback_at.elapsed().as_secs_f32() < FEEDBACK_VISIBLE_SECS
-        {
-            let feedback = painter.layout_no_wrap(
-                self.feedback.clone(),
-                status_font,
-                Color32::from_rgb(255, 214, 102),
-            );
-            top -= feedback.size().y + 3.0;
-            paint_galley_with_outline(
-                painter,
-                Pos2::new(rect.left() + margin, top),
-                feedback,
-                Color32::from_rgb(255, 214, 102),
-                1.0,
-            );
+                3.0,
+            )
+        });
+        let feedback = (!self.feedback.is_empty()
+            && self.feedback_at.elapsed().as_secs_f32() < FEEDBACK_VISIBLE_SECS)
+            .then(|| {
+                line(
+                    self.feedback.clone(),
+                    status_font,
+                    Color32::from_rgb(255, 214, 102),
+                    3.0,
+                )
+            });
+        let lines = [hint, status, feedback];
+        let lift = if self.settings.danmaku_visible && lines.iter().any(Option::is_some) {
+            let bounds = lines.each_ref().map(|line| {
+                line.as_ref().map_or(Rect::NOTHING, |(pos, galley, _)| {
+                    Rect::from_min_size(*pos, galley.size()).expand(1.0)
+                })
+            });
+            status_lift(rect, &bounds, self.scheduler.active())
+        } else {
+            0.0
+        };
+        for (position, galley, color) in lines.into_iter().flatten() {
+            paint_galley_with_outline(painter, position - Vec2::new(0.0, lift), galley, color, 1.0);
         }
     }
 
