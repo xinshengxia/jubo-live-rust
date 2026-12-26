@@ -82,4 +82,4 @@ B站　·　虎牙　·　斗鱼　·　抖音
 
 [登录与验证](docs/login.md) · [中转与播放](docs/relay-playback.md) · [验证记录](docs/validation.md) · [架构](docs/architecture.md)
 
-使用 Rust Windows GNU 工具链，运行 `scripts/Build.ps1 -Release` 构建，`scripts/Test.ps1` 执行离线测试。
+项目跟随 Rust 最新稳定版。Windows 使用 x64 GNU 工具链。在仓库根目录运行 `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy --component rustfmt` 安装或更新，再用 `scripts/Build.ps1 -Release` 构建、`scripts/Test.ps1` 执行离线测试。
