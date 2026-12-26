@@ -74,6 +74,15 @@ struct BrowserProcess {
     endpoint: Option<Url>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LoginWindowClosed;
+impl std::fmt::Display for LoginWindowClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("本次登录窗口已关闭，原凭据保持不变")
+    }
+}
+impl std::error::Error for LoginWindowClosed {}
+
 impl BrowserProcess {
     fn spawn(
         browser_executable: &Path,
@@ -113,13 +122,12 @@ impl BrowserProcess {
     /// process this object started.
     fn endpoint(&mut self, cancel: CancelCheck<'_>) -> Result<Url> {
         cancel.check()?;
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "本次专属登录窗口已关闭，请取消后重新打开"
-        );
+        if self.child.try_wait()?.is_some() {
+            return Err(LoginWindowClosed.into());
+        }
         let active = self.profile.join("DevToolsActivePort");
         reject_profile_link(&active)?;
-        let metadata = fs::metadata(&active).context("浏览器正在启动，请稍后点击完成登录")?;
+        let metadata = fs::metadata(&active).context("浏览器正在启动，程序会自动继续检测")?;
         ensure!(
             metadata.is_file() && metadata.len() <= 4096,
             "浏览器调试端点文件无效"
@@ -408,6 +416,46 @@ fn same_candidate(before: &[CapturedCookie], after: &[CapturedCookie]) -> bool {
     before == after
 }
 
+// Compare the login identity and its scope separately from rotating page
+// statistics. The caller persists only the snapshot actually verified.
+fn same_verified_login(
+    platform: Platform,
+    before: &[CapturedCookie],
+    after: &[CapturedCookie],
+) -> bool {
+    type Identity<'a> = (&'a str, &'a str, &'a str, &'a str, bool, bool, bool);
+    fn identities(platform: Platform, cookies: &[CapturedCookie]) -> Vec<Identity<'_>> {
+        let mut fields = Vec::new();
+        for c in cookies {
+            let identity = crate::auth::is_login_key(platform, &c.name)
+                || matches!(
+                    (platform, c.name.as_str()),
+                    (
+                        Platform::Douyin,
+                        "sid_tt" | "sid_guard" | "uid_tt" | "uid_tt_ss"
+                    ) | (Platform::Douyu, "acf_uid")
+                );
+            if identity {
+                fields.push((
+                    c.name.as_str(),
+                    c.domain.as_str(),
+                    c.path.as_str(),
+                    c.value.as_str(),
+                    c.host_only,
+                    c.secure,
+                    c.http_only,
+                ));
+            }
+        }
+        fields.sort_unstable();
+        fields
+    }
+    before
+        .iter()
+        .any(|c| crate::auth::is_login_key(platform, &c.name) && !c.value.trim().is_empty())
+        && identities(platform, before) == identities(platform, after)
+}
+
 fn capture_verified(
     process: &mut BrowserProcess,
     platform: Platform,
@@ -418,11 +466,15 @@ fn capture_verified(
     let started = Instant::now();
     let cancel = CancelCheck::Token(cancellation);
     let endpoint = process.endpoint(cancel)?;
-    let (result, browser_health) = scoped_capture(process, platform, &endpoint, cancel, true)?;
-    let cookies = decode_browser_cookies(platform, &result)?;
+    let (result, _) = scoped_capture(process, platform, &endpoint, cancel, false)?;
+    let mut cookies = if result["cookies"].as_array().is_some_and(Vec::is_empty) {
+        Vec::new()
+    } else {
+        decode_browser_cookies(platform, &result)?
+    };
     if !cookies
         .iter()
-        .any(|c| crate::auth::is_login_key(platform, &c.name) && !c.value.is_empty())
+        .any(|c| crate::auth::is_login_key(platform, &c.name) && !c.value.trim().is_empty())
     {
         return Ok(health(
             platform,
@@ -431,11 +483,22 @@ fn capture_verified(
         ));
     }
     let mut checked = verify_captured(platform, &cookies, cancellation, &OfficialTransport)?;
-    if !checked.is_valid()
-        && let Some(status) = browser_health
-        && status.is_valid()
+    // Normal login needs only the official account endpoint. The slower
+    // same-origin check is reserved for inconclusive Douyin replies.
+    if platform == Platform::Douyin
+        && !matches!(checked.state, HealthState::Valid | HealthState::Invalid)
     {
-        checked = status;
+        let endpoint = process.endpoint(cancel)?;
+        let (page, browser_health) = scoped_capture(process, platform, &endpoint, cancel, true)?;
+        if let Some(status) = browser_health
+            && status.is_valid()
+        {
+            let verified = decode_browser_cookies(platform, &page)?;
+            if same_verified_login(platform, &cookies, &verified) {
+                cookies = verified;
+                checked = status;
+            }
+        }
     }
     crate::diag::log(
         "login",
@@ -453,15 +516,19 @@ fn capture_verified(
         let endpoint = process.endpoint(cancel)?;
         let (current, _) = scoped_capture(process, platform, &endpoint, cancel, false)?;
         let current = decode_browser_cookies(platform, &current)?;
-        if !same_candidate(&cookies, &current) {
+        if !same_verified_login(platform, &cookies, &current) {
             return Ok(health(
                 platform,
                 HealthState::Unknown,
-                "登录信息在核验期间发生变化，请重新核验；原凭据保持不变",
+                "登录账号已变更，正在重新检测。原凭据保持不变",
             ));
         }
         cancellation.check()?;
-        vault.import_captured(platform, &current)?;
+        vault.import_captured(platform, &cookies)?;
+        ensure!(
+            matches!(vault.local_login_state(platform)?, LocalLoginState::Ready),
+            "登录保存后无法回读，请检查当前 Windows 用户和凭据目录"
+        );
         crate::diag::log(
             "login",
             crate::diag::Level::Info,
@@ -557,7 +624,7 @@ impl BrowserLogin {
         self.process.profile_directory()
     }
 
-    /// User clicks this only after completing login in the dedicated window.
+    /// Poll only the dedicated window while the user completes login.
     /// An inconclusive/invalid server response does not overwrite old cookies.
     pub fn capture_and_verify(
         &mut self,
@@ -1140,6 +1207,33 @@ mod tests {
         assert!(same_candidate(&first, &first));
         assert!(!same_candidate(&first, &changed));
         assert!(!same_candidate(&first, &[]));
+    }
+
+    #[test]
+    fn rotating_page_metadata_does_not_block_login_or_mask_account_changes() {
+        for (platform, host, key) in [
+            (Platform::Douyin, ".douyin.com", "sessionid_ss"),
+            (Platform::Douyu, ".douyu.com", "dy_auth"),
+            (Platform::Huya, ".huya.com", "udb_biztoken"),
+        ] {
+            let value = serde_json::json!({"cookies":[
+                {"name":key,"value":"fixture-one","domain":host,"path":"/","session":true},
+                {"name":"analytics","value":"first","domain":host,"path":"/","session":true}
+            ]});
+            let first = decode_browser_cookies(platform, &value).unwrap();
+            let mut current = first.clone();
+            current[1].value = "updated".into();
+            current[0].expires_at = Some(now() + 100);
+            assert!(same_verified_login(platform, &first, &current));
+            assert!(!same_candidate(&first, &current));
+            current[0].path = "/changed".into();
+            assert!(!same_verified_login(platform, &first, &current));
+            current[0] = first[0].clone();
+            current[0].value = "fixture-two".into();
+            assert!(!same_verified_login(platform, &first, &current));
+            assert!(!same_verified_login(platform, &first, &[]));
+            assert!(!same_verified_login(platform, &first[1..], &first[1..]));
+        }
     }
 
     #[test]

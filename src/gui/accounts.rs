@@ -21,6 +21,72 @@ pub(super) fn qr_image(payload: &str) -> Result<egui::ColorImage> {
     Ok(image)
 }
 
+// Both the persistent Douyin window and the other dedicated login
+// windows follow the same polling, save, cancellation and close rules.
+fn await_browser_login(
+    cancel: &login::Cancellation,
+    retry: &AtomicBool,
+    send: &impl Fn(LoginUpdate),
+    mut capture: impl FnMut() -> Result<login::LoginHealth>,
+) -> Result<bool> {
+    use login::HealthState;
+    let mut due = Instant::now() + Duration::from_millis(500);
+    let mut previous = String::new();
+    let mut failures = 0u32;
+    let mut checked_account = false;
+    while !cancel.is_cancelled() {
+        if !retry.swap(false, Ordering::AcqRel) && Instant::now() < due {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let result = capture();
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (message, delay) = match result {
+            Ok(status) if status.is_valid() => {
+                send(LoginUpdate::Saved(status));
+                return Ok(true);
+            }
+            Ok(status) => {
+                failures = 0;
+                let delay = match status.state {
+                    // No account yet: the capture reads only the local session.
+                    HealthState::AuxiliaryOnly | HealthState::Missing => {
+                        checked_account = false;
+                        Duration::from_millis(650)
+                    }
+                    HealthState::Invalid | HealthState::Unknown if !checked_account => {
+                        checked_account = true;
+                        Duration::from_secs(2)
+                    }
+                    _ => Duration::from_secs(8),
+                };
+                (
+                    format!("{}。登录验证并保存成功后会自动关闭窗口。", status.reason),
+                    delay,
+                )
+            }
+            Err(e) if e.is::<login::browser::LoginWindowClosed>() => return Ok(false),
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                let delay = if failures <= 3 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(8)
+                };
+                (format!("{e}。程序会自动重试。"), delay)
+            }
+        };
+        if previous != message {
+            previous.clone_from(&message);
+            send(LoginUpdate::Progress(message));
+        }
+        due = Instant::now() + delay;
+    }
+    Ok(false)
+}
+
 impl Launcher {
     pub(super) fn start_login(&mut self, context: &egui::Context, kind: u8) {
         if self.login_busy {
@@ -124,35 +190,17 @@ impl Launcher {
                     let outcome = (|| -> Result<String> {
                         window.open_root_page(&cancel_check)?;
                         send(LoginUpdate::Progress(
-                            "已打开本程序的抖音专属验证窗口（不会读取日常浏览器资料）；完成滑块及账号登录后会自动核验并保存，也可点击“我已登录，检查并保存”重试。".into(),
+                            "请在抖音专属窗口完成登录。验证并加密保存成功后，窗口会自动关闭。"
+                                .into(),
                         ));
-                        let mut next_check = Instant::now() + Duration::from_secs(3);
-                        while !cancel.is_cancelled() {
-                            if capture.swap(false, Ordering::AcqRel) || Instant::now() >= next_check
-                            {
-                                next_check = Instant::now() + Duration::from_secs(8);
-                                send(LoginUpdate::Progress("正在连接专属窗口 → 读取抖音会话 → 向平台核验；有效后才加密保存…".into()));
-                                match window.capture_login(&vault, &cancel) {
-                                    Ok(status) if status.is_valid() => {
-                                        send(LoginUpdate::Saved(status));
-                                        saved = true;
-                                        send(LoginUpdate::Progress(
-                                            "抖音网页验证已通过，Cookie 已加密保存。".into(),
-                                        ));
-                                        return Ok("抖音网页验证已通过，Cookie 已加密保存；请重新播放当前房间。".into());
-                                    }
-                                    Ok(status) => send(LoginUpdate::Progress(format!(
-                                        "已连接专属窗口，尚未保存：{}。网页验证与账号登录不同，请完成登录后重试核验；原凭据保持不变。",
-                                        status.reason
-                                    ))),
-                                    Err(error) => send(LoginUpdate::Progress(format!(
-                                        "暂未保存：{error}。完成正常验证后可重试。"
-                                    ))),
-                                }
-                            }
-                            thread::sleep(Duration::from_millis(200));
+                        saved = await_browser_login(&cancel, &capture, &send, || {
+                            window.capture_login(&vault, &cancel)
+                        })?;
+                        if saved {
+                            Ok("抖音登录已验证并保存，可直接播放。".into())
+                        } else {
+                            Err(login::browser::LoginWindowClosed.into())
                         }
-                        Ok("已取消抖音网页验证，原有凭据保持不变。".into())
                     })();
                     window.close_now();
                     permit.finish(saved, crate::douyin_guard::now_ms());
@@ -236,38 +284,18 @@ impl Launcher {
                     }
                     return Ok(format!("抖音网页搜索返回 {count} 个账号候选。"));
                 }
-                send(LoginUpdate::Progress("已打开本程序的独立登录窗口（Edge 隐私模式/Chrome 全新临时资料，不会登录或同步你的 Microsoft/Google 账号）。完成登录后会自动检测并保存，也可点击“我已登录，检查并保存”重试。".into()));
-                let result = (|| -> Result<String> {
-                    let mut next_check = Instant::now() + Duration::from_secs(3);
-                    while !cancel.is_cancelled() {
-                        if capture.swap(false, Ordering::AcqRel) || Instant::now() >= next_check {
-                            next_check = Instant::now() + Duration::from_secs(8);
-                            send(LoginUpdate::Progress(
-                                "正在连接专属窗口 → 读取本平台会话 → 平台核验 → 加密保存…".into(),
-                            ));
-                            match session.capture_and_verify(&vault, &cancel) {
-                                Ok(status) => {
-                                    let valid = status.is_valid();
-                                    let reason = status.reason.clone();
-                                    if valid {
-                                        send(LoginUpdate::Saved(status));
-                                        return Ok("网页登录已验证，凭据已加密保存。".into());
-                                    }
-                                    send(LoginUpdate::Progress(format!(
-                                        "尚未确认登录：{reason}。可在浏览器完成后再检查。"
-                                    )));
-                                }
-                                Err(error) => send(LoginUpdate::Progress(format!(
-                                    "暂未保存：{error}。完成正常登录后可重试。"
-                                ))),
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(200));
-                    }
-                    Ok("已取消网页登录，原有凭据保持不变。".into())
-                })();
+                send(LoginUpdate::Progress(
+                    "请在独立窗口完成登录。验证并加密保存成功后，窗口会自动关闭。".into(),
+                ));
+                let result = await_browser_login(&cancel, &capture, &send, || {
+                    session.capture_and_verify(&vault, &cancel)
+                });
                 let _ = session.close();
-                result
+                if result? {
+                    Ok("网页登录已验证并保存。".into())
+                } else {
+                    Ok("已关闭网页登录，原凭据保持不变。".into())
+                }
             })();
             match result {
                 Ok(message) => send(LoginUpdate::Done {
@@ -472,7 +500,9 @@ impl Launcher {
             if self.login_busy {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    if ui.button("我已登录，检查并保存").clicked() {
+                    if self.login_active != Some(Platform::Bili)
+                        && ui.button("立即重新检测").clicked()
+                    {
                         self.login_capture.store(true, Ordering::Release);
                     }
                     if ui.button("取消本次登录").clicked() {
@@ -553,6 +583,134 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_login_detects_change_and_returns_without_any_click() {
+        use login::HealthState;
+        use std::cell::Cell;
+        let cancel = login::Cancellation::new();
+        let retry = AtomicBool::new(false);
+        let saved = Cell::new(0);
+        let progress = Cell::new(0);
+        let mut rounds = 0;
+        let sent = |event| match event {
+            LoginUpdate::Saved(_) => saved.set(saved.get() + 1),
+            LoginUpdate::Progress(_) => progress.set(progress.get() + 1),
+            _ => panic!("unexpected update"),
+        };
+        let done = await_browser_login(&cancel, &retry, &sent, || {
+            rounds += 1;
+            assert!(rounds <= 3);
+            Ok(login::LoginHealth {
+                platform: Platform::Douyin,
+                state: if rounds == 3 {
+                    HealthState::Valid
+                } else {
+                    HealthState::AuxiliaryOnly
+                },
+                reason: "fixture".into(),
+                checked_at: 1,
+                verified_at: 1,
+            })
+        })
+        .unwrap();
+        assert!(done);
+        assert_eq!((rounds, saved.get(), progress.get()), (3, 1, 1));
+        assert!(!retry.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closed_login_and_late_cancel_never_report_success() {
+        let cancel = login::Cancellation::new();
+        let retry = AtomicBool::new(true);
+        let sent = |_| panic!("no completion expected");
+        assert!(
+            !await_browser_login(&cancel, &retry, &sent, || {
+                Err(login::browser::LoginWindowClosed.into())
+            })
+            .unwrap()
+        );
+        retry.store(true, Ordering::Release);
+        assert!(
+            !await_browser_login(&cancel, &retry, &sent, || {
+                cancel.cancel();
+                Ok(login::LoginHealth {
+                    platform: Platform::Huya,
+                    state: login::HealthState::Valid,
+                    reason: "fixture".into(),
+                    checked_at: 1,
+                    verified_at: 1,
+                })
+            })
+            .unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit opt-in: starts the dedicated login window and contacts Douyin"]
+    fn dedicated_window_closes_after_verified_login() {
+        let Some(path) = std::env::var_os("LIVE_HUB_ACCEPT_LOGIN_FIXTURE") else {
+            return;
+        };
+        // Only opt into an isolated fixture, never the normal application directory.
+        let root = PathBuf::from(path).canonicalize().unwrap();
+        assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(root.ends_with("login-fixture"));
+        assert!(!root.join("credentials").exists() && !root.join("state.json").exists());
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(root.clone()).unwrap());
+        app.show_page(Page::Accounts);
+        app.platform = Platform::Douyin;
+        app.start_login(&ctx, 3);
+        assert!(app.login_busy);
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut previous = "";
+        while app.login_busy && Instant::now() < deadline {
+            app.poll_events();
+            // Keep diagnostics free from URLs, browser data and account identifiers.
+            let message = &app.login_message;
+            let phase = if message.contains("辅助 Cookie") {
+                "waiting-for-account"
+            } else if message.contains("窗口完成登录") {
+                "opened"
+            } else if message.contains("端口") || message.contains("端点") {
+                "connecting"
+            } else if message.contains("网络") || message.contains("超时") {
+                "network"
+            } else if message.contains("发生变化") || message.contains("已变更") {
+                "changed"
+            } else if message.contains("拒绝") || message.contains("限制") {
+                "restricted"
+            } else if message.contains("已验证") {
+                "valid"
+            } else if message.contains("未登录") || message.contains("尚未取得") {
+                "missing"
+            } else {
+                "pending"
+            };
+            if phase != previous {
+                previous = phase;
+                let _ = std::fs::write(root.join("login-phase.txt"), phase);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if app.login_busy {
+            app.cancel_login();
+            panic!("the dedicated login window did not complete automatically");
+        }
+        assert!(
+            app.login_health
+                .get(&Platform::Douyin)
+                .is_some_and(login::LoginHealth::is_valid)
+        );
+        assert!(!app.login_capture.load(Ordering::Acquire));
+        let saved = CookieVault::open(root.join("credentials")).unwrap();
+        assert!(matches!(
+            saved.local_login_state(Platform::Douyin),
+            Ok(crate::auth::LocalLoginState::Ready)
+        ));
+    }
+
     #[test]
     fn qr_has_quiet_border_and_bounded_size() {
         let image = qr_image("https://passport.example.test/synthetic").unwrap();

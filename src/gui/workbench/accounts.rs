@@ -344,15 +344,8 @@ impl Launcher {
                     pos2(panel.right() - 16.0 - 220.0, panel.top() + 16.0),
                     vec2(220.0, 34.0),
                 );
-                if button(
-                    ui,
-                    capture,
-                    "我已登录，检查并保存",
-                    Btn::Primary,
-                    &pal,
-                    true,
-                )
-                .clicked()
+                if self.login_active != Some(Platform::Bili)
+                    && button(ui, capture, "立即重新检测", Btn::Secondary, &pal, true).clicked()
                 {
                     self.login_capture.store(true, Ordering::Release);
                 }

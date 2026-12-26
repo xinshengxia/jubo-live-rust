@@ -569,7 +569,16 @@ pub fn evaluate_health(platform: Platform, reply: &LoginReply) -> LoginHealth {
             code(&root, "error", 16),
         ),
         Platform::Douyin => (
-            code(&root, "status_code", 0) && number(&root["user"]["uid"]).is_some(),
+            code(&root, "status_code", 0) && {
+                let user = if root["user"].is_object() {
+                    &root["user"]
+                } else {
+                    &root["data"]["user"]
+                };
+                number(&user["uid"])
+                    .or_else(|| number(&user["uid_str"]))
+                    .is_some()
+            },
             code(&root, "status_code", 8)
                 && matches!(
                     root["status_msg"].as_str(),
