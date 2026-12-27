@@ -2221,27 +2221,50 @@ pub fn resolve_with_hints(
     settings: &Settings,
     cookie: Option<&str>,
 ) -> Result<(ResolvedStream, StreamHints)> {
+    resolve_with_routes(target, settings, cookie, &[])
+}
+
+pub(crate) fn resolve_relay_bili(
+    target: &Target,
+    settings: &Settings,
+    vault: &CookieVault,
+    deferred: &[String],
+) -> Result<ResolvedStream> {
+    ensure!(target.platform == Platform::Bili, "仅支持 B 站中转线路");
+    with_authenticated_session(target.platform, vault, || {
+        resolve_with_routes(target, settings, None, deferred).map(|(stream, _)| stream)
+    })
+}
+
+fn resolve_with_routes(
+    target: &Target,
+    settings: &Settings,
+    cookie: Option<&str>,
+    deferred: &[String],
+) -> Result<(ResolvedStream, StreamHints)> {
     checked_cookie(cookie)?;
     // Revalidate even when a Target was manually constructed instead of parsed.
     Target::parse(&format!("{}:{}", target.platform, target.room))?;
     match target.platform {
-        Platform::Bili => match resolve_bili(target, cookie, settings.playback.relay_bili) {
-            Ok(result) => Ok(result),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<AdapterError>(),
-                    Some(
-                        AdapterError::Transport
-                            | AdapterError::InvalidResponse(_)
-                            | AdapterError::ReplayUnavailable
-                    )
-                ) && settings.yt_dlp.is_some() =>
-            {
-                resolve_ytdlp(target, settings, cookie)
-                    .map(|stream| (stream, StreamHints::default()))
+        Platform::Bili => {
+            match resolve_bili(target, cookie, settings.playback.relay_bili, deferred) {
+                Ok(result) => Ok(result),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<AdapterError>(),
+                        Some(
+                            AdapterError::Transport
+                                | AdapterError::InvalidResponse(_)
+                                | AdapterError::ReplayUnavailable
+                        )
+                    ) && settings.yt_dlp.is_some() =>
+                {
+                    resolve_ytdlp(target, settings, cookie)
+                        .map(|stream| (stream, StreamHints::default()))
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         Platform::Huya => resolve_huya(target),
         Platform::Douyu => resolve_douyu(target),
         Platform::Douyin => resolve_douyin(target, cookie),

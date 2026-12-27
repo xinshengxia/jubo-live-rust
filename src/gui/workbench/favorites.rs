@@ -9,12 +9,12 @@ use super::*;
 use crate::core::{BufferMode, Player, Quality, ScMode, Settings};
 use crate::sessions::SessionPhase;
 
-const CARD_HEIGHT: f32 = 160.0;
-const CARD_COVER: f32 = 64.0;
+const CARD_HEIGHT: f32 = 142.0;
+const CARD_COVER: f32 = 58.0;
 const CARD_INSET: f32 = 2.0;
-const CARD_GAP: f32 = 12.0;
+const CARD_GAP: f32 = 10.0;
 const CARD_RADIUS: f32 = 11.0;
-const CARD_INNER: f32 = 12.0;
+const CARD_INNER: f32 = 10.0;
 const HOME_SIDE_WIDTH: f32 = 992.0;
 const HOME_STACK_HEIGHT: f32 = 190.0;
 
@@ -56,20 +56,28 @@ impl Launcher {
         settings
     }
 
-    fn launch_with(&mut self, player: Player, context: &egui::Context) {
+    fn launch_with(&mut self, player: Option<Player>, context: &egui::Context) {
         if self.start_favorite_share(context) {
             return;
         }
         match self.current_target() {
-            Ok(target) => {
-                let settings = self.launch_settings();
-                self.start_playback_with(target, player, settings, context);
-            }
+            Ok(target) => self.start_room(target, Player::Mpv, player, context),
             Err(error) => {
                 let message =
                     room_input_hint(&self.room_input, self.platform, &format!("{error:#}"));
                 self.set_status(message, true);
             }
+        }
+    }
+
+    fn fill_favorite(&mut self, entry: &Favorite) {
+        let original = self.platform;
+        self.fill_room(&entry.name, &entry.target);
+        if self.favorite_view.all_platforms && original != entry.target.platform {
+            // In the aggregate grid keep the user's default for the next bare
+            // number. The platform prefix binds the currently selected room.
+            self.platform = original;
+            self.room_input = entry.target.to_string();
         }
     }
 
@@ -258,12 +266,14 @@ impl Launcher {
         let mut y = 8.0;
         // ---- launch card -------------------------------------------------
         let tab_gap = 6.0;
-        let tab_width = 72.0_f32.min(((inner - 120.0) / 4.0).max(46.0));
+        let tab_width = 72.0_f32.min(((inner - 216.0) / 4.0).max(42.0));
         let launch_origin = host.min;
         // The card is taller than the first rows, so its background is painted
         // first: the launch card height is deterministic (copied from the C#
         // LayoutWorkbenchFavorites maths) and every child paints on top.
-        let launch_height = launch_card_height(inner, compact_guess(inner));
+        let compact_options = height < 470.0;
+        let folded = compact_options && !self.favorite_view.expand_short_options;
+        let launch_height = launch_card_height(inner, compact_guess(inner), folded);
         let launch_card = Rect::from_min_size(launch_origin, vec2(width, launch_height));
         rounded(ui.painter(), launch_card, 10.0, pal.card);
         rounded_stroke(
@@ -291,6 +301,7 @@ impl Launcher {
             )
             .clicked()
             {
+                self.favorite_view.all_platforms = false;
                 if self.platform != platform {
                     self.favorite_selected = None;
                     self.platform = platform;
@@ -302,6 +313,33 @@ impl Launcher {
             launch_origin + vec2(width - pad - 88.0, y),
             vec2(88.0, 30.0),
         );
+        let room_rect = Rect::from_min_size(help_rect.min - vec2(98.0, 0.0), vec2(92.0, 30.0));
+        let input_target = self.current_target().ok();
+        if button(
+            ui,
+            room_rect,
+            "房间设置",
+            Btn::Secondary,
+            pal,
+            input_target.is_some(),
+        )
+        .on_hover_text("输入有效房间号或先选中收藏，可在此设置默认播放器和画质。")
+        .clicked()
+            && let Some(target) = input_target
+        {
+            let entry = self
+                .snapshot
+                .favorites
+                .iter()
+                .find(|entry| crate::core::same_room(&entry.target, &target))
+                .cloned()
+                .unwrap_or_else(|| Favorite {
+                    name: "未收藏".into(),
+                    target,
+                });
+            self.open_room_settings(entry);
+            context.request_repaint();
+        }
         // The footer status line is easy to miss from the launch card, so a
         // click opens the full help dialog instead of only writing one line.
         if link(ui, help_rect, "格式说明", pal)
@@ -365,117 +403,140 @@ impl Launcher {
                 self.platform = platform;
             }
         }
-        let labels = ["画质：", "mpv 缓冲：", "弹幕：", "SC：", "画质增强"];
-        let scopes = ["本次", "本次", "本次", "保存 / 实时", "保存 / mpv"];
-        let columns = if inner >= 680.0 {
-            5
-        } else if inner >= 420.0 {
-            3
-        } else {
-            2
-        };
-        let column_gap = 10.0;
-        let cell = (inner - column_gap * (columns as f32 - 1.0)) / columns as f32;
-        let label_height = 14.0;
-        let combo_height = 27.0;
-        let mut combos: Vec<(Rect, Rect, Rect)> = Vec::new();
-        for index in 0..5 {
-            let row = index / columns;
-            let column = index % columns;
-            let left = pad + column as f32 * (cell + column_gap);
-            let top = y + row as f32 * (label_height + 3.0 + combo_height + 8.0);
-            let scope_font = font(10.0);
-            let scope_width =
-                (cell / 2.0).min(measure(ui.painter(), scopes[index], &scope_font) + 4.0);
-            let scope_rect = Rect::from_min_size(
-                launch_origin + vec2(left + cell - scope_width, top),
-                vec2(scope_width, label_height),
-            );
-            let label_rect = Rect::from_min_size(
-                launch_origin + vec2(left, top),
-                vec2((cell - scope_width - 4.0).max(40.0), label_height),
-            );
-            field_label(ui, label_rect, labels[index], None, pal);
-            text_in(
-                ui.painter(),
-                scope_rect,
-                scopes[index],
-                scope_font,
-                pal.text_secondary,
-                Align2::RIGHT_CENTER,
-            );
-            let combo_rect = Rect::from_min_size(
-                launch_origin + vec2(left, top + label_height + 3.0),
-                vec2(cell, combo_height),
-            );
-            combos.push((label_rect, combo_rect, scope_rect));
+        if !folded {
+            let labels = ["画质：", "mpv 缓冲：", "弹幕：", "SC：", "画质增强"];
+            let scopes = ["本次", "本次", "本次", "保存 / 实时", "保存 / mpv"];
+            let columns = if inner >= 680.0 {
+                5
+            } else if inner >= 420.0 {
+                3
+            } else {
+                2
+            };
+            let column_gap = 10.0;
+            let cell = (inner - column_gap * (columns as f32 - 1.0)) / columns as f32;
+            let label_height = 14.0;
+            let combo_height = 27.0;
+            let mut combos: Vec<(Rect, Rect, Rect)> = Vec::new();
+            for index in 0..5 {
+                let row = index / columns;
+                let column = index % columns;
+                let left = pad + column as f32 * (cell + column_gap);
+                let top = y + row as f32 * (label_height + 3.0 + combo_height + 8.0);
+                let scope_font = font(10.0);
+                let scope_width =
+                    (cell / 2.0).min(measure(ui.painter(), scopes[index], &scope_font) + 4.0);
+                let scope_rect = Rect::from_min_size(
+                    launch_origin + vec2(left + cell - scope_width, top),
+                    vec2(scope_width, label_height),
+                );
+                let label_rect = Rect::from_min_size(
+                    launch_origin + vec2(left, top),
+                    vec2((cell - scope_width - 4.0).max(40.0), label_height),
+                );
+                field_label(ui, label_rect, labels[index], None, pal);
+                text_in(
+                    ui.painter(),
+                    scope_rect,
+                    scopes[index],
+                    scope_font,
+                    pal.text_secondary,
+                    Align2::RIGHT_CENTER,
+                );
+                let combo_rect = Rect::from_min_size(
+                    launch_origin + vec2(left, top + label_height + 3.0),
+                    vec2(cell, combo_height),
+                );
+                combos.push((label_rect, combo_rect, scope_rect));
+            }
+            let rows = 5_usize.div_ceil(columns);
+            y +=
+                rows as f32 * (label_height + 3.0 + combo_height) + (rows as f32 - 1.0) * 8.0 + 6.0;
+            // Quality / buffer / danmaku / SC / enhancement dropdowns.
+            let mut quality = match self.quality {
+                Quality::Best => 0,
+                Quality::High => 1,
+                Quality::Low => 2,
+            };
+            if dropdown(
+                ui,
+                combos[0].1,
+                "launch-quality",
+                &mut quality,
+                &QUALITY_ITEMS,
+                pal,
+            )
+            .changed()
+            {
+                self.quality = [Quality::Best, Quality::High, Quality::Low][quality];
+                self.favorite_view.explicit_quality = Some(self.quality);
+            }
+            let mut buffer = self.launch_buffer_mode().index();
+            if dropdown(
+                ui,
+                combos[1].1,
+                "launch-buffer",
+                &mut buffer,
+                &BufferMode::ALL.map(BufferMode::label),
+                pal,
+            )
+            .on_hover_text(BufferMode::HELP)
+            .changed()
+            {
+                self.launch_buffer = Some(BufferMode::ALL[buffer]);
+            }
+            let mut danmaku = self.launch_danmaku.min(2) as usize;
+            if dropdown(
+                ui,
+                combos[2].1,
+                "launch-danmaku",
+                &mut danmaku,
+                &DANMAKU_ITEMS,
+                pal,
+            )
+            .changed()
+            {
+                self.launch_danmaku = danmaku.min(2) as u8;
+            }
+            let sc_items = SC_ITEMS;
+            let mut sc = match self.overlay_draft.sc_mode {
+                ScMode::Full => 0,
+                ScMode::Compact => 1,
+                ScMode::Badge => 2,
+                ScMode::Off => 3,
+            };
+            if dropdown(ui, combos[3].1, "launch-sc", &mut sc, &sc_items, pal).changed() {
+                let mode = [ScMode::Full, ScMode::Compact, ScMode::Badge, ScMode::Off][sc];
+                self.change_quick_sc(mode);
+            }
+            self.enhancement_dropdown(ui, combos[4].1, "launch-enhance", pal);
         }
-        let rows = 5_usize.div_ceil(columns);
-        y += rows as f32 * (label_height + 3.0 + combo_height) + (rows as f32 - 1.0) * 8.0 + 6.0;
-        let rows_height = y;
-        let _ = rows_height;
-        // Quality / buffer / danmaku / SC / enhancement dropdowns.
-        let mut quality = match self.quality {
-            Quality::Best => 0,
-            Quality::High => 1,
-            Quality::Low => 2,
-        };
-        if dropdown(
-            ui,
-            combos[0].1,
-            "launch-quality",
-            &mut quality,
-            &QUALITY_ITEMS,
-            pal,
-        )
-        .changed()
-        {
-            self.quality = [Quality::Best, Quality::High, Quality::Low][quality];
-        }
-        let mut buffer = self.launch_buffer_mode().index();
-        if dropdown(
-            ui,
-            combos[1].1,
-            "launch-buffer",
-            &mut buffer,
-            &BufferMode::ALL.map(BufferMode::label),
-            pal,
-        )
-        .on_hover_text(BufferMode::HELP)
-        .changed()
-        {
-            self.launch_buffer = Some(BufferMode::ALL[buffer]);
-        }
-        let mut danmaku = self.launch_danmaku.min(2) as usize;
-        if dropdown(
-            ui,
-            combos[2].1,
-            "launch-danmaku",
-            &mut danmaku,
-            &DANMAKU_ITEMS,
-            pal,
-        )
-        .changed()
-        {
-            self.launch_danmaku = danmaku.min(2) as u8;
-        }
-        let sc_items = SC_ITEMS;
-        let mut sc = match self.overlay_draft.sc_mode {
-            ScMode::Full => 0,
-            ScMode::Compact => 1,
-            ScMode::Badge => 2,
-            ScMode::Off => 3,
-        };
-        if dropdown(ui, combos[3].1, "launch-sc", &mut sc, &sc_items, pal).changed() {
-            let mode = [ScMode::Full, ScMode::Compact, ScMode::Badge, ScMode::Off][sc];
-            self.change_quick_sc(mode);
-        }
-        self.enhancement_dropdown(ui, combos[4].1, "launch-enhance", pal);
         let note_height = 24.0_f32.max(18.0);
-        let hint_rect = Rect::from_min_size(
+        let mut hint_rect = Rect::from_min_size(
             launch_origin + vec2(pad, y),
             vec2((inner - 140.0).max(100.0), note_height),
         );
+        if compact_options {
+            let toggle = Rect::from_min_size(hint_rect.min, vec2(114.0, note_height));
+            if button(
+                ui,
+                toggle,
+                if folded {
+                    "展开播放选项"
+                } else {
+                    "收起播放选项"
+                },
+                Btn::Secondary,
+                pal,
+                true,
+            )
+            .clicked()
+            {
+                self.favorite_view.expand_short_options = folded;
+                context.request_repaint();
+            }
+            hint_rect.min.x += 122.0;
+        }
         if self.snapshot.settings.mpv.is_none() && self.snapshot.settings.potplayer.is_none() {
             let browse = Rect::from_min_size(hint_rect.min, vec2(118.0, note_height));
             let detect = browse.translate(vec2(126.0, 0.0));
@@ -495,15 +556,24 @@ impl Launcher {
                 }
             }
         } else {
+            let room = self
+                .current_target()
+                .ok()
+                .and_then(|t| self.snapshot.room_profiles.get(&t))
+                .filter(|p| p.playback != Default::default());
             hint(
                 ui,
                 hint_rect,
-                if self.launch_buffer == Some(BufferMode::FollowLive) {
-                    "跟紧直播仅本次运行有效，mpv 中转会跳过旧画面或短暂轻微加速。"
+                if room.is_some() {
+                    "房间偏好优先，可在房间设置中调整。"
+                } else if compact_options {
+                    "画质、缓冲、弹幕和增强"
+                } else if self.launch_buffer == Some(BufferMode::FollowLive) {
+                    "跟紧直播时，mpv 中转可跳过旧画面或短暂加速。"
                 } else if self.launch_economical {
-                    "mpv 多开省资源仅本次运行有效，原画质偏好已保留。"
+                    "mpv 多开省资源仅本次运行有效。"
                 } else {
-                    "画质、缓冲、弹幕用于本次播放；SC 与画质增强保存为偏好。"
+                    "画质、缓冲、弹幕用于本次播放。SC 和增强会保存。"
                 },
                 pal,
             );
@@ -518,11 +588,19 @@ impl Launcher {
         let launch_bottom = y + note_height + 8.0;
         debug_assert!((launch_bottom - launch_height).abs() < 0.5);
         // Launch buttons (painted after the card so they stay visible).
+        let enter_pot = self.current_target().ok().is_some_and(|target| {
+            self.snapshot
+                .room_profiles
+                .get(&target)
+                .is_some_and(|p| p.playback.player == Some(Player::PotPlayer))
+        });
         if button(
             ui,
             mpv_rect,
             if self.is_favorite_share() {
                 "解析分享（回车）"
+            } else if enter_pot || self.current_target().is_err() {
+                "用 mpv 打开"
             } else {
                 "用 mpv 打开（回车）"
             },
@@ -532,19 +610,23 @@ impl Launcher {
         )
         .clicked()
         {
-            self.launch_with(Player::Mpv, context);
+            self.launch_with(Some(Player::Mpv), context);
         }
         if button(
             ui,
             pot_rect,
-            "用 PotPlayer 打开",
+            if enter_pot {
+                "PotPlayer（回车）"
+            } else {
+                "用 PotPlayer 打开"
+            },
             Btn::Secondary,
             pal,
             self.storage_pending == 0,
         )
         .clicked()
         {
-            self.launch_with(Player::PotPlayer, context);
+            self.launch_with(Some(Player::PotPlayer), context);
         }
         if button(
             ui,
@@ -560,27 +642,12 @@ impl Launcher {
         }
         // ---- favourites section header ----------------------------------
         y = launch_bottom + 12.0;
-        let mut platform_favorites: Vec<usize> = self
-            .snapshot
-            .favorites
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.target.platform == self.platform)
-            .map(|(index, _)| index)
-            .collect();
-        // Legacy FavoriteRank: 正在直播 → 重播 → 未开播 → 状态未知；同档按名称稳定排序。
-        // Badge results repaint the page, so this order updates as checks return.
-        platform_favorites.sort_by_cached_key(|&index| {
-            let entry = &self.snapshot.favorites[index];
-            let rank = if self.badges.is_empty() {
-                3
-            } else {
-                self.badges
-                    .get(&crate::gui::badges::room_key(&entry.target))
-                    .map_or(3, |badge| badge.favorite_rank())
-            };
-            (rank, entry.name.as_str())
-        });
+        self.favorite_filters(
+            ui,
+            Rect::from_min_size(host.min + vec2(0.0, y + 36.0), vec2(width, 30.0)),
+            pal,
+        );
+        let platform_favorites = self.filtered_favorite_indices();
         // Four toolbar buttons need a compact row on the narrow window, so the
         // action row geometry is computed before the heading is drawn.
         let tight = width < 760.0;
@@ -588,13 +655,22 @@ impl Launcher {
         let action_gap = 6.0;
         let action_span = action_width * 4.0 + action_gap * 3.0;
         let first_action = width - action_span;
+        let heading = if self.favorite_view.all_platforms {
+            if tight {
+                format!("全部 · {} 个收藏", platform_favorites.len())
+            } else {
+                format!("全部平台 · {} 个收藏", platform_favorites.len())
+            }
+        } else {
+            favorites_heading(self.platform, platform_favorites.len(), tight)
+        };
         section_header(
             ui,
             Rect::from_min_size(
                 host.min + vec2(0.0, y),
                 vec2((first_action - 10.0).max(80.0), 30.0),
             ),
-            &favorites_heading(self.platform, platform_favorites.len(), tight),
+            &heading,
             pal,
         );
         // Import / export sit next to the favourite actions like the original
@@ -654,9 +730,7 @@ impl Launcher {
         );
         let delete_enabled = self
             .favorite_selected
-            .and_then(|index| self.snapshot.favorites.get(index))
-            .filter(|entry| entry.target.platform == self.platform)
-            .is_some();
+            .is_some_and(|index| platform_favorites.contains(&index));
         if button(
             ui,
             del_rect,
@@ -671,7 +745,7 @@ impl Launcher {
         {
             self.favorite_delete_confirm = Some(entry);
         }
-        y += 30.0 + 6.0;
+        y += 2.0 * (30.0 + 6.0);
         // ---- grid + home column -----------------------------------------
         let wide_tail = width >= HOME_SIDE_WIDTH;
         let home_width = if wide_tail {
@@ -685,7 +759,6 @@ impl Launcher {
             width
         };
         let hint_line = 18.0;
-        let two_rows = CARD_INSET * 2.0 + CARD_HEIGHT * 2.0 + CARD_GAP;
         let mut browser_height = CARD_INSET * 2.0 + CARD_HEIGHT;
         let available = height - y - 4.0 - hint_line - 4.0;
         if short {
@@ -694,8 +767,8 @@ impl Launcher {
             // Keep the stacked recent list reachable when the window is tall
             // enough for cards but too narrow for a second column.
             browser_height = browser_height.max(available - HOME_STACK_HEIGHT - 6.0);
-        } else if available >= two_rows {
-            browser_height = available;
+        } else {
+            browser_height = browser_height.max(available);
         }
         let browser_rect =
             Rect::from_min_size(host.min + vec2(0.0, y), vec2(browser_width, browser_height));
@@ -713,7 +786,15 @@ impl Launcher {
         hint(
             ui,
             favorites_hint,
-            "选择卡片回填房间；双击或回车用 mpv，Shift+回车用 PotPlayer。",
+            if self.snapshot.room_profiles.broken {
+                "房间设置文件无法读取，暂用首页选项。请点卡片「设置」重试。"
+            } else if self.snapshot.favorites.len() > badges::BADGE_MAX_TRACKED {
+                "收藏较多，优先刷新可见房间和开播提醒。搜索可缩小范围。"
+            } else if browser_width < 610.0 {
+                "双击按房间偏好打开。右键或点设置可编辑。"
+            } else {
+                "双击按房间偏好打开，Shift+回车用 PotPlayer。右键或点设置可编辑。"
+            },
             pal,
         );
         let home_top = if wide_tail {
@@ -734,8 +815,7 @@ impl Launcher {
         );
         self.home_band(ui, home_rect, context, pal);
         // ---- keyboard shortcuts -----------------------------------------
-        // The original form uses an AcceptButton: Enter starts mpv and
-        // Shift+Enter starts PotPlayer even while the room input has focus.
+        // Use the saved player on Enter. Shift+Enter explicitly chooses PotPlayer.
         if ui.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.favorite_shortcuts_blocked(context)
         {
@@ -744,12 +824,12 @@ impl Launcher {
         if let Some(shift) = ui.input(fresh_enter_shift)
             && !self.favorite_shortcuts_blocked(context)
             && (input_response.has_focus() || !context.egui_wants_keyboard_input())
+            && (input_response.has_focus()
+                || self
+                    .favorite_selected
+                    .is_none_or(|i| platform_favorites.contains(&i)))
         {
-            if shift {
-                self.launch_with(Player::PotPlayer, context);
-            } else {
-                self.launch_with(Player::Mpv, context);
-            }
+            self.launch_with(shift.then_some(Player::PotPlayer), context);
         }
         home_rect.bottom().max(favorites_hint.bottom())
     }
@@ -759,6 +839,8 @@ impl Launcher {
             || egui::Popup::is_any_open(context)
             || self.favorite_delete_confirm.is_some()
             || self.favorite_editor.is_some()
+            || self.favorite_view.editing()
+            || self.favorite_view.filter_focused
             || self.format_help_open
             || self.favorite_share.is_some()
             || self.player_setup_for_room.is_some()
@@ -794,7 +876,7 @@ impl Launcher {
         }
         let position = current?;
         let entry = self.snapshot.favorites[favorites[position]].clone();
-        self.fill_room(&entry.name, &entry.target);
+        self.fill_favorite(&entry);
         Some(position)
     }
 
@@ -811,7 +893,15 @@ impl Launcher {
         let painter = ui.painter();
         rounded(painter, rect, 0.0, pal.surface);
         let mut area = child(ui, rect);
-        let mut action: Option<(usize, bool)> = None; // (index, shift)
+        let mut action: Option<(usize, Option<Player>)> = None;
+        let mut configure = None;
+        let watching: BTreeSet<String> = self
+            .sessions
+            .snapshots()
+            .into_iter()
+            .filter(|session| session.phase == SessionPhase::Playing)
+            .map(|session| badges::room_key(&session.target))
+            .collect();
         let mut reveal = None;
         scroll_area(&mut area, "favorites-grid", |ui| {
             let client_width = ui.available_width();
@@ -833,7 +923,7 @@ impl Launcher {
             let rows = favorites.len().div_ceil(columns);
             let origin = ui.cursor().min;
             let (offset, height, pitch) = if compact_rows {
-                (0.0, 32.0, 32.0)
+                (0.0, 32.0, 36.0)
             } else {
                 (inset, CARD_HEIGHT, CARD_HEIGHT + gap)
             };
@@ -863,14 +953,31 @@ impl Launcher {
                     let id = ui
                         .id()
                         .with(("favorite-row", target.platform, &target.room));
+                    let active = watching.contains(&badges::room_key(target));
+                    let starred = self
+                        .snapshot
+                        .room_profiles
+                        .get(target)
+                        .is_some_and(|p| p.starred);
+                    let state = if active {
+                        "观看中"
+                    } else {
+                        self.badge_label(target).unwrap_or("待确认")
+                    };
+                    let updated = self.favorite_update_text(target);
                     let mut row = ui.new_child(egui::UiBuilder::new().id(id).max_rect(rect));
                     row.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let selected = self.favorite_selected == Some(index);
                         let response = ui.add_sized(
-                            [available - 154.0, 32.0],
+                            [(available - 232.0).max(48.0), 32.0],
                             egui::Button::selectable(
                                 selected,
-                                format!("{}  {}", name, self.badge_label(target).unwrap_or("")),
+                                format!(
+                                    "{}{name} · {} · {state}  {updated}",
+                                    if starred { "★ " } else { "" },
+                                    target.platform.label()
+                                ),
                             )
                             .truncate(),
                         );
@@ -878,20 +985,32 @@ impl Launcher {
                             self.badge_notes.get(&crate::gui::badges::room_key(target))
                         {
                             note.show(&response);
+                        } else if response.hovered() {
+                            response
+                                .clone()
+                                .on_hover_text(self.room_short_description(&entry, active));
                         }
                         if response.gained_focus() {
                             response.scroll_to_me(None);
                         }
                         let clicked = clicked_in_place(&response);
                         if clicked {
-                            self.fill_room(name, target);
+                            self.fill_favorite(&entry);
                         }
                         let mpv = ui.button("mpv");
-                        if clicked_in_place(&mpv) || (clicked && response.double_clicked()) {
-                            action = Some((index, false));
+                        if clicked_in_place(&mpv) {
+                            action = Some((index, Some(Player::Mpv)));
+                        } else if clicked && response.double_clicked() {
+                            action = Some((index, None));
                         }
                         if clicked_in_place(&ui.button("PotPlayer")) {
-                            action = Some((index, true));
+                            action = Some((index, Some(Player::PotPlayer)));
+                        }
+                        let settings = ui.button("设置").on_hover_text("房间设置");
+                        if clicked_in_place(&settings)
+                            || (response.secondary_clicked() && response.hovered())
+                        {
+                            configure = Some(entry.clone());
                         }
                     });
                 }
@@ -905,11 +1024,20 @@ impl Launcher {
                 inset * 2.0 + rows as f32 * CARD_HEIGHT + (rows as f32 - 1.0) * gap
             };
             if favorites.is_empty() {
+                let filtered = !self.snapshot.favorites.is_empty();
                 empty_state(
                     ui,
                     Rect::from_min_size(origin, vec2(client_width, 120.0)),
-                    "还没有收藏",
-                    "输入房间号后可加入收藏。",
+                    if filtered {
+                        "暂无匹配的收藏"
+                    } else {
+                        "还没有收藏"
+                    },
+                    if filtered {
+                        "换个分组或放宽筛选条件，查询中的房间会自动更新。"
+                    } else {
+                        "输入房间号后可加入收藏。"
+                    },
                     pal,
                 );
             }
@@ -935,9 +1063,18 @@ impl Launcher {
                     response.scroll_to_me(None);
                 }
                 let selected = self.favorite_selected == Some(favorite_index);
-                let badge = self.badge_label(target);
+                let active = watching.contains(&badges::room_key(target));
+                let badge = if active {
+                    Some("观看中")
+                } else {
+                    self.badge_label(target)
+                };
                 if let Some(note) = self.badge_notes.get(&crate::gui::badges::room_key(target)) {
                     note.show(&response);
+                } else if response.hovered() {
+                    response
+                        .clone()
+                        .on_hover_text(self.room_short_description(&entry, active));
                 }
                 let texture = if ui.is_rect_visible(card) {
                     self.track_visible_badge(target);
@@ -970,9 +1107,9 @@ impl Launcher {
                 let choose = Rect::from_min_size(
                     pos2(
                         card.right() - CARD_INNER - 52.0,
-                        card.top() + CARD_COVER - 6.0 - 24.0,
+                        card.top() + CARD_COVER - 3.0 - 22.0,
                     ),
-                    vec2(52.0, 24.0),
+                    vec2(52.0, 22.0),
                 );
                 let mpv_button = ui
                     .interact(mpv, id.with("mpv"), Sense::click())
@@ -982,7 +1119,7 @@ impl Launcher {
                     .on_hover_text("用 PotPlayer 打开");
                 let choose_button = ui
                     .interact(choose, id.with("choose"), Sense::click())
-                    .on_hover_text("填入房间号");
+                    .on_hover_text("房间设置 · 特别关注、开播提醒与播放偏好");
                 self.paint_card_button(ui, mpv, "mpv", true, pal, selected, mpv_button.hovered());
                 self.paint_card_button(
                     ui,
@@ -993,7 +1130,7 @@ impl Launcher {
                     selected,
                     pot_button.hovered(),
                 );
-                // The 选择 pill paints above the state pill slot.
+                // Room preferences are per platform and room, not a row index.
                 let choose_fill = if selected { pal.selection } else { pal.card };
                 rounded(ui.painter(), choose, 6.0, choose_fill);
                 rounded_stroke(
@@ -1012,7 +1149,7 @@ impl Launcher {
                 text_in(
                     ui.painter(),
                     choose,
-                    "选择",
+                    "设置",
                     font(11.0),
                     if selected {
                         pal.selection_text
@@ -1029,19 +1166,28 @@ impl Launcher {
                 }
                 focus_outline(ui, &response, CARD_RADIUS, pal);
                 let clicked = clicked_in_place(&response);
-                if (clicked && response.double_clicked()) || clicked_in_place(&mpv_button) {
-                    action = Some((favorite_index, false));
+                if clicked_in_place(&mpv_button) {
+                    action = Some((favorite_index, Some(Player::Mpv)));
                 } else if clicked_in_place(&pot_button) {
-                    action = Some((favorite_index, true));
-                } else if clicked || clicked_in_place(&choose_button) {
-                    self.fill_room(name, target);
+                    action = Some((favorite_index, Some(Player::PotPlayer)));
+                } else if clicked_in_place(&choose_button)
+                    || (response.secondary_clicked() && response.hovered())
+                {
+                    configure = Some(entry);
+                } else if clicked && response.double_clicked() {
+                    action = Some((favorite_index, None));
+                } else if clicked {
+                    self.fill_favorite(&entry);
                 }
             }
             if content_height > 0.0 {
                 ui.allocate_space(vec2(client_width, content_height));
             }
         });
-        if let Some((index, potplayer)) = action
+        if let Some(entry) = configure {
+            self.open_room_settings(entry);
+            context.request_repaint();
+        } else if let Some((index, player)) = action
             && let Some(target) = self
                 .snapshot
                 .favorites
@@ -1050,14 +1196,8 @@ impl Launcher {
         {
             // A failed or cancelled launch should leave Enter pointing at the
             // highlighted room, including its saved quality.
-            self.set_launch_target(&target);
-            let settings = self.launch_settings();
-            let player = if potplayer {
-                Player::PotPlayer
-            } else {
-                Player::Mpv
-            };
-            self.start_playback_with(target, player, settings, context);
+            self.fill_favorite(&self.snapshot.favorites[index].clone());
+            self.start_room(target, Player::Mpv, player, context);
         }
         reveal.is_some()
     }
@@ -1107,7 +1247,7 @@ impl Launcher {
                 box_rect,
                 CARD_RADIUS,
                 Stroke::new(
-                    1.0,
+                    1.0_f32,
                     if hovered {
                         pal.border_hover
                     } else {
@@ -1121,7 +1261,7 @@ impl Launcher {
         avatar(painter, avatar_rect, texture.as_ref(), name, pal);
         // Live state pill: 22px high, right aligned, dot + label.
         if let Some(state) = badge.map(str::trim).filter(|state| !state.is_empty()) {
-            let live = matches!(state, "[播]" | "直播中");
+            let live = matches!(state, "[播]" | "直播中" | "观看中");
             let text = match state {
                 "[播]" => "直播中",
                 "[休]" | "未开播" => "已下播",
@@ -1134,7 +1274,7 @@ impl Launcher {
                 .max(52.0)
                 .min((card.width() - CARD_INNER * 2.0 - 52.0).max(40.0));
             let state_rect = Rect::from_min_size(
-                pos2(card.right() - 9.0 - pill_width, card.top() + 9.0),
+                pos2(card.right() - 9.0 - pill_width, card.top() + 6.0),
                 vec2(pill_width, 22.0),
             );
             rounded(painter, state_rect, 5.0, pal.card);
@@ -1160,6 +1300,59 @@ impl Launcher {
                 Align2::LEFT_CENTER,
             );
         }
+        let profile = self.snapshot.room_profiles.get(target);
+        let starred = profile.is_some_and(|p| p.starred);
+        let group = profile.map_or("", |p| p.group.as_str());
+        let badge_width = badge
+            .map(|s| (measure(painter, s, &font(10.5)) + 24.0).max(52.0))
+            .unwrap_or(0.0);
+        let left = card.left() + 57.0;
+        let top_width = (card.right() - 18.0 - badge_width - left).max(1.0);
+        let flag = if starred { "★ " } else { "" };
+        let caption = if group.is_empty() {
+            if starred {
+                "★ 关注".to_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            format!("{flag}{group}")
+        };
+        let mut tag = Rect::from_min_size(pos2(left, card.top() + 6.0), vec2(top_width, 22.0));
+        if starred {
+            tag.set_width(top_width.min(measure(painter, &caption, &font(10.0)) + 12.0));
+            rounded(painter, tag, 5.0, pal.selection);
+            tag = tag.shrink2(vec2(5.0, 0.0));
+        }
+        if !caption.is_empty() {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                caption,
+                font(10.0),
+                if starred {
+                    pal.selection_text
+                } else {
+                    pal.text
+                },
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(tag.width().max(1.0));
+            let galley = painter.layout_job(job);
+            painter.with_clip_rect(tag).galley(
+                pos2(tag.left(), tag.center().y - galley.size().y / 2.0),
+                galley,
+                pal.text,
+            );
+        }
+        text_in(
+            painter,
+            Rect::from_min_size(
+                pos2(left, card.top() + 32.0),
+                vec2((card.width() - 125.0).max(1.0), 22.0),
+            ),
+            self.favorite_update_text(target),
+            font(10.0),
+            pal.text_secondary,
+            Align2::LEFT_CENTER,
+        );
         if selected {
             let badge_rect = Rect::from_min_size(card.min + vec2(40.0, 42.0), Vec2::splat(14.0));
             painter.circle_filled(badge_rect.center(), 7.0, pal.selection);
@@ -1175,7 +1368,7 @@ impl Launcher {
         text_in(
             painter,
             Rect::from_min_size(
-                pos2(card.left() + CARD_INNER, body_top + 8.0),
+                pos2(card.left() + CARD_INNER, body_top + 4.0),
                 vec2((card.width() - CARD_INNER * 2.0).max(0.0), 20.0),
             ),
             name,
@@ -1186,7 +1379,7 @@ impl Launcher {
         text_in(
             painter,
             Rect::from_min_size(
-                pos2(card.left() + CARD_INNER, body_top + 29.0),
+                pos2(card.left() + CARD_INNER, body_top + 25.0),
                 vec2((card.width() - CARD_INNER * 2.0).max(0.0), 17.0),
             ),
             format!("{} · {}", target.platform.label(), target.room),
@@ -1608,7 +1801,7 @@ fn compact_guess(inner: f32) -> bool {
 }
 
 /// Deterministic launch-card height, mirroring LayoutWorkbenchFavorites.
-fn launch_card_height(inner: f32, compact: bool) -> f32 {
+fn launch_card_height(inner: f32, compact: bool, folded: bool) -> f32 {
     let mut y = 8.0;
     y += 30.0 + 8.0;
     y += if compact {
@@ -1616,6 +1809,9 @@ fn launch_card_height(inner: f32, compact: bool) -> f32 {
     } else {
         38.0 + 10.0
     };
+    if folded {
+        return y + 24.0 + 8.0;
+    }
     let columns = if inner >= 680.0 {
         5
     } else if inner >= 420.0 {

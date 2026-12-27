@@ -6,6 +6,8 @@
 *.log
 *.pdb
 *.dpapi
+jubo-multiview.json
+room-preferences.json
 *cookies*.txt
 *cookies*.json
 .env

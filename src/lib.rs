@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod accelerated_playback;
 pub mod ai;
 #[cfg(windows)]
 mod audio_route;
@@ -22,12 +24,15 @@ pub mod images;
 pub mod login;
 #[cfg(any(windows, test))]
 mod mpv_audio;
+#[cfg(feature = "gui")]
+mod multiview;
 pub mod network;
 #[cfg(feature = "gui")]
 pub mod overlay;
 pub mod platforms;
 pub mod playback;
 pub mod playback_health;
+mod playback_trace;
 mod player_metrics;
 mod potplayer_edge;
 pub mod relay;

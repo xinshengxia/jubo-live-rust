@@ -209,6 +209,7 @@ impl Cancellation {
 struct EventQueueState {
     queue: VecDeque<(Instant, DanmakuEvent)>,
     latest_status: Option<String>,
+    paid_queued: usize,
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
@@ -244,6 +245,7 @@ impl Drop for EventReceiver {
         if let Ok(mut state) = self.0.state.lock() {
             state.receiver_alive = false;
             state.queue.clear();
+            state.paid_queued = 0;
             state.latest_status = None;
         }
         self.0.wake.notify_all();
@@ -340,12 +342,21 @@ impl EventSender {
                         .map(|(index, _)| index)
                 };
             if let Some(index) = eviction {
-                state.queue.remove(index);
+                if state
+                    .queue
+                    .remove(index)
+                    .is_some_and(|(_, event)| event_priority(&event) >= 3)
+                {
+                    state.paid_queued -= 1;
+                }
                 state.dropped = state.dropped.saturating_add(1);
             } else {
                 state.dropped = state.dropped.saturating_add(1);
                 return Err(mpsc::TrySendError::Full(event));
             }
+        }
+        if event_priority(&event) >= 3 {
+            state.paid_queued += 1;
         }
         state.queue.push_back((Instant::now(), event));
         drop(state);
@@ -413,7 +424,25 @@ impl EventReceiver {
         if let Some(status) = state.latest_status.take() {
             return Ok((Instant::now(), DanmakuEvent::Status(status)));
         }
+        // The visual consumer has a short per-frame budget. Under a flood
+        // skip ahead to SC and withdrawals, in their original relative order.
+        // Raw readers and ordinary low-volume streams remain strict FIFO.
+        if chat_cutoff.is_some()
+            && state.paid_queued > 0
+            && state.queue.len() > 64
+            && let Some(index) = state
+                .queue
+                .iter()
+                .position(|(_, event)| event_priority(event) >= 3)
+            && let Some(row) = state.queue.remove(index)
+        {
+            state.paid_queued -= 1;
+            return Ok(row);
+        }
         while let Some((received, event)) = state.queue.pop_front() {
+            if event_priority(&event) >= 3 {
+                state.paid_queued -= 1;
+            }
             if matches!(event, DanmakuEvent::Message(_))
                 && chat_cutoff.is_some_and(|cutoff| received < cutoff)
             {
@@ -443,6 +472,9 @@ impl EventReceiver {
                 return Ok(DanmakuEvent::Status(status));
             }
             if let Some((_, event)) = state.queue.pop_front() {
+                if event_priority(&event) >= 3 {
+                    state.paid_queued -= 1;
+                }
                 return Ok(event);
             }
             if state.senders == 0 {
@@ -471,6 +503,7 @@ pub fn bounded_channel(capacity: usize) -> (EventSender, EventReceiver) {
         state: Mutex::new(EventQueueState {
             queue: VecDeque::new(),
             latest_status: None,
+            paid_queued: 0,
             capacity: capacity.clamp(1, MAX_QUEUE_CAPACITY),
             senders: 1,
             receiver_alive: true,
@@ -3064,6 +3097,31 @@ mod tests {
         assert_eq!(receiver.dropped_count(), 1);
         sender.try_send(chat("raw")).unwrap();
         assert_eq!(receiver.try_recv().unwrap(), chat("raw"));
+    }
+
+    #[test]
+    fn paid_and_delete_bypass_a_flood_without_reordering_each_other() {
+        let (sender, receiver) = bounded_channel(1024);
+        for _ in 0..1022 {
+            sender.try_send(chat("ordinary")).unwrap();
+        }
+        let paid: DanmakuEvent = serde_json::from_value(serde_json::json!({
+            "SuperChat": {
+                "id":"sc-priority", "user":"synthetic", "text":"paid",
+                "price_cents": 100, "duration_secs": 60
+            }
+        }))
+        .unwrap();
+        let delete = DanmakuEvent::DeleteSuperChat("sc-priority".into());
+        sender.try_send(paid.clone()).unwrap();
+        sender.try_send(delete.clone()).unwrap();
+        let cutoff = Instant::now().checked_sub(Duration::from_secs(5));
+        for expected in [paid, delete, chat("ordinary")] {
+            let (_, actual) = receiver.try_recv_since(cutoff).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(receiver.dropped_count(), 0);
+        assert_eq!(sender.0.state.lock().unwrap().paid_queued, 0);
     }
 
     #[test]

@@ -38,7 +38,6 @@ const LINE_HEIGHT_FACTOR: f32 = 1.35;
 /// The effective cap comes from the user setting (MaxOnScreen, 10-600 in the
 /// legacy renderer); this is only the absolute ceiling.
 pub const MAX_ACTIVE_DANMAKU: usize = 600;
-const MAX_PENDING_DANMAKU: usize = 128;
 // The configured display delay and reserved slot are already in release_at.
 const CHAT_FRESHNESS_GRACE: Duration = Duration::from_secs(5);
 const MAX_DANMAKU_PER_FRAME: usize = 32;
@@ -224,6 +223,35 @@ pub const DELAY_STEP_MS: u16 = 500;
 
 /// Private path supplied only by the launcher for this mpv session.
 pub const ENV_MPV_STATE: &str = "JUBO_MPV_STATE";
+
+/// The launcher scopes the initial SC style to one overlay process and PID.
+pub(crate) const ENV_ROOM_SC: &str = "JUBO_ROOM_SC";
+
+#[cfg(any(windows, test))]
+pub(crate) fn room_sc_token(pid: u32, mode: ScMode) -> String {
+    let value = match mode {
+        ScMode::Full => "full",
+        ScMode::Compact => "compact",
+        ScMode::Badge => "badge",
+        ScMode::Off => "off",
+    };
+    format!("{pid}:{value}")
+}
+
+#[cfg(any(windows, test))]
+fn read_room_sc(pid: u32, value: &str) -> Option<ScMode> {
+    let (owner, mode) = value.split_once(':')?;
+    if pid == 0 || owner.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    match mode {
+        "full" => Some(ScMode::Full),
+        "compact" => Some(ScMode::Compact),
+        "badge" => Some(ScMode::Badge),
+        "off" => Some(ScMode::Off),
+        _ => None,
+    }
+}
 
 #[cfg(any(windows, test))]
 fn mpv_overlay_detached(state: &Path, pid: u32) -> bool {
@@ -471,6 +499,37 @@ pub fn hint_text(settings: &DisplaySettings) -> String {
         "F7/F8 字号 {}px · F9 {danmaku} · F10 {super_chat}",
         settings.font_size.round() as i32
     )
+}
+
+// If a left-side stack fills the player height, keep the whole hint group
+// beside it when possible. Otherwise hide only the permanent shortcut legend.
+fn status_placement(
+    canvas: Rect,
+    lines: &[Rect; 3],
+    active: &[danmaku::FlyingDanmaku],
+    sc: Option<Rect>,
+) -> (Vec2, bool) {
+    let lift = status_lift(canvas, lines, active, sc);
+    let up = Vec2::new(0.0, -lift);
+    let Some(obstacle) = sc else {
+        return (up, false);
+    };
+    if !lines
+        .iter()
+        .any(|line| line.translate(up).intersect(obstacle).is_positive())
+    {
+        return (up, false);
+    }
+    let bounds = lines.iter().copied().fold(Rect::NOTHING, Rect::union);
+    let right = Vec2::new(obstacle.right() + 2.0 - bounds.left(), 0.0);
+    if right.x > 0.0 && bounds.right() + right.x <= canvas.right() {
+        let shifted = lines.map(|line| line.translate(right));
+        return (
+            right - Vec2::new(0.0, status_lift(canvas, &shifted, active, sc)),
+            false,
+        );
+    }
+    (up, lines[0].translate(up).intersect(obstacle).is_positive())
 }
 
 /// Move all visible hints together. Each horizontally overlapping pair forbids
@@ -1660,6 +1719,20 @@ pub fn live_event_visible(event: &LiveEvent, behavior: &crate::core::DanmakuBeha
     }
 }
 
+// Some platforms send only the event kind. The visible entry and follow
+// wording must still be filterable independently of the platform payload.
+fn event_allowed(pipeline: &ChatPipeline, event: &LiveEvent) -> bool {
+    let label = match event.kind {
+        LiveEventKind::Gift => "赠送",
+        LiveEventKind::Enter => "进入直播间",
+        LiveEventKind::Follow => "关注了主播",
+        LiveEventKind::Notice => "公告",
+        _ => "",
+    };
+    pipeline.allows_event(event.source.user_id, &event.user, &event.text)
+        && (label.is_empty() || label == event.text || pipeline.allows(&event.user, label))
+}
+
 /// One display line for a live event, matching the legacy EventLabel wording.
 pub fn live_event_label(event: &LiveEvent) -> String {
     let user = if event.user.is_empty() {
@@ -2184,7 +2257,7 @@ fn run_configured(
                 // A hidden window still needs its first paint; the watcher will show
                 // it only when a suitable player client area is in the foreground.
                 let (hotkey_sender, hotkey_receiver) = std::sync::mpsc::sync_channel(16);
-                let app = Overlay::new(
+                let mut app = Overlay::new(
                     context,
                     receiver,
                     app_cancel.clone(),
@@ -2195,6 +2268,12 @@ fn run_configured(
                     shared.clone(),
                     state_dir.clone(),
                 );
+                if let Some(style) = std::env::var(ENV_ROOM_SC)
+                    .ok()
+                    .and_then(|value| read_room_sc(player_pid, &value))
+                {
+                    app.start_room_sc(style);
+                }
                 let ctx = context.egui_ctx.clone();
                 let follow_cancel = app_cancel.clone();
                 let follow_fatal = app_fatal;
@@ -2536,8 +2615,10 @@ struct Overlay {
     live_status: std::collections::BTreeMap<String, (String, f64)>,
     /// Live-event rate window (start, count).
     event_window: (f64, u8),
-    /// Recently displayed event ids -> timestamp, for reconnect de-duplication.
-    event_ids: std::collections::BTreeMap<String, f64>,
+    /// Bound reconnect deduplication by both ID count and age. IDs from
+    /// different event kinds may use the same platform sequence.
+    event_ids: std::collections::BTreeSet<(u8, String)>,
+    event_order: std::collections::VecDeque<(f64, (u8, String))>,
     /// Upper-left live-event strip in danmaku-area points (for lane avoidance).
     event_band: Option<(f32, f32)>,
     /// Receiver diagnostics: received / admitted / dropped danmaku messages.
@@ -2559,6 +2640,10 @@ struct Overlay {
     rules: crate::danmaku_rules::CompiledRules,
     /// Ids still on screen whose text matched a highlight or pin rule.
     highlighted_ids: std::collections::BTreeSet<String>,
+    /// A stable merge group has the same measured counter and glyphs until
+    /// the count, font, emoticon textures, or layout changes.
+    merged_fonts: std::collections::BTreeMap<String, (u32, FontId)>,
+    collapsed_at: Option<f64>,
     /// Isolated data directory (from --data-dir) used for the hot-reload poll.
     state_dir: Option<std::path::PathBuf>,
     /// Last observed state.json modification time.
@@ -2693,6 +2778,7 @@ impl Overlay {
             live_status: Default::default(),
             event_window: (f64::NEG_INFINITY, 0),
             event_ids: Default::default(),
+            event_order: Default::default(),
             event_band: None,
             stats_received: 0,
             stats_admitted: 0,
@@ -2709,6 +2795,8 @@ impl Overlay {
             user_hidden: false,
             rules,
             highlighted_ids: Default::default(),
+            merged_fonts: Default::default(),
+            collapsed_at: None,
         }
     }
 
@@ -2775,10 +2863,7 @@ impl Overlay {
         self.retain_live_chat();
         self.live_events.retain(|row| {
             let event = &row.event;
-            live_event_visible(event, &options.behavior)
-                && self
-                    .pipeline
-                    .allows_event(event.source.user_id, &event.user, &event.text)
+            live_event_visible(event, &options.behavior) && event_allowed(&self.pipeline, event)
         });
         while self.live_events.len() > usize::from(options.behavior.event_max_visible) {
             self.live_events.pop_front();
@@ -2894,6 +2979,15 @@ impl Overlay {
             state.discard_pending();
         }
         clear_sc_hits();
+    }
+
+    /// Use the same local state as card clicks. The persisted options remain
+    /// the baseline for hot reload, so an unrelated edit keeps this override
+    /// and an explicit SC change or hotkey replaces it.
+    #[cfg(any(windows, test))]
+    fn start_room_sc(&mut self, style: ScMode) {
+        self.session_sc_mode = Some(style);
+        self.settings.super_chat_visible = self.options.superchat_enabled && style != ScMode::Off;
     }
 
     /// Cycle from the form on screen. F10 can temporarily show a full card
@@ -3088,6 +3182,16 @@ impl Overlay {
         }
     }
 
+    fn message_priority(message: &danmaku::DanmakuMessage, highlight: bool) -> u8 {
+        if message.guard_level > 0 {
+            3
+        } else if highlight && message.mode == danmaku::DanmakuMode::Top {
+            2
+        } else {
+            u8::from(highlight)
+        }
+    }
+
     fn drain_events(&mut self, now: f64) {
         self.drain_events_at(now, Instant::now());
     }
@@ -3111,9 +3215,10 @@ impl Overlay {
         // Both a count and a time budget prevent bursts from monopolizing a frame.
         let delay = Duration::from_millis(u64::from(self.options.behavior.delay_ms));
         let chat_cutoff = frame.checked_sub(delay + CHAT_FRESHNESS_GRACE);
+        let capacity = self.pipeline.display_capacity();
         let deadline = Instant::now() + Duration::from_millis(2);
-        for _ in 0..MAX_DANMAKU_PER_FRAME * 16 {
-            if Instant::now() >= deadline {
+        for i in 0..MAX_DANMAKU_PER_FRAME * 16 {
+            if i > 0 && Instant::now() >= deadline {
                 break;
             }
             let Ok((received, event)) = self.receiver.try_recv_since(chat_cutoff) else {
@@ -3149,20 +3254,55 @@ impl Overlay {
                     // Time already spent in the inbox counts towards the user's
                     // delay. An overdue burst still goes through the rate gate.
                     let elapsed = frame.saturating_duration_since(received).min(delay);
-                    match self.pipeline.admit_for_display(
-                        message,
-                        now - elapsed.as_secs_f64(),
-                        prefix,
-                        self.pending.len() < MAX_PENDING_DANMAKU,
-                    ) {
-                        Ok(message) => {
-                            self.stats_admitted = self.stats_admitted.saturating_add(1);
+                    let arrived = now - elapsed.as_secs_f64();
+                    let room = self.pending.len() < capacity;
+                    let priority = Self::message_priority(&message, highlight);
+                    let admission = if priority == 0 {
+                        self.pipeline
+                            .admit_for_display(message, arrived, prefix, room)
+                            .map(|entry| (entry, None))
+                    } else {
+                        let waiting = &self.pending;
+                        let highlights = &self.highlighted_ids;
+                        let earliest = arrived + delay.as_secs_f64();
+                        self.pipeline
+                            .admit_with_priority(message, arrived, prefix, room, || {
+                                // Preserve older messages in a tie. Don't take the
+                                // slot that is already due to paint in this frame.
+                                waiting
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .take_while(|(_, row)| {
+                                        row.release_at >= earliest && row.release_at > now
+                                    })
+                                    .filter_map(|(i, row)| {
+                                        let rank = Self::message_priority(
+                                            &row.message,
+                                            highlights.contains(&row.message.id),
+                                        );
+                                        (rank < priority).then_some((rank, i, row.release_at))
+                                    })
+                                    .min_by_key(|&(rank, _, _)| rank)
+                                    .map(|(_, i, at)| (i, at))
+                            })
+                    };
+                    match admission {
+                        Ok((message, replaced)) => {
                             remember_highlight(
                                 &mut self.highlighted_ids,
                                 highlight,
                                 &message.message.id,
                             );
-                            self.pending.push(message);
+                            if let Some(index) = replaced {
+                                let old = std::mem::replace(&mut self.pending[index], message);
+                                self.pipeline.forget_replaced(&old.message.id);
+                                self.highlighted_ids.remove(&old.message.id);
+                                self.stats_dropped = self.stats_dropped.saturating_add(1);
+                            } else {
+                                self.pending.push(message);
+                                self.stats_admitted = self.stats_admitted.saturating_add(1);
+                            }
                         }
                         Err(AdmissionSkip::Merged) => {
                             self.stats_merged = self.stats_merged.saturating_add(1);
@@ -3222,9 +3362,7 @@ impl Overlay {
     fn admit_live_event(&mut self, event: LiveEvent, now: f64) {
         self.stats_live_events = self.stats_live_events.saturating_add(1);
         if !live_event_visible(&event, &self.options.behavior)
-            || !self
-                .pipeline
-                .allows_event(event.source.user_id, &event.user, &event.text)
+            || !event_allowed(&self.pipeline, &event)
         {
             return;
         }
@@ -3251,15 +3389,25 @@ impl Overlay {
             return;
         }
         if !event.id.is_empty() {
-            if let Some(seen) = self.event_ids.get(&event.id) {
-                if now - seen < 15.0 {
-                    return;
+            while self
+                .event_order
+                .front()
+                .is_some_and(|(at, _)| now - at >= 15.0)
+            {
+                if let Some((_, old)) = self.event_order.pop_front() {
+                    self.event_ids.remove(&old);
                 }
             }
-            self.event_ids.insert(event.id.clone(), now);
-            if self.event_ids.len() > 512 {
-                self.event_ids.clear();
+            let key = (event.kind as u8, event.id.clone());
+            if !self.event_ids.insert(key.clone()) {
+                return;
             }
+            if self.event_order.len() >= 512
+                && let Some((_, old)) = self.event_order.pop_front()
+            {
+                self.event_ids.remove(&old);
+            }
+            self.event_order.push_back((now, key));
         }
         let priority = matches!(event.kind, LiveEventKind::Guard | LiveEventKind::Notice);
         // Merge repeated gift/combo events into the visible row.
@@ -3283,10 +3431,26 @@ impl Overlay {
             if !priority {
                 return;
             }
-            self.live_events.pop_front();
+            let ordinary = self.live_events.iter().position(|row| {
+                !matches!(row.event.kind, LiveEventKind::Guard | LiveEventKind::Notice)
+            });
+            self.live_events.remove(ordinary.unwrap_or(0));
         }
         self.live_events
             .push_back(ActiveLiveEvent::new(event, now, lifetime));
+    }
+
+    // A transient near-zero client area is common while toggling fullscreen.
+    // Keep the live lanes for one short transition, but allow an intentionally
+    // small window to settle. Use elapsed time even in a frozen preview.
+    fn defer_collapsed_viewport(&mut self, rect: Rect, scale: f32, elapsed: f64) -> bool {
+        if rect.width() * scale >= 80.0 && rect.height() * scale >= 60.0 {
+            self.collapsed_at = None;
+            return false;
+        }
+        self.metrics.width * self.metrics.dpi >= 80.0
+            && self.metrics.height * self.metrics.dpi >= 15.0
+            && elapsed - *self.collapsed_at.get_or_insert(elapsed) < 0.12
     }
 
     /// Update lane geometry when the window size, DPI or font size changes.
@@ -3316,7 +3480,7 @@ impl Overlay {
         );
         let width = rect.width().max(1.0);
         let duration = danmaku_duration_secs(self.options.speed_percent) as f32;
-        let margin = (12.0 / dpi).clamp(6.0, 20.0);
+        let previous_count = self.scheduler.active().len();
         // User safety areas are expressed as a percentage of the picture; the
         // lanes live inside the (smaller) danmaku area, so bands outside it are
         // simply never intersected.
@@ -3327,7 +3491,6 @@ impl Overlay {
         // Fixed messages additionally keep clear of the real paid-message card
         // rectangle (horizontal + vertical); scrolling messages only pass under
         // the cards, like the legacy ExcludeClip behaviour.
-        let _ = margin;
         self.scheduler.set_font(font);
         self.scheduler.set_duration(duration);
         self.scheduler
@@ -3371,6 +3534,9 @@ impl Overlay {
             }
         }
         self.metrics = next;
+        if previous_count != self.scheduler.active().len() {
+            self.retain_live_chat();
+        }
     }
 
     fn scheduled_message_width(
@@ -3523,7 +3689,9 @@ impl Overlay {
             Vec2::new(self.metrics.width, self.metrics.height),
         ));
         let painter = &clipped;
-        if self.reflow_pending {
+        let reflow = self.reflow_pending;
+        if reflow {
+            self.merged_fonts.clear();
             self.reflow_active(painter, now);
         }
         let base_font = self.metrics.font_points;
@@ -3532,9 +3700,10 @@ impl Overlay {
         let due = self
             .pending
             .iter()
+            .take(MAX_DANMAKU_PER_FRAME)
             .take_while(|message| message.release_at <= now)
             .count();
-        let take = due.min(MAX_DANMAKU_PER_FRAME).min(
+        let take = due.min(
             usize::from(self.options.max_visible)
                 .saturating_sub(active)
                 .max(1),
@@ -3577,7 +3746,18 @@ impl Overlay {
         };
         for item in items {
             let repeat = self.pipeline.count(&item.message.id);
-            let item_font = self.merged_message_font(painter, item, repeat);
+            let item_font = if repeat < 2 || !self.options.behavior.enlarge_merged {
+                self.scaled_message_font(item.scale)
+            } else if let Some((count, font)) = self.merged_fonts.get(&item.message.id)
+                && *count == repeat
+            {
+                font.clone()
+            } else {
+                let resized = self.merged_message_font(painter, item, repeat);
+                self.merged_fonts
+                    .insert(item.message.id.clone(), (repeat, resized.clone()));
+                resized
+            };
             let font_points = item_font.size;
             let highlighted = self.highlighted_ids.contains(&item.message.id);
             let base_color = if highlighted {
@@ -3651,10 +3831,20 @@ impl Overlay {
                 batch.capture(painter, first, item, rect.left(), text_y);
             }
         }
-        self.retain_live_chat();
+        // Stable frames only move existing sprites. No IDs can have disappeared
+        // here unless the scheduler reflowed or tried to place new messages.
+        if reflow || take > 0 {
+            self.retain_live_chat();
+        }
     }
 
     fn retain_live_chat(&mut self) {
+        if !self.pipeline.has_display_groups()
+            && self.highlighted_ids.is_empty()
+            && self.merged_fonts.is_empty()
+        {
+            return;
+        }
         let live_ids: std::collections::BTreeSet<&str> = self
             .scheduler
             .active()
@@ -3663,6 +3853,8 @@ impl Overlay {
             .chain(self.pending.iter().map(|item| item.message.id.as_str()))
             .collect();
         self.pipeline.retain_ids(&live_ids);
+        self.merged_fonts
+            .retain(|id, _| live_ids.contains(id.as_str()));
         self.highlighted_ids
             .retain(|id| live_ids.contains(id.as_str()));
     }
@@ -4688,7 +4880,7 @@ impl Overlay {
                 )
             });
         let lines = [hint, status, feedback];
-        let lift = if lines.iter().any(Option::is_some) {
+        let (offset, suppress_hint) = if lines.iter().any(Option::is_some) {
             let bounds = lines.each_ref().map(|line| {
                 line.as_ref().map_or(Rect::NOTHING, |(pos, galley, _)| {
                     Rect::from_min_size(*pos, galley.size()).expand(1.0)
@@ -4705,12 +4897,17 @@ impl Overlay {
             } else {
                 &[]
             };
-            status_lift(rect, &bounds, active, sc)
+            status_placement(rect, &bounds, active, sc)
         } else {
-            0.0
+            (Vec2::ZERO, false)
         };
-        for (position, galley, color) in lines.into_iter().flatten() {
-            paint_galley_with_outline(painter, position - Vec2::new(0.0, lift), galley, color, 1.0);
+        for (index, line) in lines.into_iter().enumerate() {
+            if index == 0 && suppress_hint {
+                continue;
+            }
+            if let Some((position, galley, color)) = line {
+                paint_galley_with_outline(painter, position + offset, galley, color, 1.0);
+            }
         }
     }
 
@@ -5215,9 +5412,28 @@ impl Overlay {
         if self.image_textures.begin_frame() {
             self.reflow_pending = true;
         }
-        self.event_band = self
+        if self.defer_collapsed_viewport(rect, dpi_scale(pixels_per_point), real_now) {
+            self.discard_sc_input();
+            clear_sc_hits();
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        let band = self
             .event_band_rect(rect)
             .map(|band| (band.top() - rect.top(), band.bottom() - rect.top()));
+        if band != self.event_band {
+            self.event_band = band;
+            // An event strip appearing over an active lane needs a refit too.
+            if let Some((top, bottom)) = band
+                && self
+                    .scheduler
+                    .active()
+                    .iter()
+                    .any(|row| row.y < bottom && row.y + row.height > top)
+            {
+                self.reflow_pending = true;
+            }
+        }
         self.update_metrics(rect, pixels_per_point, now);
         // Legacy ToggleOverlay hides every overlay layer (the connection keeps
         // running); the shortcut hint is part of the overlay and hides too.
@@ -5315,6 +5531,8 @@ fn paint_galley_with_outline(
 
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+pub(crate) use native::window_cloaked;
 
 #[cfg(test)]
 mod tests;

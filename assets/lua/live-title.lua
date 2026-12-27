@@ -245,7 +245,7 @@ local notices = mp.add_periodic_timer(2, function()
     local text = nil
     if relay == "VERIFICATION" then
         want = "[等待网页验证]"
-        text = "请到启动器账号页完成抖音网页验证，中转会继续重试"
+        text = "请在聚播「观看会话」中选择此房间，完成抖音验证"
     elseif relay:match("^REPLAY%-UNAVAILABLE|") then
         local reason = relay:match("^REPLAY%-UNAVAILABLE|(.+)$") or "未解析到可用直链"
         want = "[重播流不可用]"

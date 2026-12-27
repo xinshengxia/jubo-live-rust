@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 const HEADER: &[u8] = b"FLV\x01\x05\0\0\0\x09\0\0\0\0";
 
+#[path = "support/relay_volume.rs"]
+mod relay_volume;
+
 fn fixture(tags: &[(u8, u32, &[u8])]) -> Vec<u8> {
     let mut output = HEADER.to_vec();
     for (kind, timestamp, payload) in tags {

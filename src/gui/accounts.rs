@@ -145,6 +145,7 @@ impl Launcher {
             // request automatically the moment the login flow finishes.
             self.health_attempts.insert(platform, health_now());
         }
+        self.verification_return = None;
         self.login_generation = self.login_generation.wrapping_add(1);
         let id = self.login_generation;
         let search_id = self.search_generation;
@@ -212,6 +213,9 @@ impl Launcher {
                             window.capture_login(&vault, &cancel)
                         })?;
                         if saved {
+                            send(LoginUpdate::DouyinSavedStamp(
+                                vault.credential_stamp(Platform::Douyin).ok().flatten(),
+                            ));
                             Ok("抖音登录已验证并保存，可直接播放。".into())
                         } else {
                             Err(login::browser::LoginWindowClosed.into())
@@ -343,6 +347,7 @@ impl Launcher {
         if let Some(cancel) = &self.login_cancel {
             cancel.cancel();
         }
+        self.verification_return = None;
         self.login_generation = self.login_generation.wrapping_add(1);
         self.login_busy = false;
         let action = self.login_active.take().map(|(_, action)| action);

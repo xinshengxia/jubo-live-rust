@@ -1097,7 +1097,7 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             let mut target = Target::parse(&target)?;
             target.quality = quality;
             let root = data_root(data_dir.clone())?;
-            let mut store = Store::open(root.clone())?;
+            let store = Store::open(root.clone())?;
             let vault =
                 CookieVault::open(credential_dir.unwrap_or_else(|| root.join("credentials")))?;
             live_hub_rust::diag::init(root.join("logs"));
@@ -1106,7 +1106,7 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                 anyhow::ensure!(player == Player::Mpv, "跟紧直播仅适用于 mpv");
                 settings.playback.buffer_mode = live_hub_rust::core::BufferMode::FollowLive;
             }
-            let control = playback::PlaybackControl::default();
+            let control = playback::PlaybackControl::for_cli(std::path::absolute(&root)?);
             let outcome = playback::launch_controlled(
                 &target,
                 player,
@@ -1151,7 +1151,8 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
                     }
                 }
             }
-            store.record_play(outcome.title.clone(), target)?;
+            // The existing player-bound helper confirms playback before it
+            // records history. Keep the launch receipt and CLI exit prompt.
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         Action::Import { file, history } => {

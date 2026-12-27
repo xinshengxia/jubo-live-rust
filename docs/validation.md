@@ -1,5 +1,13 @@
 # 验证范围
 
+## 2.0.2
+
+[本版说明](release-notes-2.0.2.md)
+
+离线测试覆盖房间偏好、组合恢复、起播确认、抖音验证返回、弹幕拥挤和长播时间线。`cargo test --locked --lib accelerated_playback` 将合成媒体时间推进八小时。`cargo test --locked --test relay_contract one_chunked_response_crosses -- --ignored --nocapture` 在本地环回连接传输超过 8 GiB，中途停读 13 秒，运行时不保存媒体。两项分别验证时间戳和传输边界，无法覆盖真实账号过期、驱动状态或长时间资源增长。
+
+[共用验收样例](../tests/fixtures/player-parity.txt)覆盖房间输入、清晰度、播放进度、弹幕排队和延迟补偿。两版在各自的默认测试中使用相同向量，调整行为时请同步更新。
+
 ## 2.0.1
 
 [本版说明](release-notes-2.0.1.md)

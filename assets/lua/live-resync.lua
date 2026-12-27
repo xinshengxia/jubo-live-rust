@@ -10,6 +10,8 @@ local session_ready = function() return false end
 local detach_edge
 local function install_recovery(resolve_source)
     local recovery_timer
+    local multi_release, multi_generation = nil, 0
+    local entry_id
     local enabled = type(options.live_title_state_file) == "string" and options.live_title_state_file ~= ""
     local wait_for_live = options.live_resync_wait_for_live == "yes"
     local origin, next_path, pending
@@ -29,7 +31,10 @@ local function install_recovery(resolve_source)
     end
 
     local function report_retry(value)
-        if enabled then mp.commandv("script-message", "jubo-retry-state", value) end
+        if enabled then
+            mp.commandv("script-message", "jubo-retry-state", value,
+                tostring(multi_generation), tostring(entry_id or ""))
+        end
     end
 
     local function restore_idle()
@@ -45,6 +50,7 @@ local function install_recovery(resolve_source)
         busy, stopped, failed = false, true, false
         due, next_path = nil, nil
         if recovery_timer then recovery_timer:kill() end
+        if multi_release then multi_release() end
         if enabled and detach_edge then detach_edge() end
         if not closing then report_retry("detached") end
         if enabled and mp.remove_key_binding then
@@ -59,7 +65,8 @@ local function install_recovery(resolve_source)
         if not file then return "" end
         local value = file:read(512) or ""
         file:close()
-        return value:gsub("^\239\187\191", ""):match("^%s*([A-Z_-]+)") or ""
+        value = value:gsub("^\239\187\191", "")
+        return value:match("^%s*([A-Z_-]+)%s*$") or value:match("^%s*([A-Z_-]+)|") or ""
     end
 
     local function blocked()
@@ -72,7 +79,6 @@ local function install_recovery(resolve_source)
     -- While mpv unloads the old file, path can still point at the live
     -- stream after loadfile has selected its replacement. Check the
     -- selected entry before resolving and before submitting a refresh.
-    local entry_id
     local function selection_changed()
         if not enabled or not origin then return false end
         local pos = mp.get_property_number("playlist-current-pos") or mp.get_property_number("playlist-pos")
@@ -83,6 +89,97 @@ local function install_recovery(resolve_source)
         local name = mp.get_property(item .. "filename")
         return name and name ~= "" and name ~= origin
     end
+
+    -- A request can only change these explicit player-local properties. The
+    -- three independent mailboxes keep a quick pause from replacing a mute.
+    -- The clock, PID and first-file generation bind them to this live media.
+    local function install_multiview()
+        if not enabled or not mp.set_property_native then return end
+        local pid = mp.get_property_number("pid")
+        if not pid then return end
+        local state = options.live_title_state_file
+        local channels = {
+            {quiet=true, economy=true, normal=true},
+            {pause=true, resume=true},
+            {close=true},
+        }
+        local held, seen, slot = {}, {}, 0
+        local function read(key)
+            return mp.get_property_native(key)
+        end
+        local function release(key)
+            local item = held[key]
+            held[key] = nil
+            if item and read(key) == item.value then
+                mp.set_property_native(key, item.before)
+            end
+        end
+        local function apply(key, value)
+            local before = read(key)
+            if before == nil or before == value then return end
+            if mp.set_property_native(key, value) then
+                held[key] = {before=before, value=value}
+            end
+        end
+        local light = {interpolation=false, deband=false, scale="bilinear",
+                       cscale="bilinear", dscale="bilinear"}
+        -- A local adjustment by the viewer takes precedence, even if it is
+        -- later changed back to the temporary value.
+        for _, name in ipairs({"pause", "mute", "interpolation", "deband", "scale", "cscale", "dscale"}) do
+            mp.observe_property(name, "native", function(key)
+                if held[key] and read(key) ~= held[key].value then held[key] = nil end
+            end)
+        end
+        -- A missing playlist is normal while mpv unloads a file. Never infer
+        -- ownership from the old path or an absent/negative current index.
+        local function current_entry()
+            if not session_ready() then return false end
+            local pos = mp.get_property_number("playlist-current-pos")
+            local count = mp.get_property_number("playlist-count")
+            if not pos or not count or pos < 0 or pos >= count or pos % 1 ~= 0 then return false end
+            local item = string.format("playlist/%d/", pos)
+            if entry_id then return mp.get_property_number(item .. "id") == entry_id end
+            local name = mp.get_property(item .. "filename")
+            return name and name ~= "" and name == origin
+        end
+        local function control()
+            slot = slot % 3 + 1
+            local f = io.open(state .. ".multi" .. slot, "rb")
+            if not f then return end
+            local line = f:read(128) or ""
+            f:close()
+            if #line >= 128 or line == seen[slot] then return end
+            seen[slot] = line
+            local stamp, owner, gen, action, nonce =
+                line:match("^v1 (%d+) (%d+) (%d+) (%l+) (%x+)\n$")
+            if not nonce or #nonce ~= 32 or not channels[slot][action] or
+                    tonumber(owner) ~= pid or tonumber(gen) ~= multi_generation then return end
+            local age = os.time() - tonumber(stamp)
+            if age < 0 or age > 3 or not current_entry() then return end
+            if action == "close" then
+                -- Never quit a playlist containing another item.
+                if mp.get_property_number("playlist-count") == 1 then mp.commandv("quit") end
+            elseif action == "pause" then
+                apply("pause", true)
+            elseif action == "resume" then
+                release("pause")
+            else
+                if action == "normal" then release("mute") else apply("mute", true) end
+                for key, value in pairs(light) do
+                    if action == "economy" then apply(key, value) else release(key) end
+                end
+            end
+        end
+        local timer = mp.add_periodic_timer(0.14, control)
+        multi_release = function()
+            if timer then timer:kill() end
+            for key in pairs(held) do release(key) end
+            for i=1,3 do
+                if seen[i] then os.remove(state .. ".multi" .. i) end
+            end
+        end
+    end
+    install_multiview()
 
     local function reload(manual, lost_clock)
         local current = mp.get_property("path")
@@ -141,6 +238,7 @@ local function install_recovery(resolve_source)
     end
 
     mp.register_event("start-file", function(event)
+        multi_generation = multi_generation + 1
         entry_id = event and event.playlist_entry_id
         armed, missing, previous_pos, last_tick = false, nil, nil, nil
         local path = mp.get_property("path")
@@ -453,13 +551,27 @@ local function install_edge()
             return
         end
         if owned_speed then
-            if distance <= 2 or now - began >= 30 then release(now) end
+            if distance <= 2 or now - began >= 30 then release(now); return end
+            -- Respond to a growing gap only with enough reserve. Distinct
+            -- thresholds keep small fluctuations from changing the tempo.
+            -- A rate change never extends the original 30-second window.
+            local next_rate = owned_speed
+            if distance >= 4.8 and cache >= 2.4 then next_rate = 1.05
+            elseif distance <= 3.8 or cache <= 1.7 then next_rate = 1.03 end
+            if next_rate ~= owned_speed then
+                local previous = owned_speed
+                owned_speed = next_rate
+                if not mp.set_property_number("speed", next_rate) then
+                    owned_speed = previous
+                    release(now)
+                end
+            end
             return
         end
         if distance <= 3 or cache <= 1.8 then since = nil; return end
         since = since or now
         if now - since >= 3 then
-            local rate = distance > 4.5 and 1.05 or 1.03
+            local rate = distance > 4.5 and cache >= 2.4 and 1.05 or 1.03
             owned_speed, began = rate, now
             if not mp.set_property_number("speed", rate) then
                 owned_speed, began, since = nil, nil, nil

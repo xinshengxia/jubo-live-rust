@@ -381,7 +381,7 @@ impl Launcher {
             self.favorite_selected = None;
             room.target.quality = self.quality;
             if let Some(player) = action {
-                self.start_playback_with(room.target, player, self.launch_settings(), context);
+                self.start_room(room.target, player, Some(player), context);
             } else {
                 self.favorite_editor = Some(room);
                 context.request_repaint();

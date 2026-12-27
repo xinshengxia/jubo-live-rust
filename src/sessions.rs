@@ -153,6 +153,7 @@ struct Entry {
     vault: Option<CookieVault>,
     health: Monitor,
     has_played: bool,
+    needs_verification: bool,
     resync_pending: bool,
     resync_attempts: u32,
 }
@@ -345,6 +346,19 @@ impl SessionManager {
         control.jump_live(pid)
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn incident_control(&self, id: &str) -> Option<PlaybackControl> {
+        let control = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state.entries.get(id)?;
+            if !entry.snapshot.phase.can_stop() || entry.snapshot.player_pid.is_none() {
+                return None;
+            }
+            entry.control.clone()
+        };
+        Some(control)
+    }
+
     pub fn health(&self, id: &str) -> Option<View> {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.entries.get(id)?;
@@ -448,6 +462,7 @@ impl SessionManager {
                     vault: vault.clone(),
                     health: recovery.map(Monitor::replacement).unwrap_or_default(),
                     has_played: false,
+                    needs_verification: false,
                     resync_pending: false,
                     resync_attempts: 0,
                 },
@@ -546,16 +561,32 @@ impl SessionManager {
     /// only possible after that stop actually completes, so no duplicate player
     /// can be spawned while the old one may still be alive.
     pub fn resync(&self, id: &str) -> Result<()> {
-        self.resync_checked(id, None)
+        self.resync_checked(id, None, false)
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn douyin_verification_needed(&self, id: &str) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.get(id).is_some_and(|entry| {
+            entry.snapshot.target.platform == crate::core::Platform::Douyin
+                && !entry.resync_pending
+                && (entry.snapshot.phase == SessionPhase::WaitingVerification
+                    || (entry.snapshot.phase == SessionPhase::Failed && entry.needs_verification))
+        })
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn resync_after_verification(&self, id: &str) -> Result<()> {
+        self.resync_checked(id, None, true)
     }
 
     /// A painted prompt can outlive the evidence, the media, or the session.
     /// Recheck its exact incident under the same lock that claims the stop.
     pub fn recover(&self, id: &str, alert: Alert) -> Result<()> {
-        self.resync_checked(id, Some(alert))
+        self.resync_checked(id, Some(alert), false)
     }
 
-    fn resync_checked(&self, id: &str, alert: Option<Alert>) -> Result<()> {
+    fn resync_checked(&self, id: &str, alert: Option<Alert>, verification: bool) -> Result<()> {
         let requested = Instant::now();
         let (target, player, settings, vault, control, attempt) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -565,6 +596,13 @@ impl SessionManager {
                 .ok_or_else(|| anyhow!("找不到这个观看会话"))?;
             ensure!(entry.snapshot.phase.can_stop(), "该会话当前不能重新同步");
             ensure!(!entry.resync_pending, "该会话已经在重新同步");
+            if verification {
+                ensure!(
+                    entry.snapshot.phase == SessionPhase::WaitingVerification
+                        && entry.snapshot.target.platform == crate::core::Platform::Douyin,
+                    "播放状态已经变化，保留当前会话"
+                );
+            }
             if let Some(alert) = alert {
                 ensure!(
                     entry.snapshot.phase == SessionPhase::Playing
@@ -769,6 +807,9 @@ impl SessionManager {
                 entry.snapshot.phase = SessionPhase::RegisteringPlayer
             }
             PlaybackEvent::PlayerStarted { title, player_pid } => {
+                if player_pid == 0 || entry.snapshot.player_pid.is_some() {
+                    return;
+                }
                 entry.snapshot.phase = SessionPhase::AwaitingMedia;
                 entry.snapshot.player_pid = Some(player_pid);
                 entry.snapshot.title = bounded_text(&title, 512);
@@ -789,16 +830,19 @@ impl SessionManager {
                 entry.snapshot.title = bounded_text(&title, 512);
             }
             PlaybackEvent::Playing { title, player_pid } => {
+                // A retry creates a separate session. A stale confirmation
+                // cannot rebind this one, mark it played or write history.
+                if player_pid == 0
+                    || entry
+                        .snapshot
+                        .player_pid
+                        .is_some_and(|pid| pid != player_pid)
+                {
+                    return;
+                }
                 entry.has_played = true;
                 if entry.snapshot.phase != SessionPhase::Interrupted {
                     entry.snapshot.phase = SessionPhase::Playing;
-                }
-                if entry
-                    .snapshot
-                    .player_pid
-                    .is_some_and(|old| old != player_pid)
-                {
-                    entry.health.invalidate();
                 }
                 if entry.snapshot.player_pid.replace(player_pid).is_none() {
                     entry.snapshot.title = bounded_text(&title, 512);
@@ -980,6 +1024,7 @@ impl SessionManager {
             entry.snapshot.phase = SessionPhase::Cancelled;
         } else {
             entry.snapshot.phase = SessionPhase::Failed;
+            entry.needs_verification = crate::platforms::is_verification_required(&error);
             entry.snapshot.error = Some(bounded_text(&format!("{error:#}"), 512));
         }
         entry.snapshot.updated_at = Timestamp::now();
@@ -1114,6 +1159,32 @@ pub(crate) mod recovery_tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    #[cfg(feature = "gui")]
+    fn delayed_playing_event_cannot_claim_another_player() {
+        let (m, id, _) = alert_fixture();
+        let before = m.snapshot(&id).unwrap();
+        for event in [
+            PlaybackEvent::PlayerStarted {
+                title: "late".into(),
+                player_pid: 72,
+            },
+            PlaybackEvent::Playing {
+                title: "late".into(),
+                player_pid: 72,
+            },
+        ] {
+            m.on_playback(&id, event);
+            let row = m.snapshot(&id).unwrap();
+            assert_eq!(row.player_pid, before.player_pid);
+            assert_eq!(row.title, before.title);
+            assert_eq!(row.phase, SessionPhase::Playing);
+            assert!(m.health(&id).unwrap().alert.is_some());
+        }
+        m.stop(&id).unwrap();
+        wait_for(|| m.snapshot(&id).unwrap().phase.is_terminal());
     }
 
     #[test]

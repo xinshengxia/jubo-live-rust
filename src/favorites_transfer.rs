@@ -85,8 +85,10 @@ pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favori
             name.as_str(),
             "state.json"
                 | ".store.lock"
+                | "jubo-multiview.json"
                 | ".douyin-verify.lock"
                 | ".douyin-verify-last"
+                | "room-preferences.json"
                 | "ai"
                 | "credentials"
                 | "browser-login"
@@ -133,9 +135,11 @@ fn exporting_cannot_replace_the_active_state_or_managed_data() {
         root.join("STATE.JSON"),
         nested.join("test.json"),
         root.join(".store.lock"),
+        root.join("JUBO-MULTIVIEW.JSON"),
         root.join(".douyin-verify.lock"),
         cooldown.clone(),
         root.join(".DOUYIN-VERIFY-LAST"),
+        root.join("ROOM-PREFERENCES.JSON"),
     ] {
         assert!(write_favorites_export(root, &path, &[]).is_err());
     }

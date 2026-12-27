@@ -215,6 +215,92 @@ pub(crate) fn check_capabilities(executable: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn check_capabilities_with(executable: &Path, check_start: impl Fn() -> Result<()>) -> Result<()> {
+    let (success, output, truncated) = capture_help(executable, "--ao=help", check_start)?;
+    validate_capabilities(success, &output, truncated)
+}
+
+/// Read only WASAPI endpoint identifiers from mpv's device table. Labels
+/// are shown in the local editor and never persisted or written to logs.
+#[cfg(all(feature = "gui", any(windows, test)))]
+fn parse_devices(text: &str) -> Vec<(String, String)> {
+    let mut options = Vec::new();
+    for line in text.lines() {
+        let Some((id, label)) = line
+            .trim()
+            .strip_prefix('\'')
+            .and_then(|s| s.split_once('\''))
+        else {
+            continue;
+        };
+        if !crate::core::room_profiles::valid_wasapi_id(id)
+            || options
+                .iter()
+                .any(|(old, _): &(String, String)| old.eq_ignore_ascii_case(id))
+        {
+            continue;
+        }
+        let label = label
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or("");
+        let label: String = label.chars().filter(|c| !c.is_control()).take(96).collect();
+        options.push((
+            id.to_owned(),
+            if label.trim().is_empty() {
+                format!("输出设备 {}", options.len() + 1)
+            } else {
+                label
+            },
+        ));
+    }
+    options
+}
+
+/// Replace only the launcher's own default output. Do not add to the
+/// persisted advanced flags, which may already be at the 64-argument limit.
+#[cfg(feature = "gui")]
+pub(crate) fn pin_room_output(
+    arguments: &mut Vec<OsString>,
+    device: Option<&str>,
+    extra: &[String],
+    active: impl FnOnce(&str) -> bool,
+) {
+    let Some(id) = device.filter(|id| crate::core::room_profiles::valid_wasapi_id(id)) else {
+        return;
+    };
+    if extra
+        .iter()
+        .any(|arg| arg.starts_with("--ao=") || arg.starts_with("--audio-device="))
+    {
+        return;
+    }
+    if let Some(index) = arguments
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .position(|s| s == "--ao=openal")
+        && active(id)
+    {
+        arguments[index] = "--ao=wasapi".into();
+        arguments.insert(index + 1, format!("--audio-device={id}").into());
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn list_devices(executable: &Path) -> Result<Vec<(String, String)>> {
+    let (_, output, truncated) = capture_help(executable, "--audio-device=help", || Ok(()))?;
+    ensure!(!truncated, "mpv 设备列表过大。");
+    let devices = parse_devices(&String::from_utf8_lossy(&output));
+    ensure!(!devices.is_empty(), "未找到可用的 WASAPI 设备。");
+    Ok(devices)
+}
+
+#[cfg(windows)]
+fn capture_help(
+    executable: &Path,
+    mode: &'static str,
+    check_start: impl Fn() -> Result<()>,
+) -> Result<(bool, Vec<u8>, bool)> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -225,8 +311,13 @@ fn check_capabilities_with(executable: &Path, check_start: impl Fn() -> Result<(
     const MAX_BYTES: usize = 64 * 1024;
 
     check_start()?;
-    let mut child = Command::new(executable)
-        .args(["--no-config", "--load-scripts=no", "--ao=help"])
+    let mut command = Command::new(executable);
+    command.args(["--no-config", "--load-scripts=no"]);
+    if mode == "--audio-device=help" {
+        command.arg("--ao=wasapi");
+    }
+    let mut child = command
+        .arg(mode)
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW; no playback is opened.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -314,7 +405,92 @@ fn check_capabilities_with(executable: &Path, check_start: impl Fn() -> Result<(
     if let Some(error) = failure {
         return Err(error).context("无法读取 mpv 音频能力响应");
     }
-    validate_capabilities(status.success(), &output, truncated)
+    Ok((status.success(), output, truncated))
+}
+
+/// Overlap the usual OpenAL check with the first stream lookup. The held
+/// read-only file disallows replacement through this launch. No positive or
+/// negative result is cached across launches, player paths or settings.
+#[cfg(windows)]
+pub(crate) struct EarlyProbe {
+    executable: PathBuf,
+    _guard: std::fs::File,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready: std::sync::mpsc::Receiver<Result<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl EarlyProbe {
+    pub(crate) fn start(
+        executable: &Path,
+        preferences: &crate::core::PlaybackPreferences,
+    ) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::Ordering;
+        if !executable.is_absolute() || preferences.room_audio_device.is_some() {
+            return None;
+        }
+        let mut args = Vec::new();
+        append_defaults(&mut args, &preferences.mpv_extra_args);
+        args.extend(preferences.mpv_extra_args.iter().map(OsString::from));
+        if !output_policy(&args).require_openal {
+            return None;
+        }
+        packaged_profile(&std::env::current_exe().ok()?).ok()?;
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(executable)
+            .ok()?;
+        let path = executable.to_owned();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (tx, ready) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("mpv-audio-preflight".into())
+            .spawn(move || {
+                let _ = tx.send(check_capabilities_with(&path, || {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(crate::playback::LaunchCancelled.into());
+                    }
+                    Ok(())
+                }));
+            })
+            .ok()?;
+        Some(Self {
+            executable: executable.to_owned(),
+            _guard: guard,
+            cancelled,
+            ready,
+            worker: Some(worker),
+        })
+    }
+
+    fn finish(&self, check_start: impl Fn() -> Result<()>) -> Result<()> {
+        loop {
+            check_start()?;
+            match self
+                .ready
+                .recv_timeout(std::time::Duration::from_millis(25))
+            {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => bail!("mpv 音频能力检查提前结束"),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EarlyProbe {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Applies the mpv audio policy to one spawn. PotPlayer and every non-mpv
@@ -326,10 +502,15 @@ pub(crate) fn configure_launch(
     arguments: &[OsString],
     command: &mut Command,
     check_start: impl Fn() -> Result<()>,
+    probe: Option<&EarlyProbe>,
 ) -> Result<()> {
     let launcher = std::env::current_exe().context("无法定位启动器程序")?;
     configure_launch_at(player, &launcher, executable, arguments, command, |path| {
-        check_capabilities_with(path, check_start)
+        if let Some(probe) = probe.filter(|p| p.executable == path) {
+            probe.finish(check_start)
+        } else {
+            check_capabilities_with(path, check_start)
+        }
     })
 }
 
@@ -366,6 +547,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn endpoint_table_excludes_untrusted_arguments_and_duplicate_endpoints() {
+        let id = "wasapi/{00000000-0000-0000-0000-000000000001}";
+        let text = format!(
+            "  'auto' (system)\n  '{id}' (扬声器 (1))\n '{id}' (second)\n'wasapi/--option' (bad)\n"
+        );
+        assert_eq!(
+            parse_devices(&text),
+            [(id.to_owned(), "扬声器 (1)".to_owned())]
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn room_audio_requires_an_active_device_and_preserves_manual_choices() {
+        let id = format!("wasapi/{{{}}}", uuid::Uuid::nil());
+        let mut planned = Vec::new();
+        append_defaults(&mut planned, &[]);
+        planned.push("--".into());
+        let old = planned.clone();
+        pin_room_output(&mut planned, Some(&id), &[], |_| false);
+        assert_eq!(planned, old);
+        pin_room_output(&mut planned, Some(&id), &["--ao=openal".to_owned()], |_| {
+            panic!("manual")
+        });
+        pin_room_output(&mut planned, Some("--ao=null"), &[], |_| panic!("invalid"));
+        assert_eq!(planned, old);
+        pin_room_output(&mut planned, Some(&id), &[], |_| true);
+        assert_eq!(output_policy(&planned), OutputPolicy::default());
+        assert!(planned.iter().any(|arg| arg == "--ao=wasapi"));
+        assert_eq!(
+            planned[planned.len() - 2],
+            OsString::from(format!("--audio-device={id}"))
+        );
+        assert_eq!(planned.last().unwrap(), "--");
+    }
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -753,6 +972,58 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn preflight_result_is_owned_by_one_spawn_and_never_hides_an_error() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::sync_channel,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (tx, ready) = sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (finished, reaped) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            finished.send(flag.load(Ordering::Acquire)).unwrap();
+        });
+        let pending = EarlyProbe {
+            executable: path.clone(),
+            _guard: std::fs::File::open(&path).unwrap(),
+            cancelled: stop.clone(),
+            ready,
+            worker: Some(worker),
+        };
+        tx.send(Err(anyhow::anyhow!("missing output"))).unwrap();
+        drop(tx);
+        assert!(
+            pending
+                .finish(|| Err(crate::playback::LaunchCancelled.into()))
+                .unwrap_err()
+                .is::<crate::playback::LaunchCancelled>()
+        );
+        assert_eq!(
+            pending.finish(|| Ok(())).unwrap_err().to_string(),
+            "missing output"
+        );
+        assert!(pending.finish(|| Ok(())).is_err(), "single-use response");
+        drop(pending);
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(reaped.try_recv(), Ok(true));
+        let disabled = crate::core::PlaybackPreferences {
+            mpv_extra_args: vec!["--no-audio".into()],
+            ..Default::default()
+        };
+        assert!(EarlyProbe::start(&path, &disabled).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn launch_policy_guards_potplayer_and_non_openal_paths() {
         // The production wrapper must not require the packaged profile (or the
         // real probe) for PotPlayer and for explicitly overridden outputs.
@@ -763,6 +1034,7 @@ mod tests {
             &args(&["--ao=openal"]),
             &mut potplayer,
             || panic!("PotPlayer must not run the mpv probe"),
+            None,
         )
         .unwrap();
         assert_eq!(potplayer.get_envs().count(), 0);
@@ -774,6 +1046,7 @@ mod tests {
             &args(&["--ao=null"]),
             &mut mpv_override,
             || panic!("null output must not run the mpv probe"),
+            None,
         )
         .unwrap();
         assert_eq!(mpv_override.get_envs().count(), 0);

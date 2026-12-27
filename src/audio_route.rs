@@ -24,6 +24,49 @@ fn default_endpoint(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     result
 }
 
+/// Only pin active endpoints. Unplugged devices fall back to the user's
+/// ordinary audio route for this launch, without changing the saved choice.
+#[cfg(feature = "gui")]
+pub(crate) fn endpoint_active(device: &str) -> bool {
+    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    if !crate::core::room_profiles::valid_wasapi_id(device)
+        || unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err()
+    {
+        return false;
+    }
+    let active = (|| -> Option<bool> {
+        let enumerator = unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+        }
+        .ok()?;
+        let devices =
+            unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+        let requested = device.strip_prefix("wasapi/")?;
+        for index in 0..unsafe { devices.GetCount() }.ok()? {
+            let Ok(endpoint) = (unsafe { devices.Item(index) }) else {
+                continue;
+            };
+            let Ok(id) = (unsafe { endpoint.GetId() }) else {
+                continue;
+            };
+            let name = unsafe { id.to_string() }.ok();
+            unsafe { CoTaskMemFree(Some(id.0.cast())) };
+            if let Some(actual) = name.as_deref().and_then(|s| s.rsplit('.').next())
+                && actual.eq_ignore_ascii_case(requested)
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    })();
+    unsafe { CoUninitialize() };
+    active.unwrap_or(false)
+}
+
 pub(super) fn start(
     player: &Child,
     state: &Path,

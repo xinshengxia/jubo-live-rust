@@ -745,6 +745,7 @@ impl Launcher {
                             .changed()
                         {
                             self.quality = [Quality::Best, Quality::High, Quality::Low][value];
+                            self.favorite_view.explicit_quality = Some(self.quality);
                         }
                     }
                     1 => {

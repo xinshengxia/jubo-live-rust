@@ -118,11 +118,7 @@ impl Launcher {
                 self.fill_recent(name, target);
             }
             if let Some(shift) = ui.input(fresh_enter_shift) {
-                activate = Some(if shift {
-                    Player::PotPlayer
-                } else {
-                    Player::Mpv
-                });
+                activate = Some(shift.then_some(Player::PotPlayer));
             }
         }
         let action_enabled = selected.is_some();
@@ -136,7 +132,7 @@ impl Launcher {
         )
         .clicked()
         {
-            activate = Some(Player::Mpv);
+            activate = Some(Some(Player::Mpv));
         }
         if button(
             ui,
@@ -148,17 +144,12 @@ impl Launcher {
         )
         .clicked()
         {
-            activate = Some(Player::PotPlayer);
+            activate = Some(Some(Player::PotPlayer));
         }
         if let Some(player) = activate
             && let Some(index) = selected
         {
-            self.start_playback_with(
-                rows[index].1.clone(),
-                player,
-                self.launch_settings(),
-                context,
-            );
+            self.start_room(rows[index].1.clone(), Player::Mpv, player, context);
         }
         let label_width = 160.0;
         section_header(
@@ -173,7 +164,7 @@ impl Launcher {
                 host.min + vec2(label_width + 12.0, y),
                 vec2((width - label_width - 12.0).max(80.0), 24.0),
             ),
-            "双击或回车用 mpv，Shift+回车用 PotPlayer。",
+            "双击或回车按房间偏好打开，Shift+回车用 PotPlayer。",
             pal,
         );
         y += 24.0 + 8.0;
@@ -189,7 +180,7 @@ impl Launcher {
         self.set_launch_target(target);
         self.set_status(
             format!(
-                "已选中 {} · {}；双击或回车用 mpv 打开。",
+                "已选中 {} · {}，双击或回车按房间偏好打开。",
                 target.platform.label(),
                 name
             ),
@@ -207,7 +198,7 @@ impl Launcher {
         reveal: Option<usize>,
     ) {
         let mut area = child(ui, rect);
-        let mut open: Option<(usize, Player)> = None;
+        let mut open: Option<(usize, Option<Player>)> = None;
         let mut select: Option<usize> = None;
         scroll_area(&mut area, "recent-rows", |ui| {
             let client_width = ui.available_width();
@@ -270,16 +261,11 @@ impl Launcher {
                 if clicked_in_place(&response) {
                     select = Some(index);
                     if response.double_clicked() {
-                        open = Some((index, Player::Mpv));
+                        open = Some((index, None));
                     } else if response.has_focus()
                         && let Some(shift) = ui.input(fresh_enter_shift)
                     {
-                        let player = if shift {
-                            Player::PotPlayer
-                        } else {
-                            Player::Mpv
-                        };
-                        open = Some((index, player));
+                        open = Some((index, shift.then_some(Player::PotPlayer)));
                     }
                 }
                 let inner = 12.0;
@@ -396,7 +382,7 @@ impl Launcher {
                         response.scroll_to_me(None);
                     }
                     if clicked_in_place(&button) {
-                        open = Some((index, player));
+                        open = Some((index, Some(player)));
                     }
                 }
             }
@@ -411,8 +397,7 @@ impl Launcher {
         if let Some((index, player)) = open
             && let Some((_, target, _)) = rows.get(index)
         {
-            let settings = self.launch_settings();
-            self.start_playback_with(target.clone(), player, settings, context);
+            self.start_room(target.clone(), Player::Mpv, player, context);
         }
     }
 

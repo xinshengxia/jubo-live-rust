@@ -787,7 +787,7 @@ fn task_view_active(foreground: Hwnd, pid: u32) -> bool {
 
 // The shell cloaks windows on an inactive virtual desktop without clearing
 // WS_VISIBLE. Query DWM independently of Win32 visibility and foreground.
-fn window_cloaked(window: Hwnd) -> Option<bool> {
+pub(crate) fn window_cloaked(window: Hwnd) -> Option<bool> {
     type DwmGetWindowAttribute = unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32;
     static GET_ATTRIBUTE: OnceLock<Option<DwmGetWindowAttribute>> = OnceLock::new();
     const DWMWA_CLOAKED: u32 = 14;

@@ -43,12 +43,15 @@ pub mod badges;
 pub mod data_page;
 mod favorite_entry;
 pub mod file_dialog;
+mod multi;
 pub mod observations;
+mod room_options;
 mod sessions_page;
 pub mod theme;
 mod tool_setup;
 mod ui_shot;
 mod updater;
+mod verification_return;
 pub use updater::update_from_cli;
 
 pub fn update_mpv_from_cli(data: PathBuf) -> Result<()> {
@@ -198,10 +201,19 @@ pub fn run_ui_shot(data_root: PathBuf, options: UiShotOptions) -> Result<()> {
                 ];
                 for (index, entry) in launcher.snapshot.favorites.iter().enumerate() {
                     let key = badges::room_key(&entry.target);
+                    launcher.badge_times.insert(key.clone(), health_now());
                     launcher
                         .badges
                         .insert(key, badges::Badge::from_state(states[index % states.len()]));
                 }
+            }
+            if std::env::var_os("LIVE_HUB_UI_SHOT_ROOM_SETTINGS").is_some()
+                && let Some(entry) = launcher.snapshot.favorites.first().cloned()
+            {
+                launcher.open_room_settings(entry);
+            }
+            if std::env::var_os("LIVE_HUB_UI_SHOT_LIVE_ONLY").is_some() {
+                launcher.favorite_view.live_only = true;
             }
             if let Some(dark) = dark {
                 launcher.dark = dark;
@@ -389,7 +401,7 @@ impl Page {
     /// Idle footer hint shown while no action has produced a status message.
     pub fn idle_hint(self) -> &'static str {
         match self {
-            Self::Favorites => "输入房间或选择收藏，回车用 mpv 打开。",
+            Self::Favorites => "点上方平台可单独查看，点「全部平台」可合并四个平台的收藏。",
             Self::Recent => "选择一条记录，可用 mpv 或 PotPlayer 打开。",
             Self::Lookup => "输入昵称、房间链接或抖音号，回车查询。",
             Self::Sessions => "选择会话后可按原播放器和参数重新打开。",
@@ -789,6 +801,7 @@ struct Snapshot {
     root: PathBuf,
     settings: Settings,
     favorites: Vec<Favorite>,
+    room_profiles: Arc<room_options::Profiles>,
     history: Vec<HistoryEntry>,
     credentials: CredentialState,
     ai_config: Option<crate::ai::AiConfig>,
@@ -806,6 +819,7 @@ impl Snapshot {
             root: store.root().to_owned(),
             settings: store.settings().clone(),
             favorites: store.favorites().to_vec(),
+            room_profiles: Arc::new(room_options::Profiles::from_store(store)),
             history: store.history().to_vec(),
             credentials: credential_state(store.root()),
             ai_config,
@@ -824,9 +838,11 @@ struct SessionLaunch {
 
 enum StoreAction {
     AddFavorite(String, Target),
+    SaveRoom(Box<crate::core::room_profiles::RoomEdit>),
     RemoveFavorite(Favorite),
     RestoreFavorite(Favorite),
     PrepareFavoritesExport(PathBuf),
+    SaveMulti(crate::multiview::Group),
     RecordPlay(String, Target),
     SavePlayerPath(file_dialog::ToolKind, PathBuf, Option<u64>),
     SaveFont(Option<String>, Option<u8>),
@@ -876,6 +892,7 @@ enum ImportKind {
 }
 
 enum Event {
+    RoomProfileSaved(Result<(), String>),
     ToolSetup {
         id: u64,
         tool: file_dialog::ToolKind,
@@ -1012,6 +1029,7 @@ enum LoginUpdate {
         stamp: Option<String>,
     },
     Saved(login::LoginHealth),
+    DouyinSavedStamp(Option<String>),
     BrowserRows {
         search_id: u64,
         search_text: String,
@@ -1028,6 +1046,7 @@ struct Launcher {
     page: Page,
     /// Selected card in the favourites grid.
     favorite_selected: Option<usize>,
+    favorite_view: room_options::FavoriteView,
     /// Selected row in the recent-play list.
     recent_selected: Option<Target>,
     /// Selected candidate in the lookup result list.
@@ -1044,6 +1063,7 @@ struct Launcher {
     player_edit: Player,
     /// Selected row on the "观看会话" page (session id).
     session_selected: Option<String>,
+    multi: multi::Panel,
     health_prompts: bool,
     health_notice: Option<(String, String)>,
     monitoring_playback: bool,
@@ -1153,6 +1173,8 @@ struct Launcher {
     recent_start: Option<(std::time::Instant, String)>,
     playback_draft: PlaybackPreferences,
     login_generation: u64,
+    verification_return: Option<verification_return::RoomReturn>,
+    verification_notice: Option<String>,
     login_cancel: Option<login::Cancellation>,
     login_capture: Arc<AtomicBool>,
     login_busy: bool,
@@ -1223,6 +1245,7 @@ struct Launcher {
     badge_notes: BTreeMap<String, badges::BadgeNote>,
     badge_times: BTreeMap<String, u64>,
     badge_pending: BTreeSet<String>,
+    badge_scan: badges::BadgeScan,
     visible_badges: BTreeMap<String, Target>,
     /// Test seam: headless constructors keep this off so no platform request is
     /// ever made by a test; the native launcher turns it on.
@@ -1285,6 +1308,7 @@ impl Launcher {
             brand_texture,
             page: Page::Favorites,
             favorite_selected: None,
+            favorite_view: room_options::FavoriteView::default(),
             recent_selected: None,
             lookup_selected: None,
             launch_danmaku: 0,
@@ -1294,6 +1318,7 @@ impl Launcher {
             danmaku_tab: 0,
             player_edit: Player::Mpv,
             session_selected: None,
+            multi: multi::Panel::default(),
             health_prompts: true,
             health_notice: None,
             monitoring_playback: false,
@@ -1354,6 +1379,8 @@ impl Launcher {
             session_launch: BTreeMap::new(),
             recent_start: None,
             login_generation: 0,
+            verification_return: None,
+            verification_notice: None,
             login_cancel: None,
             login_capture: Arc::new(AtomicBool::new(false)),
             login_busy: false,
@@ -1419,6 +1446,7 @@ impl Launcher {
             badge_notes: BTreeMap::new(),
             badge_times: BTreeMap::new(),
             badge_pending: BTreeSet::new(),
+            badge_scan: badges::BadgeScan::default(),
             visible_badges: BTreeMap::new(),
             badge_networking: false,
             web_assist_pending: false,
@@ -1501,6 +1529,7 @@ impl Launcher {
             self.logout_confirm = None;
             self.account_details = None;
             self.favorite_delete_confirm = None;
+            self.favorite_view.close_editor();
             if self.page == Page::Favorites {
                 self.room_draft_platform =
                     (!self.room_input.trim().is_empty()).then_some(self.platform);
@@ -1540,6 +1569,7 @@ impl Launcher {
     }
 
     fn poll_events(&mut self) {
+        self.clear_stale_verification();
         let updates: Vec<_> = self.session_events.try_iter().collect();
         // A resync creates its replacement inside SessionManager, without a GUI
         // start callback. Capture the original settings before attaching an overlay.
@@ -1563,6 +1593,19 @@ impl Launcher {
         }
         for snapshot in updates {
             self.record_observations_from_snapshot(&snapshot);
+            if snapshot.target.platform == Platform::Douyin
+                && matches!(
+                    snapshot.phase,
+                    SessionPhase::Failed | SessionPhase::WaitingVerification
+                )
+                && self
+                    .recent_start
+                    .as_ref()
+                    .is_some_and(|(_, id)| *id == snapshot.id)
+                && self.sessions.douyin_verification_needed(&snapshot.id)
+            {
+                self.verification_notice = Some(snapshot.id.clone());
+            }
             let active = current.iter().any(|session| {
                 session.id == snapshot.id
                     && session.player_pid == snapshot.player_pid
@@ -1586,12 +1629,17 @@ impl Launcher {
                 );
                 let overlay = if enabled {
                     let state = self.sessions.overlay_state_path(&snapshot.id, pid);
+                    let room_sc = self
+                        .session_launch
+                        .get(&snapshot.id)
+                        .and_then(|launch| launch.settings.overlay.room_sc_mode);
                     launch_overlay(
                         &snapshot.target,
                         snapshot.player,
                         pid,
                         &self.snapshot.root,
                         state.as_deref(),
+                        room_sc,
                     )
                 } else {
                     OverlayLaunch::Disabled
@@ -1819,6 +1867,7 @@ impl Launcher {
                 Event::FavoriteRemoved(entry) => {
                     self.favorite_undo = Some((entry, std::time::Instant::now()));
                 }
+                Event::RoomProfileSaved(result) => self.favorite_view.save_result(result),
                 Event::AiSettingsFeedback(result) => {
                     if std::mem::take(&mut self.ai_action_pending) && self.ai_settings_open {
                         self.ai_dialog_message = Some(match result {
@@ -1904,7 +1953,14 @@ impl Launcher {
                     {
                         self.invalidate_data_snapshot();
                     }
+                    self.favorite_view.refreshed(&snapshot.room_profiles);
                     self.snapshot = snapshot;
+                    if let Some(ticket) = &self.verification_return
+                        && ticket.complete
+                        && ticket.stamp != credential_stamp(&self.snapshot.root, Platform::Douyin)
+                    {
+                        self.verification_return = None;
+                    }
                     if let Some(id) = resume_room {
                         self.resume_room_after_save(id, &message);
                         continue;
@@ -2335,6 +2391,14 @@ impl Launcher {
                             }
                             self.search_caption = format!("抖音网页搜索 · {count} 个候选");
                         }
+                        LoginUpdate::DouyinSavedStamp(stamp) => {
+                            if platform == Platform::Douyin
+                                && let Some(pending) = self.verification_return.as_mut()
+                                && pending.generation == id
+                            {
+                                pending.stamp = stamp;
+                            }
+                        }
                         LoginUpdate::Saved(health) => {
                             self.search_cache.clear();
                             if self.searching {
@@ -2368,6 +2432,7 @@ impl Launcher {
                         }
                         LoginUpdate::Done { message, error } => {
                             self.login_busy = false;
+                            self.finish_verification_return(id, platform, error);
                             self.login_active = None;
                             self.login_qr = None;
                             self.login_image = None;
@@ -2497,6 +2562,9 @@ impl Launcher {
         if let StoreAction::CredentialImport(platform, _) | StoreAction::AccountLogout(platform) =
             &action
         {
+            if *platform == Platform::Douyin {
+                self.verification_return = None;
+            }
             self.invalidate_login_health(*platform);
             self.search_cache.clear();
             self.cancel_search();
@@ -2536,7 +2604,7 @@ impl Launcher {
     }
 
     fn start_playback(&mut self, target: Target, context: &egui::Context) {
-        self.start_playback_with(target, self.player, self.launch_settings(), context);
+        self.start_room(target, self.player, None, context);
     }
 
     /// Shared launch path for the current preferences and for "重新打开", which
@@ -2594,6 +2662,8 @@ impl Launcher {
         });
         match result {
             Ok(id) => {
+                self.verification_return = None;
+                self.verification_notice = None;
                 self.recent_start = Some((std::time::Instant::now(), id.clone()));
                 self.session_overlay.insert(id.clone(), overlay_enabled);
                 self.session_launch.insert(id.clone(), launch);
@@ -2637,7 +2707,10 @@ impl Launcher {
         self.room_draft_platform = (self.page != Page::Favorites).then_some(target.platform);
         self.platform = target.platform;
         self.room_input = target.room.clone();
-        self.quality = target.quality;
+        self.quality = self
+            .favorite_view
+            .explicit_quality
+            .unwrap_or(target.quality);
         self.favorite_selected = self
             .snapshot
             .favorites
@@ -2651,7 +2724,7 @@ impl Launcher {
         self.request_room_badge(target);
         self.set_status(
             format!(
-                "已填入 {} · {}，按回车用 mpv 播放，Shift+回车用 PotPlayer 播放。",
+                "已填入 {} · {}，回车按房间偏好打开，Shift+回车用 PotPlayer。",
                 target.platform.label(),
                 name
             ),
@@ -3675,6 +3748,7 @@ fn launch_overlay(
     player_pid: u32,
     data_root: &Path,
     mpv_state: Option<&Path>,
+    room_sc: Option<ScMode>,
 ) -> OverlayLaunch {
     if !cfg!(windows) {
         return OverlayLaunch::UnsupportedSystem;
@@ -3690,7 +3764,14 @@ fn launch_overlay(
         Ok(executable) => executable,
         Err(error) => return OverlayLaunch::Failed(format!("无法定位当前程序：{error}")),
     };
-    spawn_overlay_child(&executable, &arguments, player, mpv_state)
+    spawn_overlay_child(
+        &executable,
+        &arguments,
+        player,
+        mpv_state,
+        player_pid,
+        room_sc,
+    )
 }
 
 /// Attach this mpv session's state to the overlay child without publishing
@@ -3702,6 +3783,7 @@ pub fn configure_overlay_mpv_state(
 ) {
     // Never inherit a different player's session from the parent environment.
     command.env_remove(crate::overlay::ENV_MPV_STATE);
+    command.env_remove(crate::overlay::ENV_ROOM_SC);
     if player == Player::Mpv
         && let Some(path) = state.filter(|path| path.is_absolute())
     {
@@ -3715,11 +3797,19 @@ fn spawn_overlay_child(
     arguments: &[OsString],
     player: Player,
     mpv_state: Option<&Path>,
+    player_pid: u32,
+    room_sc: Option<ScMode>,
 ) -> OverlayLaunch {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut command = Command::new(executable);
     configure_overlay_mpv_state(&mut command, player, mpv_state);
+    if let Some(mode) = room_sc {
+        command.env(
+            crate::overlay::ENV_ROOM_SC,
+            crate::overlay::room_sc_token(player_pid, mode),
+        );
+    }
     command
         .args(arguments)
         .stdin(Stdio::null())
@@ -3740,6 +3830,8 @@ fn spawn_overlay_child(
     _arguments: &[OsString],
     _player: Player,
     _mpv_state: Option<&Path>,
+    _player_pid: u32,
+    _room_sc: Option<ScMode>,
 ) -> OverlayLaunch {
     OverlayLaunch::UnsupportedSystem
 }
@@ -3805,6 +3897,12 @@ fn spawn_store_worker(
                     .add_favorite(name, target)
                     .map(|_| "收藏已保存。".to_owned())
                     .map_err(|error| format!("保存收藏失败：{error:#}")),
+                StoreAction::SaveRoom(edit) => {
+                    let saved = store.save_room_profile(*edit)
+                        .map_err(|error| format!("房间设置保存失败：{error:#}"));
+                    let _ = sender.send(Event::RoomProfileSaved(saved.clone()));
+                    saved.map(|_| "房间设置已保存，下次打开该房间时生效。".to_owned())
+                }
                 StoreAction::RemoveFavorite(entry) => match store.remove_favorite_if_unchanged(&entry) {
                     Ok(true) => {
                         removed = Some(entry);
@@ -3818,6 +3916,9 @@ fn spawn_store_worker(
                     Ok(false) => Ok("该房间已有收藏，已保留现有名称和画质。".into()),
                     Err(error) => Err(format!("恢复收藏失败：{error:#}")),
                 },
+                StoreAction::SaveMulti(group) => group.save(store.root())
+                    .map(|()| format!("已保存 {} 场直播。下次在多看管理中打开。", group.rooms.len()))
+                    .map_err(|_| "无法保存组合，原文件已保留。请检查数据目录或已有组合。".to_owned()),
                 StoreAction::RecordPlay(name, target) => store
                     .record_play(name, target)
                     .map(|_| "播放历史已更新。".to_owned())
@@ -4811,7 +4912,13 @@ mod tests {
         ] {
             let mut command = std::process::Command::new("synthetic-overlay");
             command.env(key, "stale");
+            command.env(crate::overlay::ENV_ROOM_SC, "100:badge");
             configure_overlay_mpv_state(&mut command, player, candidate);
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == crate::overlay::ENV_ROOM_SC && value.is_none())
+            );
             assert_eq!(
                 command
                     .get_envs()

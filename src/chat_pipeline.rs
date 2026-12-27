@@ -5,6 +5,22 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// Upper bound on ordinary reservations that can mature during one wait.
+/// Delaying comments to match playback does not increase the admission rate.
+pub fn adaptive_chat_capacity(capacity: usize, wait_ms: u16, rate: f64) -> usize {
+    let rate = if rate.is_finite() {
+        rate.clamp(1.0, 120.0)
+    } else {
+        1.0
+    };
+    let slots = (rate * f64::from(wait_ms.min(1000)) / 1000.0).ceil() as usize;
+    capacity.min(slots).max(1)
+}
+
+pub fn fine_delay(current_ms: u16, direction: i32) -> u16 {
+    (i32::from(current_ms) + direction.signum() * 100).clamp(0, 15_000) as u16
+}
+
 /// Normalises text for duplicate detection only: runs of whitespace collapse,
 /// full-width ASCII becomes half-width and the result is lower-cased. The first
 /// message keeps its original text; only the merge key is normalised.
@@ -29,7 +45,8 @@ pub fn normalize_for_merge(text: &str) -> String {
         }
         output.push(character);
     }
-    output.to_ascii_lowercase()
+    output.make_ascii_lowercase();
+    output
 }
 #[derive(Clone)]
 pub struct PendingMessage {
@@ -68,7 +85,7 @@ pub struct AdmissionGate {
     capacity: usize,
     reservations: VecDeque<f64>,
     last_slot: Option<f64>,
-    queue_wait: f64,
+    queue_wait_ms: u16,
 }
 
 impl AdmissionGate {
@@ -100,7 +117,7 @@ impl AdmissionGate {
             capacity: usize::from(queue_capacity.max(1)),
             reservations: VecDeque::new(),
             last_slot: None,
-            queue_wait: f64::from(queue_wait_ms) / 1000.0,
+            queue_wait_ms,
         }
     }
 
@@ -132,7 +149,11 @@ impl AdmissionGate {
             return Some(0.0);
         }
         let delay = slot - now;
-        if delay > self.queue_wait + EPSILON || self.reservations.len() >= self.capacity {
+        let capacity =
+            adaptive_chat_capacity(self.capacity, self.queue_wait_ms, f64::from(self.rate));
+        if delay > f64::from(self.queue_wait_ms) / 1000.0 + EPSILON
+            || self.reservations.len() >= capacity
+        {
             return None;
         }
         self.reservations.push_back(slot);
@@ -215,7 +236,9 @@ impl ChatPipeline {
     /// keyed by id — e.g. the overlay's highlight colour set — must key it off
     /// the *returned* id, never the wire id, or merged messages lose that state.
     pub fn admit(&mut self, message: DanmakuMessage, now: f64) -> Option<PendingMessage> {
-        self.admit_inner(message, now, String::new(), true).ok()
+        self.admit_inner(message, now, String::new(), true, || None)
+            .ok()
+            .map(|(pending, _)| pending)
     }
 
     /// Only the display copy needs a stable sprite key when merging is off.
@@ -227,12 +250,27 @@ impl ChatPipeline {
         prefix: String,
         has_capacity: bool,
     ) -> Result<PendingMessage, AdmissionSkip> {
-        let mut pending = self.admit_inner(message, now, prefix, has_capacity)?;
+        self.admit_with_priority(message, now, prefix, has_capacity, || None)
+            .map(|(pending, _)| pending)
+    }
+
+    /// Request a weaker slot only when the normal gate is full. Its original
+    /// time is preserved so a burst of pins cannot exceed the configured rate.
+    pub(crate) fn admit_with_priority(
+        &mut self,
+        message: DanmakuMessage,
+        now: f64,
+        prefix: String,
+        has_capacity: bool,
+        fallback: impl FnOnce() -> Option<(usize, f64)>,
+    ) -> Result<(PendingMessage, Option<usize>), AdmissionSkip> {
+        let (mut pending, replaced) =
+            self.admit_inner(message, now, prefix, has_capacity, fallback)?;
         if !self.settings.merge_duplicates {
             self.sequence = self.sequence.wrapping_add(1);
             pending.message.id = format!("local-chat-{}", self.sequence);
         }
-        Ok(pending)
+        Ok((pending, replaced))
     }
 
     /// A settings reload rechecks in-flight and queued messages without
@@ -260,7 +298,8 @@ impl ChatPipeline {
         now: f64,
         prefix: String,
         has_capacity: bool,
-    ) -> Result<PendingMessage, AdmissionSkip> {
+        fallback: impl FnOnce() -> Option<(usize, f64)>,
+    ) -> Result<(PendingMessage, Option<usize>), AdmissionSkip> {
         if !self.allows_message(&message) {
             return Err(AdmissionSkip::Dropped);
         }
@@ -286,12 +325,24 @@ impl ChatPipeline {
         }
         // A rejected first message has no visible recipient for later repeats.
         // Existing groups can still merge while the queue is full.
-        if !has_capacity {
-            return Err(AdmissionSkip::Dropped);
-        }
-        let queued = match self.gate.as_mut() {
-            Some(gate) => gate.admit(now).ok_or(AdmissionSkip::Dropped)?,
-            None => 0.0,
+        let ready = now + f64::from(self.settings.delay_ms) / 1000.0;
+        let queued = match (has_capacity, self.gate.as_mut()) {
+            (false, _) => None,
+            (true, Some(gate)) => gate.admit(now),
+            (true, None) => Some(0.0),
+        };
+        let (release_at, replaced) = if let Some(wait) = queued {
+            (ready + wait, None)
+        } else {
+            let (index, slot) = fallback().ok_or(AdmissionSkip::Dropped)?;
+            // A stale slot must not shorten an intentional playback delay or
+            // overrun a newly reduced wait limit.
+            if !(slot >= ready
+                && slot <= ready + f64::from(self.settings.queue_wait_ms) / 1000.0 + 1e-9)
+            {
+                return Err(AdmissionSkip::Dropped);
+            }
+            (slot, Some(index))
         };
         if let Some(key) = key {
             self.sequence = self.sequence.wrapping_add(1);
@@ -304,7 +355,8 @@ impl ChatPipeline {
                     first: now,
                 },
             );
-            if self.groups.len() > 1024 {
+            if self.groups.len() > 2688 {
+                // delayed queue plus active flights
                 if let Some(key) = self
                     .groups
                     .iter()
@@ -315,15 +367,29 @@ impl ChatPipeline {
                 }
             }
         }
-        Ok(PendingMessage {
-            message,
-            release_at: now + f64::from(self.settings.delay_ms) / 1000.0 + queued,
-        })
+        Ok((
+            PendingMessage {
+                message,
+                release_at,
+            },
+            replaced,
+        ))
     }
     /// Updates the arrival delay without touching merge/gate state (used by the
     /// legacy delay hotkeys while the overlay is running).
     pub fn set_delay_ms(&mut self, delay_ms: u16) {
         self.settings.delay_ms = delay_ms.min(15_000);
+    }
+
+    // Playback delay is independent of the short rate queue. A single
+    // fixed 128-item limit starves a long, otherwise valid delayed stream.
+    pub(crate) fn display_capacity(&self) -> usize {
+        let rate = self
+            .gate
+            .as_ref()
+            .map_or(120.0, |gate| f64::from(gate.rate));
+        let delayed = (rate * f64::from(self.settings.delay_ms) / 1000.0).ceil() as usize;
+        (128 + delayed).min(2048)
     }
 
     /// Keep local merge IDs unique across a settings reload. A queued or
@@ -382,12 +448,22 @@ impl ChatPipeline {
             image_large: false,
         })
     }
+    pub(crate) fn forget_replaced(&mut self, id: &str) {
+        if self.counts.remove(id).is_some() {
+            self.groups.retain(|_, group| group.id != id);
+        }
+    }
+
     pub fn count(&self, id: &str) -> u32 {
         self.counts.get(id).copied().unwrap_or(1)
     }
     pub fn retain<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
         let keep: BTreeSet<_> = ids.collect();
         self.retain_ids(&keep);
+    }
+
+    pub(crate) fn has_display_groups(&self) -> bool {
+        !self.counts.is_empty()
     }
 
     pub(crate) fn retain_ids(&mut self, keep: &BTreeSet<&str>) {

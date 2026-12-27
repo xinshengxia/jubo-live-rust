@@ -3,6 +3,7 @@ local metrics = assert(loadfile("assets/lua/session-metrics.lua"))
 local reload = assert(loadfile("assets/lua/live-resync.lua"))
 local props = {
     ["options/script-opts"] = {live_title_state_file="synthetic"},
+    ["track-list"] = {{type="video", selected=true}},
     pid=17, path="synthetic-stream", ["time-pos"]=10, ["demuxer-cache-duration"]=4,
 }
 local events, messages, timers, bindings = {}, {}, {}, {}
@@ -21,8 +22,8 @@ function mp.add_key_binding(_,name,fn) bindings[name]=fn end
 function mp.remove_key_binding(name) bindings[name]=nil end
 function mp.osd_message() end
 function mp.register_script_message(k,f) messages[k]=f end
-function mp.commandv(k,name,value)
-    if k=="script-message" then messages[name](value)
+function mp.commandv(k,name,value,serial,entry)
+    if k=="script-message" then messages[name](value,serial,entry)
     elseif k=="loadfile" then
         assert(name=="synthetic-stream" and value=="replace")
         opens=opens+1
@@ -223,6 +224,33 @@ for _,case in ipairs({"replace","index","legacy","late","current","empty"}) do
     end
 end
 
+-- A real relay wait may last several minutes. Exercise the timer without
+-- opening a browser, sleeping or relying on the player's wall clock.
+for _,after in ipairs({"ONLINE","VERIFICATION123"}) do
+    events,timers,bindings={},{},{}
+    props={path="original",entry_id=7,["options/script-opts"]={
+        live_title_state_file="room",live_title_relay_file="relay"}}
+    local status,actions="VERIFICATION",0
+    io.open=function(name,mode)
+        assert(mode=="rb")
+        return {read=function() return name=="relay" and status or "LIVE" end,close=function() end}
+    end
+    function mp.commandv(name)
+        if name=="loadfile" then actions=actions+1 else assert(name=="script-message") end
+        return true
+    end
+    reload()
+    emit("start-file")
+    advance(590)
+    emit("end-file","error")
+    props.path=nil
+    advance(20)
+    assert(actions==0 and bindings.reload,"wait for manual verification without reconnect storms")
+    status=after
+    advance(4)
+    assert(actions==1,"release the wait after a valid result or invalid hint")
+end
+
 -- Exercise the real ownership message between resync and the title script.
 local title = assert(loadfile("assets/lua/live-title.lua"))
 for _,custom in ipairs({false,true}) do
@@ -245,17 +273,22 @@ for _,custom in ipairs({false,true}) do
         if messages[name] then messages[name](value) end
     end
     mp.msg={info=function() end}
-    local state="OFFLINE"
+    local state,relay,osd="OFFLINE","",nil
+    function mp.osd_message(text) osd=text end
     props["options/script-opts"].live_title_base_file="base"
+    props["options/script-opts"].live_title_relay_file="relay"
     io.open=function(name,mode)
         assert(mode=="rb")
-        local value = name=="base" and "anchor - stream" or state
+        local value = name=="base" and "anchor - stream" or name=="relay" and relay or state
         return {read=function() return value end,seek=function() return #value end,close=function() end}
     end
     title()
     reload()
     loaded("synthetic-stream")
     props.width,props.height=nil,nil
+    relay="VERIFICATION"; timers[2]()
+    assert(props.title=="anchor - stream  [等待网页验证]" and osd:find("观看会话",1,true))
+    relay=""
     timers[2]()
     assert(props.title=="anchor - stream  [已下播]","waiting for video still shows the room status")
     state="LIVE";timers[2]()

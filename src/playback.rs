@@ -326,6 +326,8 @@ impl RelayTelemetry {
 struct ControlState {
     startup: crate::startup::Trace,
     metrics: Mutex<crate::player_metrics::PlayerMetrics>,
+    trail: Mutex<crate::playback_trace::Trail>,
+    cli_history_root: Option<PathBuf>,
     // Starting -> Running or Cancelled. Cancellation cannot cross the atomic
     // transition to Running and accidentally stop an already playing session.
     lifecycle: AtomicU8,
@@ -336,6 +338,15 @@ struct ControlState {
 pub struct PlaybackControl(Arc<ControlState>);
 
 impl PlaybackControl {
+    /// The CLI returns before media is ready. Only its existing per-player
+    /// helper may commit history. Desktop sessions own their own history.
+    pub fn for_cli(root: PathBuf) -> Self {
+        Self(Arc::new(ControlState {
+            cli_history_root: Some(root),
+            ..Default::default()
+        }))
+    }
+
     /// Private session path for the matching overlay child. Never include it
     /// in the public launch result or logs.
     pub fn mpv_state_path(&self) -> Option<PathBuf> {
@@ -394,6 +405,29 @@ impl PlaybackControl {
     pub fn is_stop_requested(&self) -> bool {
         self.0.stop.load(Ordering::Acquire)
     }
+    #[cfg(feature = "gui")]
+    pub(crate) fn record_incident(&self, dir: &Path, message: &str) -> bool {
+        let now = Instant::now();
+        let before = self
+            .0
+            .trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before(now);
+        // A fresh correlation ID is unrelated to any playback credential.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let line = format!("incident={id} {message} {before}");
+        let saved = crate::diag::append(dir, "avsync", crate::diag::Level::Info, &line);
+        if saved {
+            self.0
+                .trail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enable_followup(now, id);
+        }
+        saved
+    }
+
     pub fn is_running(&self) -> bool {
         self.0.lifecycle.load(Ordering::Acquire) == 1
     }
@@ -943,6 +977,7 @@ fn style_resources() -> Result<PathBuf> {
 }
 
 fn prepare_styled_potplayer(player: &Path, control: &PlaybackControl) -> Result<PathBuf> {
+    control.check_start()?;
     let package = style_resources()?;
     let script = package.join("Prepare-PotPlayer.ps1");
     ensure!(
@@ -1010,11 +1045,87 @@ fn select_potplayer_style(
     }
 }
 
+// Preparing a local, optional skin does not depend on room resolution.
+// Cancellation of either stage must still leave no player or helper behind.
+struct PendingStyle {
+    worker: PlaybackControl,
+    result: mpsc::Receiver<Result<PathBuf>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl PendingStyle {
+    fn start(
+        executable: &Path,
+        prepare: impl FnOnce(&Path, &PlaybackControl) -> Result<PathBuf> + Send + 'static,
+    ) -> Option<Self> {
+        let (tx, result) = mpsc::sync_channel(1);
+        let worker = PlaybackControl::default();
+        let worker_control = worker.clone();
+        let path = executable.to_owned();
+        let join = thread::Builder::new()
+            .name("pot-appearance".into())
+            .spawn(move || {
+                let _ = tx.send(prepare(&path, &worker_control));
+            })
+            .ok()?;
+        Some(Self {
+            worker,
+            result,
+            join: Some(join),
+        })
+    }
+
+    fn finish(&self, control: &PlaybackControl) -> Result<PathBuf> {
+        loop {
+            control.check_start()?;
+            match self.result.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => bail!("PotPlayer 外观准备提前结束"),
+            }
+        }
+    }
+}
+impl Drop for PendingStyle {
+    fn drop(&mut self) {
+        self.worker.cancel_start();
+        if let Some(worker) = self.join.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct FirstLookup {
+    style: Option<PendingStyle>,
+    #[cfg(windows)]
+    audio: Option<crate::mpv_audio::EarlyProbe>,
+}
+
+impl FirstLookup {
+    fn take(pending: &Mutex<Self>) -> Self {
+        std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 pub fn spawn_plan(plan: &PlaybackPlan) -> Result<Child> {
     spawn_plan_checked(plan, || Ok(()))
 }
 
 fn spawn_plan_checked(plan: &PlaybackPlan, check_start: impl Fn() -> Result<()>) -> Result<Child> {
+    spawn_prepared(
+        plan,
+        check_start,
+        #[cfg(windows)]
+        None,
+    )
+}
+
+fn spawn_prepared(
+    plan: &PlaybackPlan,
+    check_start: impl Fn() -> Result<()>,
+    #[cfg(windows)] probe: Option<crate::mpv_audio::EarlyProbe>,
+) -> Result<Child> {
     check_start()?;
     let mut process = command(&plan.executable);
     if plan.player == Player::Mpv {
@@ -1029,6 +1140,7 @@ fn spawn_plan_checked(plan: &PlaybackPlan, check_start: impl Fn() -> Result<()>)
         &plan.arguments,
         &mut process,
         &check_start,
+        probe.as_ref(),
     )?;
     #[cfg(windows)]
     if plan.player == Player::PotPlayer {
@@ -1347,8 +1459,14 @@ fn supervise_controlled(
     let display_metrics = control.mpv_state_path();
     let mut next_display_sample = Instant::now();
     let mut next_readiness_sample = Instant::now();
+    let readiness_start = next_readiness_sample;
+    let mut pot_progress = crate::player_metrics::PotProgressGate::default();
     let mut playback_reported = false;
-    if let Some(relay_url) = relay_url {
+    // The desktop also records bounded direct-stream samples. They must not
+    // be passed to relay-only stall detection, which needs transfer evidence.
+    if relay_url.is_some()
+        || (control.0.cli_history_root.is_none() && crate::diag::is_initialized())
+    {
         let stop = telemetry_stop.clone();
         let observer = observer.clone();
         let player_pid = player.id();
@@ -1364,7 +1482,9 @@ fn supervise_controlled(
                     && !control.is_stop_requested()
                 {
                     let requested = Instant::now();
-                    let statistics = crate::relay::query_statistics(&relay_url).ok();
+                    let statistics = relay_url
+                        .as_ref()
+                        .and_then(|url| crate::relay::query_statistics(url).ok());
                     if stop.load(Ordering::Acquire) || !control.is_running() {
                         break;
                     }
@@ -1390,10 +1510,30 @@ fn supervise_controlled(
                         }
                     }
                     if !stop.load(Ordering::Acquire) && control.is_running() {
-                        notify(
-                            &observer,
-                            PlaybackEvent::HealthSample { player_pid, sample },
-                        );
+                        let activity = if relay_url.is_some() {
+                            sample.map(|r| r.player)
+                        } else {
+                            crate::player_metrics::activity(
+                                player_kind,
+                                path.as_deref(),
+                                player_pid,
+                            )
+                        };
+                        let post = control
+                            .0
+                            .trail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(Instant::now(), activity, sample);
+                        if let Some(post) = post {
+                            crate::diag::log("avsync", crate::diag::Level::Info, &post);
+                        }
+                        if relay_url.is_some() {
+                            notify(
+                                &observer,
+                                PlaybackEvent::HealthSample { player_pid, sample },
+                            );
+                        }
                     }
                     let next = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < next
@@ -1465,7 +1605,7 @@ fn supervise_controlled(
             let player_pid = player.id();
             let playing = match player_kind {
                 Player::Mpv => mpv == Some(crate::player_metrics::MpvPhase::Playing),
-                Player::PotPlayer => crate::player_metrics::pot_playback_started(player_pid),
+                Player::PotPlayer => pot_progress.poll(player_pid, readiness_start),
             };
             if playing {
                 playback_reported = true;
@@ -1552,6 +1692,8 @@ where
         target,
         player,
         executable,
+        #[cfg(windows)]
+        None,
         resolved,
         None,
         None,
@@ -2284,6 +2426,50 @@ struct DirectRefresh {
     vault: Option<PathBuf>,
 }
 
+/// Passed through a private pipe, never in arguments or on disk.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliHistory {
+    root: PathBuf,
+    target: Target,
+    title: String,
+}
+
+impl CliHistory {
+    fn record(self) {
+        // A removed temporary data directory should not be recreated by a
+        // helper. Do not persist invalid targets or write a raw title to logs.
+        if !self.root.is_absolute() || !self.root.is_dir() || self.target.validate().is_err() {
+            return;
+        }
+        if crate::core::Store::open(self.root.clone())
+            .and_then(|mut store| store.record_play(self.title, self.target))
+            .is_err()
+        {
+            crate::diag::append(
+                &self.root.join("logs"),
+                "playback",
+                crate::diag::Level::Warn,
+                "播放已确认，保存观看历史失败",
+            );
+        }
+    }
+}
+
+fn observe_cli_mpv(pending: &mut Option<CliHistory>, path: &Path, player_pid: u32) {
+    if pending.is_some() {
+        match crate::player_metrics::mpv_phase(path, player_pid) {
+            crate::player_metrics::MpvPhase::Playing => {
+                if let Some(history) = pending.take() {
+                    history.record();
+                }
+            }
+            crate::player_metrics::MpvPhase::Detached => *pending = None,
+            crate::player_metrics::MpvPhase::Waiting => {}
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct HintFollower {
     target: Target,
@@ -2297,6 +2483,8 @@ struct HintFollower {
     #[serde(default = "default_wait_for_live")]
     wait_for_live: bool,
     vault: Option<PathBuf>,
+    #[serde(default)]
+    history: Option<CliHistory>,
 }
 
 fn default_wait_for_live() -> bool {
@@ -2337,6 +2525,7 @@ impl HintFollower {
     fn follow(self) -> Result<()> {
         let timing = crate::startup::Trace::inherit();
         self.target.validate()?;
+        let mut history = self.history.filter(|h| h.target == self.target);
         let player = crate::relay::WatchedProcess::open(self.player_pid)?;
         // The launcher writes all hints while it is alive. Wait on its exact
         // process handle before taking over, including after a CLI play returns.
@@ -2366,6 +2555,7 @@ impl HintFollower {
         }
         let mut next_check = Instant::now();
         while owner.is_running() && player.is_running() {
+            observe_cli_mpv(&mut history, &paths.state, self.player_pid);
             // The launcher owns cleanup while it is alive.
             if Instant::now() >= next_check {
                 if !paths.directory.is_dir()
@@ -2421,6 +2611,7 @@ impl HintFollower {
         while player.is_running()
             && !crate::player_metrics::mpv_detached(&hints.paths().state, self.player_pid)
         {
+            observe_cli_mpv(&mut history, &hints.paths().state, self.player_pid);
             if let Some(url) = &self.relay {
                 let requested = Instant::now();
                 match crate::relay::query_statistics(url) {
@@ -2436,6 +2627,7 @@ impl HintFollower {
             }
             let next = Instant::now() + Duration::from_secs(2);
             while Instant::now() < next && player.is_running() {
+                observe_cli_mpv(&mut history, &hints.paths().state, self.player_pid);
                 thread::sleep(ROOM_STATE_STOP_CHECK);
             }
         }
@@ -2455,6 +2647,7 @@ impl HintFollower {
         player_pid: u32,
         relay: Option<String>,
         trace: &crate::startup::Trace,
+        history: Option<CliHistory>,
     ) -> Result<()> {
         let name = hints
             .paths()
@@ -2472,6 +2665,7 @@ impl HintFollower {
             nominal_bitrate: hints.0.nominal_bitrate,
             wait_for_live: hints.0.wait_for_live,
             vault: watch.vault.as_ref().map(|v| v.root().to_owned()),
+            history,
         };
         let bytes = serde_json::to_vec(&request)?;
         let mut helper = command(&std::env::current_exe()?);
@@ -2765,6 +2959,7 @@ fn launch_resolved_controlled<F, B>(
     target: &Target,
     player: Player,
     executable: PathBuf,
+    #[cfg(windows)] probe: Option<crate::mpv_audio::EarlyProbe>,
     resolved: &ResolvedStream,
     initial_room: Option<RoomObservation>,
     room_watch: Option<RoomWatch>,
@@ -2816,6 +3011,15 @@ where
             return Err(error);
         }
     };
+    #[cfg(all(windows, feature = "gui"))]
+    if player == Player::Mpv {
+        crate::mpv_audio::pin_room_output(
+            &mut plan.arguments,
+            preferences.room_audio_device.as_deref(),
+            &preferences.mpv_extra_args,
+            crate::audio_route::endpoint_active,
+        );
+    }
     // The original launcher's Lua helpers add the dynamic window title and the
     // refresh / jump-to-live keys. They are opt-in by package layout: without the
     // packaged assets the launcher keeps the plain static title.
@@ -2909,7 +3113,12 @@ where
     };
     let observer = observer_with_hints(observer, title_hints.clone());
     notify(&observer, PlaybackEvent::StartingPlayer);
-    let player_child = match spawn_plan_checked(&plan, || control.check_start()) {
+    let player_child = match spawn_prepared(
+        &plan,
+        || control.check_start(),
+        #[cfg(windows)]
+        probe,
+    ) {
         Ok(child) => child,
         Err(error) => {
             if let Some(mut child) = relay.take() {
@@ -2922,6 +3131,10 @@ where
     control.0.startup.mark("player_spawned");
     #[cfg(windows)]
     if player == Player::Mpv
+        && !plan.arguments.iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|s| s.starts_with("--audio-device=wasapi/"))
+        })
         && let Some(hints) = &title_hints
         && let Err(error) =
             crate::audio_route::start(&player_child, &hints.paths().state, control.clone())
@@ -2950,12 +3163,21 @@ where
             return Err(error).context("无法绑定播放器生命周期，已停止本次播放");
         }
     }
+    let cli_history = control.0.cli_history_root.as_ref().map(|root| CliHistory {
+        root: root.clone(),
+        target: target.clone(),
+        title: sanitize_title_text(&resolved.title)
+            .chars()
+            .take(256)
+            .collect(),
+    });
     #[cfg(windows)]
     if player == Player::PotPlayer
         && let Err(error) = potplayer_reload::start(
             &children.player,
             (preferences.pot_resume && children.relay.is_some()).then_some(playable.url.as_str()),
             &control.0.startup,
+            cli_history.as_ref(),
         )
     {
         crate::diag::log(
@@ -2967,13 +3189,14 @@ where
     let title = resolved.title.clone();
     let telemetry_url = children.relay.is_some().then(|| playable.url.clone());
     if let (Some(hints), Some(watch)) = (&title_hints, &room_watch)
-        && (telemetry_url.is_some() || watch.monitor)
+        && (telemetry_url.is_some() || watch.monitor || cli_history.is_some())
         && let Err(error) = HintFollower::start(
             hints,
             watch,
             player_pid,
             telemetry_url.clone(),
             &control.0.startup,
+            cli_history,
         )
     {
         crate::diag::log(
@@ -3109,11 +3332,20 @@ pub fn launch_controlled(
     control.check_start()?;
     target.validate()?;
     let executable = find_player(player, settings)?;
-    let executable = if player == Player::PotPlayer && settings.playback.custom_potplayer_style {
-        select_potplayer_style(executable, control, &observer, prepare_styled_potplayer)?
-    } else {
-        executable
-    };
+    let styled = player == Player::PotPlayer && settings.playback.custom_potplayer_style;
+    // Prepare local resources just once during the first lookup. If a room
+    // is offline, release the file guard and reap both workers before waiting.
+    // A subsequent successful retry follows the regular synchronous path.
+    let first = Arc::new(Mutex::new(FirstLookup {
+        style: styled
+            .then(|| PendingStyle::start(&executable, prepare_styled_potplayer))
+            .flatten(),
+        #[cfg(windows)]
+        audio: (player == Player::Mpv)
+            .then(|| crate::mpv_audio::EarlyProbe::start(&executable, &settings.playback))
+            .flatten(),
+    }));
+    let abandon = first.clone();
     let worker_target = target.clone();
     let worker_settings = settings.clone();
     let worker_vault = vault.cloned();
@@ -3163,6 +3395,9 @@ pub fn launch_controlled(
     let title_vault = vault.cloned();
     let timing = control.clone();
     let capturing: PlaybackObserver = Arc::new(move |event: PlaybackEvent| {
+        if matches!(event, PlaybackEvent::WaitingForLive { .. }) {
+            drop(FirstLookup::take(&abandon));
+        }
         if matches!(event, PlaybackEvent::Resolving) {
             timing.0.startup.attempt();
             if auto_title && title_target.platform != Platform::Huya {
@@ -3188,6 +3423,18 @@ pub fn launch_controlled(
         Duration::from_secs(20),
     )?;
     control.0.startup.mark("resolved");
+    let local = FirstLookup::take(&first);
+    let executable =
+        if styled {
+            select_potplayer_style(executable, control, &observer, |path, control| match &local
+                .style
+            {
+                Some(pending) => pending.finish(control),
+                None => prepare_styled_potplayer(path, control),
+            })?
+        } else {
+            executable
+        };
     let mut late_title = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
     if auto_title {
         let start = Instant::now();
@@ -3227,6 +3474,8 @@ pub fn launch_controlled(
         target,
         player,
         executable,
+        #[cfg(windows)]
+        local.audio,
         &resolved,
         initial_room,
         room_watch,
@@ -3301,6 +3550,80 @@ mod tests {
 
     const SYNTHETIC_CHILD_ENV: &str = "LIVE_HUB_SYNTHETIC_CHILD";
     const SYNTHETIC_LOCK_ENV: &str = "LIVE_HUB_SYNTHETIC_LOCK";
+
+    #[test]
+    fn player_style_prepares_concurrently_and_is_cancelled_with_its_request() {
+        let (tx, rx) = mpsc::channel();
+        let pending = PendingStyle::start(Path::new("player"), move |path, c| {
+            tx.send(false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !c.is_start_cancelled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(c.is_start_cancelled()).unwrap();
+            Ok(path.to_owned())
+        })
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(false));
+        let control = PlaybackControl::default();
+        control.cancel_start();
+        assert!(
+            pending
+                .finish(&control)
+                .unwrap_err()
+                .is::<LaunchCancelled>()
+        );
+        let first = Mutex::new(FirstLookup {
+            style: Some(pending),
+            ..Default::default()
+        });
+        // Entering the live-room wait stage or abandoning an initial lookup
+        // must cancel and reap local preparation before polling begins.
+        drop(FirstLookup::take(&first));
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(FirstLookup::take(&first).style.is_none());
+        let pending =
+            PendingStyle::start(Path::new("player"), |path, _| Ok(path.to_owned())).unwrap();
+        assert_eq!(
+            pending.finish(&PlaybackControl::default()).unwrap(),
+            PathBuf::from("player")
+        );
+    }
+
+    #[test]
+    fn cli_history_waits_for_owned_media_and_never_survives_detach() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let path = root.join("state");
+        let slot = root.join("state.metrics0");
+        let stamp = jiff::Timestamp::now().as_second();
+        let request = || CliHistory {
+            root: root.clone(),
+            target: Target::parse("bili:12345").unwrap(),
+            title: "Synthetic".into(),
+        };
+        let read = || crate::core::Store::open(root.clone()).unwrap();
+        let mut pending = Some(request());
+        let emit = |phase, mode| {
+            fs::write(&slot, format!("v3 {stamp} 44 - - - - {phase} - {mode} 2\n")).unwrap();
+        };
+        emit("waiting", "buffering");
+        observe_cli_mpv(&mut pending, &path, 44);
+        assert!(pending.is_some() && read().history().is_empty());
+        emit("playing", "running");
+        observe_cli_mpv(&mut pending, &path, 55);
+        assert!(pending.is_some() && read().history().is_empty());
+        emit("playing", "detached");
+        observe_cli_mpv(&mut pending, &path, 44);
+        assert!(pending.is_none());
+        emit("playing", "running");
+        observe_cli_mpv(&mut pending, &path, 44);
+        assert!(read().history().is_empty());
+        pending = Some(request());
+        observe_cli_mpv(&mut pending, &path, 44);
+        assert!(pending.is_none());
+        assert_eq!(read().history().len(), 1);
+    }
 
     #[test]
     fn potplayer_fills_missing_metadata_before_spawning() {
@@ -3958,6 +4281,8 @@ mod tests {
             &Target::new(Platform::Douyu, "synthetic-room").unwrap(),
             Player::PotPlayer,
             directory.path().join("播放器 路径/PotPlayerMini64.exe"),
+            #[cfg(windows)]
+            None,
             &synthetic_stream(),
             None,
             None,
@@ -4764,4 +5089,30 @@ mod recovery_tests {
             "{error}"
         );
     }
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn incident_arms_only_after_a_successful_local_write() {
+    let control = PlaybackControl::default();
+    let root = tempfile::tempdir().unwrap();
+    let blocked = root.path().join("blocked");
+    std::fs::write(&blocked, b"file").unwrap();
+    assert!(!control.record_incident(&blocked, "probe"));
+    let post = || {
+        control
+            .0
+            .trail
+            .lock()
+            .unwrap()
+            .record(Instant::now(), None, None)
+    };
+    assert!(post().is_none());
+    assert!(control.record_incident(root.path(), "probe"));
+    let first = post().unwrap();
+    let log = std::fs::read_to_string(crate::diag::log_path(root.path(), "avsync")).unwrap();
+    let prefix = first.split_whitespace().next().unwrap();
+    assert!(prefix.starts_with("incident=") && log.contains(prefix));
+    assert!(control.record_incident(root.path(), "second"));
+    assert!(!post().unwrap().starts_with(prefix));
 }

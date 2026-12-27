@@ -4,6 +4,7 @@ pub(super) fn resolve_bili(
     target: &Target,
     cookie: Option<&str>,
     prefer_flv: bool,
+    deferred: &[String],
 ) -> Result<(ResolvedStream, StreamHints)> {
     let init = json_get_with_cookie(
         endpoint(
@@ -50,7 +51,7 @@ pub(super) fn resolve_bili(
         "https://live.bilibili.com/",
         cookie,
     )?;
-    let result = parse_bili_play_for_qn(&data, &title, Some(quality), prefer_flv);
+    let result = ranked_bili_stream(&data, &title, Some(quality), prefer_flv, deferred);
     if state == Some(2) && int_field(&data, "code") == Some(0) && result.is_err() {
         return Err(AdapterError::ReplayUnavailable.into());
     }
@@ -76,6 +77,16 @@ fn parse_bili_play_for_qn(
     title: &str,
     qn: Option<i64>,
     prefer_flv: bool,
+) -> Result<ResolvedStream> {
+    ranked_bili_stream(root, title, qn, prefer_flv, &[])
+}
+
+fn ranked_bili_stream(
+    root: &Value,
+    title: &str,
+    qn: Option<i64>,
+    prefer_flv: bool,
+    deferred: &[String],
 ) -> Result<ResolvedStream> {
     if int_field(root, "code") != Some(0) {
         return Err(AdapterError::VerificationRequired.into());
@@ -122,25 +133,68 @@ fn parse_bili_play_for_qn(
         {
             continue;
         }
-        for route in codec["url_info"].as_array().into_iter().flatten() {
-            let host = str_field(route, "host");
-            let Ok(base) = validate_media_address_syntax(&host) else {
-                continue;
-            };
-            if base.path() != "/" || base.query().is_some() {
-                continue;
+        // Prefer a same-rendition alternative to a host that just failed.
+        // If none exists, keep the original quality and allow a normal retry.
+        for retry_deferred in [false, true] {
+            if retry_deferred && deferred.is_empty() {
+                break;
             }
-            let url = format!(
-                "{}{path}{}",
-                host.trim_end_matches('/'),
-                str_field(route, "extra")
-            );
-            if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/") {
-                return Ok(result);
+            for route in codec["url_info"].as_array().into_iter().flatten() {
+                let host = str_field(route, "host");
+                let Ok(base) = validate_media_address_syntax(&host) else {
+                    continue;
+                };
+                if base.path() != "/" || base.query().is_some() {
+                    continue;
+                }
+                let recently_failed = base
+                    .host_str()
+                    .is_some_and(|name| deferred.iter().any(|h| h == name));
+                if recently_failed != retry_deferred {
+                    continue;
+                }
+                let url = format!(
+                    "{}{path}{}",
+                    host.trim_end_matches('/'),
+                    str_field(route, "extra")
+                );
+                if let Ok(result) = stream(url, title.into(), "https://live.bilibili.com/") {
+                    return Ok(result);
+                }
             }
         }
     }
     Err(AdapterError::InvalidResponse("B站没有可用的 H.264 播放地址，可能需要登录").into())
+}
+
+#[cfg(test)]
+#[path = "player_parity.rs"]
+mod player_parity;
+
+#[test]
+fn bili_retry_prefers_same_encoding_and_quality_without_reviving_a_stale_url() {
+    let host = |name| serde_json::json!({"host":name,"extra":"?current=1"});
+    let row = |qn: i32, path: &str, routes: Vec<Value>| serde_json::json!({"codec_name":"avc","current_qn":qn,"base_url":path,"url_info":routes});
+    let root = serde_json::json!({"code":0,"data":{"playurl_info":{"playurl":{"stream":[{"format":[{
+        "format_name":"flv","codec":[
+            row(400, "/high.flv", vec![host("https://a.bilivideo.com"),host("https://b.bilivideo.com")]),
+            row(250, "/low.flv", vec![host("https://c.bilivideo.com")])
+        ]
+    }]}]}}}});
+    let select = |skip: &[String]| {
+        ranked_bili_stream(&root, "fixture", Some(400), true, skip)
+            .unwrap()
+            .url
+    };
+    assert_eq!(select(&[]), "https://a.bilivideo.com/high.flv?current=1");
+    assert_eq!(
+        select(&["a.bilivideo.com".into()]),
+        "https://b.bilivideo.com/high.flv?current=1"
+    );
+    assert_eq!(
+        select(&["a.bilivideo.com".into(), "b.bilivideo.com".into()]),
+        "https://a.bilivideo.com/high.flv?current=1"
+    );
 }
 
 #[test]

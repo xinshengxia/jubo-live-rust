@@ -6,6 +6,56 @@ use super::*;
 const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 40.0;
 
+fn pending_media_hint(relay: Option<&crate::playback::RelayTelemetry>) -> &'static str {
+    let Some(relay) = relay else {
+        return "等待媒体进度。若已手动暂停，请先继续播放。长时间无画面可点「换个方式」。";
+    };
+    if relay.active_streams > 1 {
+        return "已收到多个加载请求，等待播放器确认进度。";
+    }
+    match relay.state.as_str() {
+        "retrying" => "上游线路正在重试，若持续无画面可选择「换个方式」。",
+        "streaming"
+            if relay.active_streams == 1 && relay.stream_progress.is_some_and(|p| p.tags > 0) =>
+        {
+            "中转已转发媒体，等待播放器进度。若已暂停，请先继续播放。"
+        }
+        "connecting" if relay.active_streams == 1 => "播放器已连接中转，正在等待上游媒体。",
+        _ if relay.active_streams == 0 => {
+            "中转已就绪，等待播放器连接。若持续无画面可选择「换个方式」。"
+        }
+        _ => "等待播放进度，长时间无画面可点「换个方式」。",
+    }
+}
+
+fn alternative_launch(
+    original: &SessionLaunch,
+    platform: Platform,
+    switch_route: bool,
+) -> SessionLaunch {
+    let mut next = original.clone();
+    if switch_route {
+        if platform == Platform::Bili {
+            next.settings.playback.relay_bili = !next.settings.playback.relay_bili;
+        }
+    } else {
+        next.player = match original.player {
+            Player::Mpv => Player::PotPlayer,
+            Player::PotPlayer => Player::Mpv,
+        };
+        // A manual fallback must not opt a different player into a temporary
+        // unattended recovery mode or live-edge speed adjustment.
+        next.settings.playback.pot_resume = false;
+        if next.player == Player::PotPlayer {
+            next.settings.playback.economical_render = false;
+            if next.settings.playback.buffer_mode == BufferMode::FollowLive {
+                next.settings.playback.buffer_mode = BufferMode::LowLatency;
+            }
+        }
+    }
+    next
+}
+
 /// Snapshots are newest first. A failed retry or a player that switched media
 /// must not hide another window that is still playing the same room.
 pub(super) fn home_sessions(mut sessions: Vec<SessionSnapshot>) -> Vec<SessionSnapshot> {
@@ -16,6 +66,59 @@ pub(super) fn home_sessions(mut sessions: Vec<SessionSnapshot>) -> Vec<SessionSn
 }
 
 impl Launcher {
+    fn alternative_menu(
+        &mut self,
+        ui: &mut Ui,
+        context: &egui::Context,
+        selected: Option<&SessionSnapshot>,
+    ) {
+        let Some(session) = selected else {
+            ui.add_enabled(false, egui::Button::new("换个方式"));
+            return;
+        };
+        let launch = self
+            .session_launch
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_else(|| SessionLaunch {
+                player: session.player,
+                settings: self.snapshot.settings.clone(),
+            });
+        let mut retry = None;
+        ui.push_id(("alternate", &session.id), |ui| {
+            ui.menu_button("换个方式", |ui| {
+                ui.small("另开窗口，保留原会话");
+                let other = if session.player == Player::Mpv {
+                    "另开 PotPlayer"
+                } else {
+                    "另开 mpv"
+                };
+                if ui.button(other).clicked() {
+                    retry = Some(false);
+                    ui.close();
+                }
+                if session.target.platform == Platform::Bili {
+                    let route = if launch.settings.playback.relay_bili {
+                        "另开 B 站直连"
+                    } else {
+                        "另开 B 站，优先中转 FLV"
+                    };
+                    if ui.button(route).clicked() {
+                        retry = Some(true);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(route) = retry
+            && self.session_selected.as_ref() == Some(&session.id)
+            && self.sessions.snapshot(&session.id).is_some()
+        {
+            let next = alternative_launch(&launch, session.target.platform, route);
+            self.start_playback_with(session.target.clone(), next.player, next.settings, context);
+        }
+    }
+
     pub(super) fn session_labels(&self, session: &SessionSnapshot) -> (Player, &'static str) {
         let launch = self.session_launch.get(&session.id);
         let player = launch.map(|entry| entry.player).unwrap_or(session.player);
@@ -38,6 +141,7 @@ impl Launcher {
         egui::ScrollArea::vertical().id_salt("sessions-workbench-all").show(&mut area, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("正在观看 / 最近打开");
+                self.multi_menu(ui);
                 ui.checkbox(&mut self.health_prompts, "播放异常提示").on_hover_text("仅控制本次运行的提醒。PotPlayer 无人值守恢复需在播放与恢复设置中单独开启。");
             });
             let mut snapshots = self.sessions.snapshots();
@@ -67,6 +171,9 @@ impl Launcher {
                 }
             }
             let selected = self.session_selected.as_ref().and_then(|id| snapshots.iter().find(|row| &row.id == id)).cloned();
+            if let Some(row) = selected.as_ref() {
+                self.douyin_return_panel(ui, context, row);
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(selected.is_some(), egui::Button::new("重新打开选中房间")).clicked()
                     && let Some(session) = &selected { self.reopen_session(&session.id, context); }
@@ -93,19 +200,25 @@ impl Launcher {
                     let counters = session.relay.as_ref().map(sync_diagnostics)
                         .unwrap_or_else(|| "尚无中继遥测".into());
                     let metrics = self.sessions.player_metrics(&session.id, true);
-                    let message = format!("session={} player={} phase={} 播放器采样={} {}", session.id,
+                    let message = format!("player={} phase={} 播放器采样={} {}",
                         session.player, session.phase.label(), metrics, counters);
                     let message = if let Some(health) = self.sessions.health(&session.id) {
                         format!("{message} {} {:?}", health.status, health.flow)
                     } else { message };
-                    let saved = crate::diag::append(&self.snapshot.root.join("logs"), "avsync",
-                        crate::diag::Level::Info, &message);
-                    self.set_status(if saved { "已记录异常时间、播放器采样与当前中继计数，可在诊断日志查看。" }
+                    let trail = self.sessions.incident_control(&session.id);
+                    let dir = self.snapshot.root.join("logs");
+                    let saved = match &trail {
+                        Some(control) => control.record_incident(&dir, &message),
+                        None => crate::diag::append(&dir, "avsync", crate::diag::Level::Info, &message),
+                    };
+                    self.set_status(if saved && trail.is_some() { "已标记音画异常。保留前 30 秒可用采样，并在本场继续播放时追加 15 秒。" }
+                        else if saved { "已记录当前会话状态，可在诊断日志查看。" }
                         else { "异常标记未保存，请检查日志目录写入权限。" }, !saved);
                 }
                 if ui.button("查看诊断日志").clicked() {
                     self.open_log_details();
                 }
+                self.alternative_menu(ui, context, selected.as_ref());
                 if ui.button("清除已结束记录").clicked() {
                     let removed = self.sessions.clear_finished();
                     snapshots = self.sessions.snapshots();
@@ -123,6 +236,9 @@ impl Launcher {
             if selected.is_none() { self.session_selected = None; }
             if let Some(session) = selected {
                 ui.strong(format!("{} · {}", session.room_state.label(), session.phase.label()));
+                if session.phase == SessionPhase::AwaitingMedia {
+                    ui.small(pending_media_hint(session.relay.as_ref()));
+                }
                 ui.label(self.sessions.player_metrics(&session.id, false));
                 if session.relay.is_some() && let Some(view) = self.sessions.health(&session.id) {
                     ui.label(format!("播放检测 · {}", view.status));
@@ -398,6 +514,31 @@ fn sync_diagnostics(relay: &crate::playback::RelayTelemetry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternative_is_local_to_the_original_room_and_does_not_overwrite_preferences() {
+        let mut launch = SessionLaunch {
+            player: Player::Mpv,
+            settings: Settings::default(),
+        };
+        launch.settings.playback.relay_bili = true;
+        launch.settings.playback.buffer_mode = BufferMode::FollowLive;
+        launch.settings.playback.economical_render = true;
+        let direct = alternative_launch(&launch, Platform::Bili, true);
+        assert_eq!(direct.player, Player::Mpv);
+        assert!(!direct.settings.playback.relay_bili);
+        assert!(launch.settings.playback.relay_bili);
+        assert_eq!(
+            alternative_launch(&launch, Platform::Huya, true).settings,
+            launch.settings
+        );
+        let pot = alternative_launch(&launch, Platform::Bili, false);
+        assert_eq!(pot.player, Player::PotPlayer);
+        assert_eq!(pot.settings.playback.buffer_mode, BufferMode::LowLatency);
+        assert!(!pot.settings.playback.economical_render);
+        assert_eq!(launch.settings.playback.buffer_mode, BufferMode::FollowLive);
+        assert!(launch.settings.playback.economical_render);
+    }
 
     fn synthetic_session(id: &str) -> SessionSnapshot {
         let now = Timestamp::now();

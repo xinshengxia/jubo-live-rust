@@ -1,6 +1,6 @@
 -- Lua 5.1+ / LuaJIT. Synthetic mpv state, no files or actual audio devices.
 local script = assert(loadfile("assets/lua/session-metrics.lua"))
-local function trial(played)
+local function trial(played, replacement)
     local props = {pid=41, ["time-pos"]=12.5, ["current-ao"]="openal", ["audio-device"]="auto",
         ["options/script-opts"]={live_title_state_file="fixture"},
         ["track-list"]={{type="video",selected=true}}}
@@ -35,9 +35,49 @@ local function trial(played)
     end
     os.time=function() return 100 end
     script()
-    events["start-file"]()
+    events["start-file"]({playlist_entry_id=11})
+    if replacement then
+        events["end-file"]({reason="stop"})
+        local report=messages["jubo-retry-state"]
+        if replacement=="early" then report("clear","2","12") end
+        events["start-file"]({playlist_entry_id=12})
+        events["file-loaded"]()
+        events["playback-restart"]()
+        local function played_now()
+            return slots["fixture.metrics0"]:find(" playing ",1,true)~=nil
+        end
+        if replacement=="early" then
+            assert(played_now(),"accept an internal reload announced before start-file")
+            return
+        end
+        report("clear","1","11")
+        report("clear","2","13")
+        report("clear")
+        timers[1]()
+        assert(not played_now(),"a new entry cannot claim the old stream's history")
+        marker="41 1\n";timers[0.5]()
+        assert(switches==0,"do not reroute a pending replacement")
+        if replacement=="late" then
+            report("clear","2","12")
+            assert(played_now(),"confirmed internal reload can arrive after playback-restart")
+        else
+            report("detached","2","12")
+            report("clear","2","12")
+            assert(not played_now(),"late clear must never reclaim detached media")
+            assert(slots["fixture.metrics0"]:find(" detached ",1,true),"detach remains final")
+        end
+        return
+    end
     events["file-loaded"]()
-    if played then events["playback-restart"]() end
+    if played then
+        props["track-list"]={{type="sub",selected=true},{type="video",selected=false}}
+        events["playback-restart"]()
+        timers[1]()
+        assert(slots["fixture.metrics0"]:find("waiting ",1,true),"subtitle-only restarts cannot record history")
+        props["track-list"]={{type="audio",selected=true}}
+        events["playback-restart"]()
+        assert(slots["fixture.metrics0"]:find("playing ",1,true),"selected audio alone can confirm playback")
+    end
     local follow=assert(timers[0.5])
     marker="42 1\n";follow();assert(switches==0,"do not act on another PID")
     marker="41 1\n";follow();follow();assert(switches==1,"follow a new endpoint only once")
@@ -63,3 +103,4 @@ local function trial(played)
 end
 trial(false)
 trial(true)
+for _,order in ipairs({"early","late","unrelated"}) do trial(false,order) end

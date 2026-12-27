@@ -420,6 +420,191 @@ fn detached_overlay_requires_the_exact_session_path_and_pid() {
 }
 
 #[test]
+fn eight_virtual_hours_bound_paid_replays_and_gift_rows() {
+    let mut options = OverlaySettings::default();
+    options.behavior.show_gifts = true;
+    let (mut overlay, _, _) = chat_overlay(options);
+    let mut peak = 0;
+    for slot in 1..=1920 {
+        let now = f64::from(slot * 15);
+        let id = slot.to_string();
+        let card = super_chat(&id, "viewer", "paid", 100, 60);
+        let stack = &mut overlay.super_chats;
+        stack.prune(now);
+        stack.push(now, &card);
+        if slot % 5 == 0 {
+            assert!(stack.remove(&id));
+        }
+        assert!(stack.push(now, &card).is_none());
+        peak = peak.max(stack.len());
+        for n in 0..10 {
+            overlay.admit_live_event(
+                LiveEvent {
+                    source: Default::default(),
+                    id: format!("{slot}-{n}"),
+                    kind: LiveEventKind::Gift,
+                    user: "viewer".into(),
+                    text: "flower".into(),
+                    count: 1,
+                },
+                now,
+            );
+        }
+        assert_eq!(overlay.live_events.len(), 1);
+        assert_eq!(overlay.live_events[0].event.count, 10);
+        assert_eq!(overlay.event_ids.len(), 10);
+    }
+    assert_eq!(overlay.stats_live_events, 19_200);
+    assert_eq!(peak, 4);
+    assert_eq!(overlay.super_chats.seen.len(), 1024);
+    overlay.drain_events(28_861.0);
+    assert!(overlay.super_chats.is_empty() && overlay.live_events.is_empty());
+}
+
+#[test]
+fn long_display_delay_does_not_starve_smooth_admission() {
+    let mut options = OverlaySettings::default();
+    options.behavior.admission_per_second = 25;
+    options.behavior.delay_ms = 15_000;
+    options.behavior.merge_duplicates = false;
+    let (mut overlay, tx, _) = chat_overlay(options);
+    let start = Instant::now();
+    let mut peak = 0;
+    let mut delivered = 0;
+    let mut first = None;
+    let mut longest_gap = 0;
+    let mut previous = 15_000;
+    for ms in (0..40_000).step_by(40) {
+        let now = f64::from(ms) / 1000.0;
+        tx.try_send(DanmakuEvent::Message(chat_message("synthetic")))
+            .unwrap();
+        // Fixed frame time isolates admission from thread scheduling.
+        overlay.drain_events_at(now, start);
+        peak = peak.max(overlay.pending.len());
+        let due = overlay
+            .pending
+            .partition_point(|row| row.release_at <= now + 1e-9);
+        if due > 0 {
+            first.get_or_insert(ms);
+            longest_gap = longest_gap.max(ms - previous);
+            previous = ms;
+            delivered += due;
+            overlay.pending.drain(..due);
+        }
+    }
+    eprintln!(
+        "paced-delay rate=25 peak={peak} firstMs={first:?} delivered={delivered} longestGapMs={longest_gap}"
+    );
+    assert_eq!(first, Some(15_000));
+    assert_eq!(delivered, 625);
+    assert_eq!(longest_gap, 40);
+    assert!(peak <= 377);
+    assert_eq!(overlay.stats_dropped, 0);
+}
+
+#[test]
+fn a_full_admission_gate_promotes_pins_without_speeding_up_the_queue() {
+    let mut options = OverlaySettings::default();
+    options.behavior.admission_per_second = 5;
+    options.behavior.queue_wait_ms = 800;
+    options.behavior.pin_keywords = vec!["pin".into()];
+    options.behavior.highlight_keywords = vec!["highlight".into()];
+    let (mut overlay, tx, _) = chat_overlay(options);
+    for text in [
+        "first",
+        "old",
+        "middle",
+        "later",
+        "last",
+        "pin",
+        "pin",
+        "highlight",
+        "last",
+    ] {
+        tx.try_send(DanmakuEvent::Message(chat_message(text)))
+            .unwrap();
+        overlay.drain_events(0.0);
+    }
+    assert_eq!(overlay.pending.len(), 5);
+    for (i, row) in overlay.pending.iter().enumerate() {
+        assert!((row.release_at - i as f64 * 0.2).abs() < 1e-8);
+    }
+    let rows: Vec<_> = overlay
+        .pending
+        .iter()
+        .map(|row| row.message.text.as_str())
+        .collect();
+    assert_eq!(rows, ["first", "old", "middle", "highlight", "pin"]);
+    assert_eq!(overlay.pipeline.count(&overlay.pending[4].message.id), 2);
+    assert_eq!(overlay.stats_received, 9);
+    assert_eq!(overlay.stats_merged, 1);
+    assert_eq!(overlay.stats_dropped, 3);
+    assert_eq!(overlay.stats_admitted, 5);
+    assert_eq!(overlay.highlighted_ids.len(), 2);
+}
+
+#[test]
+fn resize_transition_keeps_flights_and_tall_cards_displace_only_the_hint() {
+    let (mut overlay, _, _) = chat_overlay(OverlaySettings::default());
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 240.0));
+    let small = Rect::from_min_size(Pos2::ZERO, Vec2::splat(28.0));
+    overlay.update_metrics(canvas, 1.0, 0.0);
+    let flying = overlay
+        .scheduler
+        .push_measured(chat_message("in flight"), 60.0, 0.0)
+        .unwrap();
+    assert!(overlay.defer_collapsed_viewport(small, 1.0, 1.0));
+    assert!(overlay.defer_collapsed_viewport(small, 1.0, 1.1));
+    let large = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+    assert!(!overlay.defer_collapsed_viewport(large, 1.0, 1.11));
+    overlay.update_metrics(large, 1.0, 1.11);
+    assert_eq!(
+        overlay.scheduler.active()[0].progress(1.11),
+        flying.progress(1.11)
+    );
+    assert!(overlay.defer_collapsed_viewport(small, 1.0, 2.0));
+    assert!(!overlay.defer_collapsed_viewport(small, 1.0, 2.13));
+    assert!(!overlay.defer_collapsed_viewport(small, 1.0, 2.14));
+    let hint = Rect::from_min_size(Pos2::new(8.0, 205.0), Vec2::new(140.0, 22.0));
+    let lines = [hint, Rect::NOTHING, Rect::NOTHING];
+    let sc = Rect::from_min_size(Pos2::new(0.0, 6.0), Vec2::new(190.0, 230.0));
+    let (offset, hide) = status_placement(canvas, &lines, &[], Some(sc));
+    assert!(!hide && hint.translate(offset).left() >= sc.right());
+    let full = Rect::from_min_size(sc.min, Vec2::new(330.0, 230.0));
+    assert!(status_placement(canvas, &lines, &[], Some(full)).1);
+}
+
+#[test]
+fn rolling_gift_history_preserves_recent_ids_and_filters_entry_separately() {
+    let mut options = OverlaySettings::default();
+    options.behavior.show_gifts = true;
+    options.behavior.show_enters = true;
+    options.behavior.blocked_keywords = vec!["进入直播间".into()];
+    let (mut overlay, _, _) = chat_overlay(options);
+    let event = |kind, id| LiveEvent {
+        source: Default::default(),
+        id: format!("send-{id}"),
+        kind,
+        user: "viewer".into(),
+        text: String::new(),
+        count: 1,
+    };
+    for id in 1..=513 {
+        overlay.admit_live_event(event(LiveEventKind::Gift, id), 0.0);
+    }
+    overlay.admit_live_event(event(LiveEventKind::Gift, 512), 0.0);
+    assert_eq!(overlay.live_events[0].event.count, 513);
+    assert_eq!(overlay.event_ids.len(), 512);
+    overlay.admit_live_event(event(LiveEventKind::Enter, 511), 0.0);
+    overlay.admit_live_event(event(LiveEventKind::Follow, 511), 0.0);
+    assert_eq!(overlay.live_events.len(), 2);
+    assert_eq!(overlay.live_events[1].event.kind, LiveEventKind::Follow);
+    overlay.admit_live_event(event(LiveEventKind::Gift, 512), 16.0);
+    assert_eq!(overlay.live_events.len(), 1);
+    assert_eq!(overlay.event_ids.len(), 1);
+}
+
+#[test]
 fn admission_stats_separate_merged_hidden_and_dropped_messages() {
     let mut options = OverlaySettings::default();
     options.behavior.admission_per_second = 1;
@@ -770,6 +955,46 @@ fn settings_reload_applies_filters_to_pending_and_active_chat_only() {
     assert_eq!(overlay.pending[0].message.text, "keep waiting");
     assert_eq!(overlay.highlighted_ids.len(), 2);
     assert_eq!(overlay.super_chats.len(), 1);
+}
+
+#[test]
+fn room_sc_is_pid_scoped_and_explicit_sc_actions_take_precedence() {
+    for mode in [ScMode::Full, ScMode::Compact, ScMode::Badge, ScMode::Off] {
+        let token = room_sc_token(7, mode);
+        assert_eq!(read_room_sc(7, &token), Some(mode));
+        assert_eq!(read_room_sc(8, &token), None);
+    }
+    assert_eq!(read_room_sc(0, "0:badge"), None);
+    assert_eq!(read_room_sc(7, "7:unknown"), None);
+    let (mut left, _, keys) = chat_overlay(OverlaySettings::default());
+    let (mut right, _, _) = chat_overlay(OverlaySettings::default());
+    let ctx = egui::Context::default();
+    left.start_room_sc(ScMode::Compact);
+    right.start_room_sc(ScMode::Off);
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    assert_eq!(right.visible_sc_mode(), ScMode::Off);
+    assert_eq!(left.options.sc_mode, ScMode::Full);
+    assert_eq!(right.options, left.options);
+    let mut reload = left.options.clone();
+    reload.font_size = 31;
+    left.apply_options(reload.clone());
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    keys.send(OverlayHotkey::ToggleSuperChat).unwrap();
+    left.apply_hotkeys(&ctx);
+    assert_eq!(left.visible_sc_mode(), ScMode::Off);
+    keys.send(OverlayHotkey::ToggleSuperChat).unwrap();
+    left.apply_hotkeys(&ctx);
+    assert_eq!(left.visible_sc_mode(), ScMode::Compact);
+    left.apply_extended_hotkey(OverlayHotkey::CycleSuperChat);
+    assert_eq!(left.visible_sc_mode(), ScMode::Badge);
+    assert_eq!(right.visible_sc_mode(), ScMode::Off);
+    reload.sc_mode = ScMode::Compact;
+    right.apply_options(reload.clone());
+    assert_eq!(right.visible_sc_mode(), ScMode::Compact);
+    reload.superchat_enabled = false;
+    right.apply_options(reload);
+    right.start_room_sc(ScMode::Full);
+    assert_eq!(right.visible_sc_mode(), ScMode::Off);
 }
 
 #[test]

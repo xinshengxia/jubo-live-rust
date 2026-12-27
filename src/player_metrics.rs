@@ -24,7 +24,9 @@ impl PlayerMetrics {
         }
         let text = if player == crate::core::Player::PotPlayer {
             let status = match pot_snapshot(pid, false) {
-                Some((state, position, _)) if matches!(state, 1 | 2) => {
+                Some(PotSnapshot {
+                    state, position, ..
+                }) if matches!(state, 1 | 2) => {
                     let label = if state == 2 { "播放中" } else { "暂停" };
                     match position {
                         Some(ms) => format!("{label} · 播放位置 {:.1} s", ms as f64 / 1000.0),
@@ -91,6 +93,17 @@ pub(crate) enum MpvPhase {
     Detached,
 }
 
+/// Multi-view must never combine a generation from a waiting/replacement
+/// sample with the old file's playing flag, or the other way around.
+#[cfg(feature = "gui")]
+pub(crate) fn multi_generation(path: &Path, pid: u32) -> Option<u64> {
+    let (_, _, true, Some(sample)) = mpv_sample(path, pid)? else {
+        return None;
+    };
+    (sample.generation > 0 && matches!(sample.mode, Mode::Running | Mode::Paused | Mode::Buffering))
+        .then_some(sample.generation)
+}
+
 pub(crate) fn mpv_phase(path: &Path, pid: u32) -> MpvPhase {
     match mpv_sample(path, pid) {
         Some((_, _, _, Some(s))) if s.mode == Mode::Detached => MpvPhase::Detached,
@@ -103,13 +116,63 @@ pub(crate) fn mpv_detached(path: &Path, pid: u32) -> bool {
     mpv_phase(path, pid) == MpvPhase::Detached
 }
 
-pub(crate) fn pot_playback_started(pid: u32) -> bool {
-    pot_snapshot(pid, false)
-        .is_some_and(|(state, position, _)| state == 2 && position.is_some_and(|ms| ms > 0))
+// The diagnostic trace measures the first positive reading, regardless of
+// whether a later reading confirms playback. Never use it to write history.
+#[cfg(windows)]
+pub(crate) fn pot_first_activity(pid: u32) -> bool {
+    pot_snapshot(pid, false).is_some_and(|s| s.state == 2 && s.position.is_some_and(|ms| ms > 0))
+}
+
+/// A nonzero seek position alone is not evidence that media is playing.
+/// Observe the same owned window twice and reject pauses, stale samples
+/// and discontinuities. The session supervisor latches the first success.
+#[derive(Default)]
+pub(crate) struct PotProgressGate {
+    previous: Option<(i64, i64, i64)>,
+}
+
+impl PotProgressGate {
+    pub(crate) fn observe(
+        &mut self,
+        window: i64,
+        state: i32,
+        position_ms: i64,
+        elapsed_ms: i64,
+    ) -> bool {
+        if window == 0 || state != 2 || position_ms <= 0 || elapsed_ms < 0 {
+            self.previous = None;
+            return false;
+        }
+        self.previous
+            .replace((window, position_ms, elapsed_ms))
+            .is_some_and(|(old_window, old_position, old_time)| {
+                window == old_window
+                    && position_ms > old_position
+                    && (1..=5000).contains(&(elapsed_ms - old_time))
+            })
+    }
+
+    pub(crate) fn poll(&mut self, pid: u32, start: Instant) -> bool {
+        let Some(sample) = pot_snapshot(pid, false) else {
+            self.previous = None;
+            return false;
+        };
+        self.observe(
+            sample.hwnd,
+            sample.state as i32,
+            sample.position.unwrap_or_default() as i64,
+            start.elapsed().as_millis() as i64,
+        )
+    }
 }
 
 type Metrics = (i64, String, bool, Option<Sample>);
-type PotSnapshot = (usize, Option<usize>, Option<usize>);
+struct PotSnapshot {
+    hwnd: i64,
+    state: usize,
+    position: Option<usize>,
+    duration: Option<usize>,
+}
 
 /// Separate from the first-frame latch. Unreadable or legacy slots are unknown.
 pub(crate) fn activity(
@@ -120,11 +183,11 @@ pub(crate) fn activity(
     match player {
         crate::core::Player::Mpv => mpv_sample(path?, pid)?.3,
         crate::core::Player::PotPlayer => {
-            let (state, position, window) = pot_snapshot(pid, true)?;
+            let snapshot = pot_snapshot(pid, true)?;
             Some(Sample {
-                position: Some(position? as u64),
-                window: window.map(|ms| ms as u64),
-                mode: match state {
+                position: Some(snapshot.position? as u64),
+                window: snapshot.duration.map(|ms| ms as u64),
+                mode: match snapshot.state {
                     1 => Mode::Paused,
                     2 => Mode::Running,
                     _ => return None,
@@ -319,10 +382,18 @@ fn pot_snapshot(pid: u32, read_window: bool) -> Option<PotSnapshot> {
     let position = matches!(state, 1 | 2)
         .then(|| read(0x5004).filter(|p| *p <= i32::MAX as usize))
         .flatten();
-    let window = position
+    let duration = position
         .filter(|_| read_window)
         .and_then(|_| read(0x5002).filter(|p| (1..=i32::MAX as usize).contains(p)));
-    Some((state, position, window))
+    if state > 2 || (position.is_some() && read(0x5006)? != state) {
+        return None;
+    }
+    Some(PotSnapshot {
+        hwnd: window as i64,
+        state,
+        position,
+        duration,
+    })
 }
 
 #[cfg(not(windows))]
@@ -333,6 +404,24 @@ fn pot_snapshot(_: u32, _: bool) -> Option<PotSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_or_replaced_player_needs_two_fresh_clock_readings() {
+        let mut gate = PotProgressGate::default();
+        for (hwnd, status, position, time) in [
+            (1, 2, 0, 0),
+            (1, 2, 2300, 10),
+            (1, 2, 2300, 250),
+            (1, 1, 2400, 500),
+            (1, 2, 2500, 750),
+            (2, 2, 2700, 1000),
+            (2, 2, 3500, 6400),
+            (2, 2, 900, 6600),
+        ] {
+            assert!(!gate.observe(hwnd, status, position, time));
+        }
+        assert!(gate.observe(2, 2, 1200, 6900));
+    }
     #[test]
     fn mpv_detachment_requires_a_complete_fresh_owned_record() {
         let temp = tempfile::tempdir().unwrap();

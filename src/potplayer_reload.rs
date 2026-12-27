@@ -13,7 +13,9 @@ pub fn watch(_: u32, _: u64) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod native {
+    use super::super::CliHistory;
     use anyhow::{Context, Result, ensure};
+    use std::io::{Read, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::{
         io,
@@ -59,10 +61,12 @@ mod native {
     }
 
     const RESUME_RELAY: &str = "LIVE_HUB_POT_RESUME_RELAY";
+    const HISTORY_PIPE: &str = "LIVE_HUB_POT_HISTORY_PIPE";
     pub(in crate::playback) fn start(
         player: &Child,
         relay: Option<&str>,
         trace: &crate::startup::Trace,
+        history: Option<&CliHistory>,
     ) -> Result<()> {
         let mut command = super::super::command(&std::env::current_exe()?);
         trace.attach(&mut command);
@@ -70,15 +74,41 @@ mod native {
         if let Some(url) = relay {
             command.env(RESUME_RELAY, url);
         }
-        command
+        let pending = history.map(serde_json::to_vec).transpose()?;
+        command.env_remove(HISTORY_PIPE);
+        if let Some(request) = &pending {
+            ensure!(request.len() <= 65536, "PotPlayer 观看记录请求过长");
+            command.env(HISTORY_PIPE, "1").stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
+        let mut child = command
             .arg("potplayer-reload")
             .arg(player.id().to_string())
             .arg(started(player.as_raw_handle())?.to_string())
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        if let Some(bytes) = pending {
+            child
+                .stdin
+                .take()
+                .context("缺少观看记录管道")?
+                .write_all(&bytes)?;
+        }
         Ok(())
+    }
+
+    fn read_history() -> Option<CliHistory> {
+        if std::env::var(HISTORY_PIPE).as_deref() != Ok("1") {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        io::stdin().take(65537).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 65536 {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn foreground_player(pid: u32) -> HWND {
@@ -204,6 +234,35 @@ mod native {
         );
 
         let process = std::sync::Arc::new(process);
+        if let Some(history) = read_history() {
+            let watched = process.clone();
+            let _ = std::thread::Builder::new()
+                .name("pot-history".into())
+                .spawn(move || {
+                    let began = std::time::Instant::now();
+                    let mut gate = crate::player_metrics::PotProgressGate::default();
+                    while unsafe { WaitForSingleObject(watched.as_raw_handle(), 0) } == WAIT_TIMEOUT
+                    {
+                        if gate.poll(pid, began)
+                            && unsafe { WaitForSingleObject(watched.as_raw_handle(), 0) }
+                                == WAIT_TIMEOUT
+                        {
+                            history.record();
+                            return;
+                        }
+                        let delay = if began.elapsed().as_secs() < 30 {
+                            250
+                        } else {
+                            1500
+                        };
+                        if unsafe { WaitForSingleObject(watched.as_raw_handle(), delay) }
+                            != WAIT_TIMEOUT
+                        {
+                            return;
+                        }
+                    }
+                });
+        }
         if let Some(trace) = crate::startup::Trace::inherit() {
             let watched = process.clone();
             let _ = std::thread::Builder::new()
@@ -213,7 +272,7 @@ mod native {
                         && unsafe { WaitForSingleObject(watched.as_raw_handle(), 50) }
                             == WAIT_TIMEOUT
                     {
-                        if crate::player_metrics::pot_playback_started(pid) {
+                        if crate::player_metrics::pot_first_activity(pid) {
                             trace.mark("pot_activity");
                             break;
                         }

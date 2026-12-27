@@ -29,6 +29,9 @@ const SCHEMA_VERSION: u32 = 1;
 const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = ".store.lock";
 
+#[cfg(feature = "gui")]
+pub(crate) mod room_profiles;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
@@ -550,6 +553,9 @@ pub struct PlaybackPreferences {
     /// Fallback for this launch only. Never persisted or sent to the relay.
     #[serde(skip)]
     pub favorite_title: Option<String>,
+    /// Applied to this mpv session only, stored separately from state.json.
+    #[serde(skip)]
+    pub room_audio_device: Option<String>,
     pub wait_for_live: bool,
     pub monitor_room_state: bool,
     pub relay_bili: bool,
@@ -568,6 +574,7 @@ impl Default for PlaybackPreferences {
             economical_render: false,
             pot_resume: false,
             favorite_title: None,
+            room_audio_device: None,
             wait_for_live: true,
             monitor_room_state: true,
             relay_bili: true,
@@ -717,6 +724,9 @@ pub struct OverlaySettings {
     /// Percent rectangles where danmaku lanes are not placed.
     pub reserved_areas: Vec<PercentRect>,
     pub sc_mode: ScMode,
+    /// One launch's room override. Keep the global SC preference independent.
+    #[serde(skip)]
+    pub room_sc_mode: Option<ScMode>,
     /// How many paid-message cards are shown before the oldest ones stop being
     /// painted; 0 means "as many as fit". No card is discarded early.
     pub sc_max_stack: u16,
@@ -945,6 +955,7 @@ impl Default for OverlaySettings {
             show_color_emoji: true,
             reserved_areas: Vec::new(),
             sc_mode: ScMode::Full,
+            room_sc_mode: None,
             sc_max_stack: 6,
             sc_scale_percent: 100,
             sc_duration_scale_percent: 100,

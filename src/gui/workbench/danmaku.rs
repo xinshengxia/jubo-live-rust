@@ -565,9 +565,17 @@ fn combo_numeric(
     pal: &Pal,
 ) -> Option<u16> {
     let found = values.iter().position(|value| *value == current);
-    let custom = found
-        .is_none()
-        .then(|| format!("{current}（当前自定义值）"));
+    let custom = found.is_none().then(|| {
+        if id_salt == "dm-delay" {
+            if current % 100 == 0 {
+                format!("{:.1} 秒", f32::from(current) / 1000.0)
+            } else {
+                format!("{current} 毫秒")
+            }
+        } else {
+            format!("{current}（当前自定义值）")
+        }
+    });
     let mut labels: Vec<&str> = items.to_vec();
     if let Some(custom) = custom.as_deref() {
         labels.push(custom);
@@ -652,9 +660,34 @@ impl Launcher {
 
         let (label, control) = form_slot(card, 0, 2);
         field_label(ui, label, "弹幕延迟补偿", None, pal);
+        let step_width = (control.width() * 0.2).clamp(28.0, 58.0);
+        let label_rect = Rect::from_min_max(
+            control.min,
+            control.max - vec2(2.0 * (step_width + 4.0), 0.0),
+        );
+        let delay = &mut self.overlay_draft.behavior.delay_ms;
+        for (offset, direction, caption, tip) in [
+            (2.0, -1, "−0.1", "弹幕提前 0.1 秒"),
+            (1.0, 1, "+0.1", "弹幕推迟 0.1 秒"),
+        ] {
+            let step_rect = Rect::from_min_size(
+                pos2(
+                    control.right() - offset * (step_width + 4.0) + 4.0,
+                    control.top(),
+                ),
+                vec2(step_width, control.height()),
+            );
+            let next = crate::chat_pipeline::fine_delay(*delay, direction);
+            if button(ui, step_rect, caption, Btn::Secondary, pal, next != *delay)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                *delay = next;
+            }
+        }
         if let Some(value) = combo_numeric(
             ui,
-            control,
+            label_rect,
             "dm-delay",
             &DELAY_ITEMS,
             &DELAY_VALUES,
@@ -1102,7 +1135,7 @@ impl Launcher {
     /// Tab 4: 更多弹幕设置. Label-left / control-right rows, one card with three
     /// sections (original "更多弹幕设置" flat content).
     fn danmaku_tab_more(&mut self, ui: &mut Ui, origin: Pos2, width: f32, pal: &Pal) -> f32 {
-        let card_h = 668.0;
+        let card_h = 668.0 + 4.0 * MORE_ROW;
         let card = Rect::from_min_size(origin, vec2(width, card_h));
         danmaku_card(ui, card, pal);
         danmaku_heading(ui, card, "更多弹幕设置", pal);
@@ -1192,7 +1225,7 @@ impl Launcher {
 
         more_group(ui, card, y, "事件提示", pal);
         y += 26.0;
-        more_label(ui, card, y, "富事件每秒上限", label_w, pal);
+        more_label(ui, card, y, "事件每秒上限", label_w, pal);
         if let Some(value) = combo_numeric(
             ui,
             Rect::from_min_size(pos2(ctrl_x, y - 1.0), vec2(ctrl_w, DROPDOWN_H)),
@@ -1229,6 +1262,34 @@ impl Launcher {
             self.overlay_draft.behavior.merged_max_scale_percent = value;
         }
         y += MORE_ROW;
+        more_label(ui, card, y, "事件同时显示条数", label_w, pal);
+        if let Some(value) = combo_numeric(
+            ui,
+            Rect::from_min_size(pos2(ctrl_x, y - 1.0), vec2(ctrl_w, DROPDOWN_H)),
+            "dm-event-visible",
+            &["1 条", "2 条", "3 条", "4 条", "5 条"],
+            &[1, 2, 3, 4, 5],
+            u16::from(self.overlay_draft.behavior.event_max_visible),
+            pal,
+        ) {
+            self.overlay_draft.behavior.event_max_visible = value as u8;
+        }
+        y += MORE_ROW;
+        more_label(ui, card, y, "事件显示时长", label_w, pal);
+        if let Some(value) = combo_numeric(
+            ui,
+            Rect::from_min_size(pos2(ctrl_x, y - 1.0), vec2(ctrl_w, DROPDOWN_H)),
+            "dm-event-duration",
+            &[
+                "2 秒", "3 秒", "4 秒", "5 秒", "6 秒", "7 秒", "8 秒", "9 秒", "10 秒",
+            ],
+            &[2, 3, 4, 5, 6, 7, 8, 9, 10],
+            u16::from(self.overlay_draft.behavior.event_duration_secs),
+            pal,
+        ) {
+            self.overlay_draft.behavior.event_duration_secs = value as u8;
+        }
+        y += MORE_ROW;
         more_label(ui, card, y, "送礼提示", label_w, pal);
         more_check(
             ui,
@@ -1248,6 +1309,17 @@ impl Launcher {
             ctrl_w,
             "启用",
             &mut self.overlay_draft.behavior.show_enters,
+            pal,
+        );
+        y += MORE_ROW;
+        more_label(ui, card, y, "上舰提示", label_w, pal);
+        more_check(
+            ui,
+            ctrl_x,
+            y,
+            ctrl_w,
+            "启用",
+            &mut self.overlay_draft.behavior.show_guards,
             pal,
         );
         y += MORE_ROW;
@@ -1274,6 +1346,16 @@ impl Launcher {
         );
         y += MORE_ROW;
 
+        hint(
+            ui,
+            Rect::from_min_size(
+                pos2(card.left() + CARD_PAD, y),
+                vec2(card.width() - CARD_PAD * 2.0, 22.0),
+            ),
+            "屏蔽词可分别过滤“进入直播间”和“关注了主播”。",
+            pal,
+        );
+        y += MORE_ROW;
         more_group(ui, card, y, "画面安全区", pal);
         y += 26.0;
         more_label(

@@ -26,6 +26,7 @@ pub(super) type Pal = Palette;
 mod accounts;
 mod danmaku;
 mod data;
+mod favorite_filters;
 mod favorites;
 mod lookup;
 mod players;
@@ -1186,7 +1187,7 @@ pub(super) fn scroll_area(ui: &mut Ui, id_salt: &str, add: impl FnOnce(&mut Ui))
 // ---------------------------------------------------------------------------
 
 impl Launcher {
-    fn palette(&self) -> Pal {
+    pub(super) fn palette(&self) -> Pal {
         Palette::for_mode(self.dark)
     }
 
@@ -1211,6 +1212,8 @@ impl Launcher {
             );
         }
         self.poll_events();
+        self.refresh_room_profiles(context);
+        self.poll_multi_view(context);
         if self.close_after_save {
             if self.local_write_pending() {
                 context.request_repaint_after(Duration::from_millis(100));
@@ -1261,10 +1264,13 @@ impl Launcher {
                 self.content(ui, content, context, &pal);
                 self.window_edges(ui, full, context);
             });
-        self.schedule_room_badges();
+        self.schedule_room_badges(context);
         if !self.badge_pending.is_empty() {
             context.request_repaint_after(Duration::from_millis(200));
-        } else if !self.visible_badges.is_empty() {
+        } else if !self.visible_badges.is_empty()
+            || self.favorite_view.wants_polling()
+            || self.snapshot.room_profiles.has_reminders()
+        {
             // No login, player, or pointer activity is needed to renew badges.
             context.request_repaint_after(Duration::from_secs(badges::BADGE_UNKNOWN_RETRY_SECS));
         }
@@ -1275,8 +1281,11 @@ impl Launcher {
         if self.page == Page::Favorites {
             self.format_help_dialog(context);
             self.favorite_share_dialog(context);
+            self.room_settings_dialog(context);
         }
+        self.show_room_notice(context);
         self.player_setup_dialog(context);
+        self.multi_confirmation(context);
         if self.page == Page::Lookup {
             self.ai_settings_dialog(context);
         }
@@ -1641,7 +1650,8 @@ impl Launcher {
         let notice = self
             .health_notice
             .clone()
-            .filter(|_| self.page != Page::Sessions && !self.playing);
+            .filter(|_| self.page != Page::Sessions && !self.playing)
+            .or_else(|| self.douyin_footer_notice());
         let (text, color) = if let Some((_, label)) = &notice {
             (label.clone(), pal.danger)
         } else if idle {
@@ -1662,6 +1672,9 @@ impl Launcher {
                 .on_hover_text("查看异常会话和恢复选项")
                 .clicked()
             {
+                if self.verification_notice.as_ref() == Some(&id) {
+                    self.verification_notice = None;
+                }
                 self.session_selected = Some(id);
                 self.show_page(Page::Sessions);
             }

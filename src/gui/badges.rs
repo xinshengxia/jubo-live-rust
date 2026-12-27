@@ -22,6 +22,20 @@ pub const BADGE_UNKNOWN_RETRY_SECS: u64 = 20;
 pub const BADGE_MAX_TRACKED: usize = 256;
 const AUTO_BADGE_LIMIT: usize = BADGE_MAX_TRACKED - BADGE_MAX_IN_FLIGHT * 2;
 
+/// Rotate the protected working set rather than polling the same prefix of
+/// a long list forever. This does not increase the cache or request budget.
+#[derive(Default)]
+pub(super) struct BadgeScan {
+    page: usize,
+    last_turn: Option<std::time::Instant>,
+    last_batch: Option<std::time::Instant>,
+}
+
+fn rotated<T>(items: &[T], page: usize) -> impl Iterator<Item = &T> {
+    let offset = page.wrapping_mul(64) % items.len().max(1);
+    items[offset..].iter().chain(&items[..offset])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Badge {
@@ -184,22 +198,30 @@ impl Launcher {
     fn automatic_badge_keys(&self) -> Vec<String> {
         // Current rows have priority, even if they are thousands of positions
         // into the list. Never schedule a working set larger than the cache.
+        let mut seen = BTreeSet::new();
+        let page = self.badge_scan.page;
+        let reminders = self.snapshot.room_profiles.reminder_keys();
+        let count = reminders.len();
+        let skip = page.wrapping_mul(64) % count.max(1);
+        let filtered = rotated(&self.favorite_view.filtered_checks, page)
+            .filter_map(|&i| self.snapshot.favorites.get(i))
+            .map(|item| room_key(&item.target));
         self.visible_badges
             .keys()
             .cloned()
+            .chain(reminders.cycle().skip(skip).take(count.min(80)).cloned())
+            .chain(filtered)
             .chain(
-                self.snapshot
-                    .favorites
-                    .iter()
+                rotated(&self.snapshot.favorites, page)
                     .map(|entry| room_key(&entry.target))
                     .chain(
                         self.snapshot
                             .history
                             .iter()
                             .map(|entry| room_key(&entry.target)),
-                    )
-                    .filter(|key| !self.visible_badges.contains_key(key)),
+                    ),
             )
+            .filter(|key| seen.insert(key.clone()))
             .take(AUTO_BADGE_LIMIT)
             .collect()
     }
@@ -220,11 +242,19 @@ impl Launcher {
     /// Fills the in-flight slots from favorites and recent rooms. Called from the
     /// render loop; badge_networking is false in headless/test constructors so no
     /// platform request is ever made by a test.
-    pub(super) fn schedule_room_badges(&mut self) {
+    pub(super) fn schedule_room_badges(&mut self, context: &egui::Context) {
         if !self.badge_networking || self.badge_pending.len() >= BADGE_MAX_IN_FLIGHT {
             return;
         }
-        let ordered = self.automatic_badge_keys();
+        let clock = std::time::Instant::now();
+        if let Some(last) = self.badge_scan.last_batch {
+            let wait = Duration::from_secs(1).saturating_sub(clock.duration_since(last));
+            if !wait.is_zero() {
+                context.request_repaint_after(wait);
+                return;
+            }
+        }
+        let ordered = self.badge_order_at(clock);
         let now = health_now();
         let batch = pick_badges(
             &ordered,
@@ -236,8 +266,26 @@ impl Launcher {
         for key in batch {
             if let Some(target) = self.badge_target(&key) {
                 self.spawn_badge_check(key, target);
+                self.badge_scan.last_batch = Some(clock);
             }
         }
+    }
+
+    fn badge_order_at(&mut self, clock: std::time::Instant) -> Vec<String> {
+        let mut ordered = self.automatic_badge_keys();
+        let last = *self.badge_scan.last_turn.get_or_insert(clock);
+        if self.snapshot.favorites.len() + self.snapshot.history.len() > AUTO_BADGE_LIMIT
+            && clock.duration_since(last) >= Duration::from_secs(BADGE_FRESH_SECS)
+            && ordered.iter().all(|key| self.badge_times.contains_key(key))
+        {
+            self.badge_scan.page = self.badge_scan.page.wrapping_add(1);
+            self.badge_scan.last_turn = Some(clock);
+            ordered = self.automatic_badge_keys();
+        }
+        // During a partial outage, retrying unknown results must not starve
+        // rooms that did not get their first observation yet.
+        ordered.sort_by_key(|key| self.badge_times.contains_key(key));
+        ordered
     }
 
     fn spawn_badge_check(&mut self, key: String, target: Target) {
@@ -291,6 +339,7 @@ impl Launcher {
         self.badge_pending.remove(&key);
         let now = health_now();
         let (badge, note) = badge_observation(result);
+        self.room_notice(&key, badge);
         if let Some(reason) = note {
             let detail = self.badge_notes.entry(key.clone()).or_default();
             detail.reason = reason;
@@ -380,6 +429,34 @@ mod tests {
             .is_empty()
         );
         assert!(!app.badge_networking);
+    }
+
+    #[test]
+    fn hidden_live_only_candidates_eventually_rotate_into_the_bounded_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Launcher::from_context(&ctx, Store::open(dir.path().join("data")).unwrap());
+        for i in 1..=500 {
+            app.snapshot.favorites.push(Favorite {
+                name: format!("测试 {i}"),
+                target: Target::new(Platform::Bili, i.to_string()).unwrap(),
+            });
+        }
+        app.favorite_view.live_only = true;
+        app.favorite_view.filtered_checks = (0..500).collect();
+        let start = std::time::Instant::now();
+        let mut observed = BTreeSet::new();
+        for page in 0..6 {
+            let ordered = app.badge_order_at(start + Duration::from_secs(BADGE_FRESH_SECS * page));
+            assert_eq!(ordered.len(), AUTO_BADGE_LIMIT);
+            for key in ordered {
+                observed.insert(key.clone());
+                app.apply_badge_result(key, Ok(RoomState::Offline));
+            }
+            assert!(app.badges.len() <= BADGE_MAX_TRACKED);
+        }
+        assert_eq!(observed.len(), 500);
+        assert!(!app.badge_networking && app.badge_pending.is_empty());
     }
 
     #[test]

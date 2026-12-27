@@ -33,6 +33,8 @@ pub trait BroadcastBackend: Send + Sync {
     fn resolve(&self) -> Result<ResolvedStream>;
     fn observe(&self) -> Result<RoomObservation>;
 
+    fn route_failed(&self, _stream: &ResolvedStream) {}
+
     fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
         anyhow::ensure!(
             !cancelled.load(Ordering::Acquire),
@@ -41,14 +43,54 @@ pub trait BroadcastBackend: Send + Sync {
         self.resolve()
     }
 }
+
+// Local to one room and one relay process. Keep only normalized host names
+// for a short retry window. Never cache or share signed stream addresses.
+#[derive(Default)]
+struct BiliRouteCooldown(Vec<(String, Instant)>);
+
+impl BiliRouteCooldown {
+    fn note(&mut self, stream: &ResolvedStream, now: Instant) {
+        let Some(host) = url::Url::parse(&stream.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+        else {
+            return;
+        };
+        self.0.retain(|(name, until)| *until > now && name != &host);
+        if self.0.len() >= 8 {
+            self.0.remove(0);
+        }
+        self.0.push((host, now + Duration::from_secs(30)));
+    }
+
+    fn hosts(&self, now: Instant) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, until)| *until > now)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
 struct OfficialBackend {
     target: Target,
     settings: Settings,
     vault: CookieVault,
+    routes: Mutex<BiliRouteCooldown>,
 }
 impl BroadcastBackend for OfficialBackend {
     fn resolve(&self) -> Result<ResolvedStream> {
         self.resolve_cancellable(&AtomicBool::new(false))
+    }
+
+    fn route_failed(&self, stream: &ResolvedStream) {
+        if self.target.platform == Platform::Bili {
+            self.routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(stream, Instant::now());
+        }
     }
 
     fn resolve_cancellable(&self, cancelled: &AtomicBool) -> Result<ResolvedStream> {
@@ -56,6 +98,19 @@ impl BroadcastBackend for OfficialBackend {
             !cancelled.load(Ordering::Acquire),
             "upstream resolution cancelled"
         );
+        if self.target.platform == Platform::Bili {
+            let deferred = self
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hosts(Instant::now());
+            return platforms::resolve_relay_bili(
+                &self.target,
+                &self.settings,
+                &self.vault,
+                &deferred,
+            );
+        }
         let first =
             match platforms::resolve_authenticated(&self.target, &self.settings, &self.vault) {
                 Ok(stream) => return Ok(stream),
@@ -149,6 +204,7 @@ impl BroadcastResolver {
                 target,
                 settings,
                 vault,
+                routes: Mutex::default(),
             }),
             initial,
             reuse,
@@ -179,6 +235,7 @@ impl StreamResolver for BroadcastResolver {
     }
 
     fn discard_failed_stream(&self, failed: &ResolvedStream) {
+        self.backend.route_failed(failed);
         if let Ok(mut cache) = self.cache.try_lock()
             && matches!(cache.as_ref(), Some(CachedResolution::Media { stream, .. }) if stream.url == failed.url)
         {
@@ -284,6 +341,25 @@ impl StreamResolver for BroadcastResolver {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_bili_hosts_are_session_local_bounded_and_expire() {
+        let now = Instant::now();
+        let mut routes = BiliRouteCooldown::default();
+        for n in 0..12 {
+            let mut item = media();
+            item.url = format!("https://cdn-{n}.bilivideo.com/test.flv?synthetic=1");
+            routes.note(&item, now);
+            routes.note(&item, now);
+        }
+        let hosts = routes.hosts(now + Duration::from_secs(29));
+        assert_eq!(hosts.len(), 8);
+        assert_eq!(hosts[0], "cdn-4.bilivideo.com");
+        assert_eq!(hosts[7], "cdn-11.bilivideo.com");
+        assert!(routes.hosts(now + Duration::from_secs(30)).is_empty());
+        assert!(BiliRouteCooldown::default().hosts(now).is_empty());
+    }
+
     struct Backend {
         calls: AtomicUsize,
         state: RoomState,
