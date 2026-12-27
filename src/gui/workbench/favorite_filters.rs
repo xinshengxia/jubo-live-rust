@@ -13,11 +13,6 @@ impl Launcher {
         let mut x = rect.left();
         for (label, selected, tip) in [
             (
-                "全部平台",
-                &mut view.all_platforms,
-                "合并四个平台的收藏，输入房间仍使用上面选择的平台。",
-            ),
-            (
                 "只看在播",
                 &mut view.live_only,
                 "只显示刚确认在播的房间，未知和重播会隐藏。",
@@ -99,7 +94,7 @@ impl Launcher {
         view.filtered_checks.clear();
         let now = health_now();
         for (index, item) in self.snapshot.favorites.iter().enumerate() {
-            if !view.all_platforms && item.target.platform != self.platform {
+            if view.platform.is_some_and(|p| item.target.platform != p) {
                 continue;
             }
             let profile = book.get(&item.target);

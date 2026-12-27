@@ -67,7 +67,10 @@ impl Profiles {
 }
 
 pub(super) struct FavoriteView {
-    pub all_platforms: bool,
+    /// None combines all four sites. Independent of lookup and recent history.
+    pub platform: Option<Platform>,
+    /// Set by a card or recalled session, cleared as soon as the user types.
+    pub filled_platform: Option<Platform>,
     pub live_only: bool,
     pub starred_only: bool,
     pub search: String,
@@ -88,7 +91,8 @@ pub(super) struct FavoriteView {
 impl Default for FavoriteView {
     fn default() -> Self {
         Self {
-            all_platforms: true,
+            platform: None,
+            filled_platform: None,
             live_only: false,
             starred_only: false,
             search: String::new(),

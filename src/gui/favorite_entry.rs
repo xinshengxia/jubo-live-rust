@@ -376,8 +376,7 @@ impl Launcher {
         if let Some(action) = modal.inner
             && let Some(mut room) = self.favorite_share.take().and_then(|share| share.result)
         {
-            self.platform = room.target.platform;
-            self.room_input = room.target.room.clone();
+            self.fill_room_input(&room.target);
             self.favorite_selected = None;
             room.target.quality = self.quality;
             if let Some(player) = action {

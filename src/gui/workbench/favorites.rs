@@ -73,11 +73,32 @@ impl Launcher {
     fn fill_favorite(&mut self, entry: &Favorite) {
         let original = self.platform;
         self.fill_room(&entry.name, &entry.target);
-        if self.favorite_view.all_platforms && original != entry.target.platform {
+        if self.favorite_view.platform.is_none() && original != entry.target.platform {
             // In the aggregate grid keep the user's default for the next bare
             // number. The platform prefix binds the currently selected room.
             self.platform = original;
             self.room_input = entry.target.to_string();
+        }
+    }
+
+    fn select_favorite_platform(&mut self, selected: Option<Platform>) {
+        self.favorite_view.platform = selected;
+        if let Some(platform) = selected {
+            // Never reinterpret an auto-filled room on a different site. A
+            // hand-entered number, on the other hand, can be retargeted.
+            if self
+                .favorite_view
+                .filled_platform
+                .is_some_and(|source| source != platform)
+            {
+                self.favorite_view.filled_platform = None;
+                self.favorite_selected = None;
+                self.room_input.clear();
+            }
+            if self.platform != platform {
+                self.cancel_favorite_share();
+                self.platform = platform;
+            }
         }
     }
 
@@ -265,8 +286,10 @@ impl Launcher {
         let inner = width - pad * 2.0;
         let mut y = 8.0;
         // ---- launch card -------------------------------------------------
-        let tab_gap = 6.0;
-        let tab_width = 72.0_f32.min(((inner - 216.0) / 4.0).max(42.0));
+        let tab_gap = if inner < 700.0 { 3.0 } else { 6.0 };
+        let tab_count = (Platform::ALL.len() + 1) as f32;
+        let gaps = (tab_count - 1.0) * tab_gap;
+        let tab_width = ((inner - 198.0 - gaps) / tab_count).clamp(40.0, 72.0);
         let launch_origin = host.min;
         // The card is taller than the first rows, so its background is painted
         // first: the launch card height is deterministic (copied from the C#
@@ -284,28 +307,31 @@ impl Launcher {
         );
         let strip_rect = Rect::from_min_size(
             launch_origin + vec2(pad - 3.0, y - 3.0),
-            vec2(4.0 * tab_width + 3.0 * tab_gap + 6.0, 36.0),
+            vec2(tab_count * tab_width + gaps + 6.0, 36.0),
         );
         rounded(ui.painter(), strip_rect, 9.0, pal.hover);
         let mut tabs_x = pad;
-        for platform in Platform::ALL {
+        let selected = self.favorite_view.platform;
+        for scope in std::iter::once(None).chain(Platform::ALL.map(Some)) {
             let pill_rect =
                 Rect::from_min_size(launch_origin + vec2(tabs_x, y), vec2(tab_width, 30.0));
-            if pill(
+            let response = pill(
                 ui,
                 pill_rect,
-                platform.label(),
-                self.platform == platform,
+                scope.map_or("全部", Platform::label),
+                selected == scope,
                 pal,
                 true,
-            )
-            .clicked()
-            {
-                self.favorite_view.all_platforms = false;
-                if self.platform != platform {
-                    self.favorite_selected = None;
-                    self.platform = platform;
-                }
+            );
+            if clicked_in_place(&response) && scope != selected {
+                self.select_favorite_platform(scope);
+                context.request_repaint();
+            }
+            if scope.is_none() {
+                response.on_hover_text(format!(
+                    "显示四个平台的收藏。只输房号时使用{}，链接自动识别平台。",
+                    self.platform.label()
+                ));
             }
             tabs_x += tab_width + tab_gap;
         }
@@ -315,6 +341,27 @@ impl Launcher {
         );
         let room_rect = Rect::from_min_size(help_rect.min - vec2(98.0, 0.0), vec2(92.0, 30.0));
         let input_target = self.current_target().ok();
+        let hint_left = strip_rect.right() + 12.0;
+        let hint_width = room_rect.left() - hint_left - gap;
+        if hint_width >= 134.0 {
+            let text = if self.is_favorite_share() {
+                "分享链接将自动识别平台".to_owned()
+            } else if let Some(target) = &input_target
+                && target.platform != self.platform
+            {
+                format!("已识别为{}房间", target.platform.label())
+            } else if input_target.is_some() && self.favorite_view.platform.is_none() {
+                format!("按{}房号打开", self.platform.label())
+            } else {
+                String::new()
+            };
+            hint(
+                ui,
+                Rect::from_min_size(pos2(hint_left, room_rect.top()), vec2(hint_width, 30.0)),
+                &text,
+                pal,
+            );
+        }
         if button(
             ui,
             room_rect,
@@ -392,16 +439,17 @@ impl Launcher {
             ui,
             input_rect,
             &mut self.room_input,
-            "房间号、直播链接或分享文案",
+            &format!(
+                "房间号（默认{}）、直播链接或分享文案",
+                self.platform.label()
+            ),
             pal,
             true,
         );
         if input_response.changed() {
             self.cancel_favorite_share();
+            self.favorite_view.filled_platform = None;
             self.favorite_selected = None;
-            if let Some(platform) = detected_platform(self.room_input.as_str()) {
-                self.platform = platform;
-            }
         }
         if !folded {
             let labels = ["画质：", "mpv 缓冲：", "弹幕：", "SC：", "画质增强"];
@@ -655,14 +703,10 @@ impl Launcher {
         let action_gap = 6.0;
         let action_span = action_width * 4.0 + action_gap * 3.0;
         let first_action = width - action_span;
-        let heading = if self.favorite_view.all_platforms {
-            if tight {
-                format!("全部 · {} 个收藏", platform_favorites.len())
-            } else {
-                format!("全部平台 · {} 个收藏", platform_favorites.len())
-            }
+        let heading = if let Some(platform) = self.favorite_view.platform {
+            favorites_heading(platform, platform_favorites.len(), tight)
         } else {
-            favorites_heading(self.platform, platform_favorites.len(), tight)
+            format!("全部 · {} 个收藏", platform_favorites.len())
         };
         section_header(
             ui,
@@ -903,7 +947,11 @@ impl Launcher {
             .map(|session| badges::room_key(&session.target))
             .collect();
         let mut reveal = None;
-        scroll_area(&mut area, "favorites-grid", |ui| {
+        let grid_id = self
+            .favorite_view
+            .platform
+            .map_or("favorites-grid", Platform::label);
+        scroll_area(&mut area, grid_id, |ui| {
             let client_width = ui.available_width();
             let inset = CARD_INSET;
             let gap = CARD_GAP;
@@ -1033,7 +1081,9 @@ impl Launcher {
                     } else {
                         "还没有收藏"
                     },
-                    if filtered {
+                    if filtered && self.favorite_view.platform.is_some() {
+                        "点上方「全部」查看其他平台，或调整筛选条件。"
+                    } else if filtered {
                         "换个分组或放宽筛选条件，查询中的房间会自动更新。"
                     } else {
                         "输入房间号后可加入收藏。"

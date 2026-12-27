@@ -140,8 +140,7 @@ fn combined_list_handles_equal_room_numbers_stars_groups_and_freshness() {
     app.favorite_view.group = None;
     app.favorite_view.starred_only = true;
     assert_eq!(app.filtered_favorite_indices(), [1]);
-    app.favorite_view.all_platforms = false;
-    app.platform = Platform::Douyin;
+    app.favorite_view.platform = Some(Platform::Douyin);
     assert!(app.filtered_favorite_indices().is_empty());
     app.favorite_view.starred_only = false;
     assert_eq!(app.filtered_favorite_indices(), [3]);
@@ -302,8 +301,7 @@ fn pressing_settings_during_a_reorder_never_edits_the_new_row() {
     let _ = frame(&mut app, &ctx, vec![]);
     let pos = find(&frame(&mut app, &ctx, vec![]), "设置") + vec2(0.0, 0.5);
     let _ = frame(&mut app, &ctx, point(pos, true));
-    app.favorite_view.all_platforms = false;
-    app.platform = Platform::Bili;
+    app.favorite_view.platform = Some(Platform::Bili);
     let _ = frame(&mut app, &ctx, point(pos, false));
     assert!(!app.favorite_view.editing());
     assert!(app.sessions.snapshots().is_empty());
@@ -384,6 +382,85 @@ fn panel_quality_overrides_imported_fallback_but_not_saved_room_choice() {
 }
 
 #[test]
+fn home_tabs_switch_directly_keep_the_filters_and_protect_same_number_rooms() {
+    let (mut app, ctx, _dir) = setup();
+    assert_eq!(app.favorite_view.platform, None);
+    assert_eq!(app.filtered_favorite_indices().len(), 4);
+    for (i, source) in Platform::ALL.into_iter().enumerate() {
+        for _ in 0..2 {
+            click(&mut app, &ctx, source.label());
+            assert_eq!(app.favorite_view.platform, Some(source));
+            assert_eq!(app.filtered_favorite_indices(), [i]);
+            assert_eq!(app.platform, source);
+        }
+    }
+    click(&mut app, &ctx, "D");
+    assert_eq!(app.favorite_selected, Some(3));
+    for _ in 0..2 {
+        click(&mut app, &ctx, "全部");
+        assert_eq!(app.favorite_view.platform, None);
+        assert_eq!(app.filtered_favorite_indices().len(), 4);
+        assert_eq!(app.current_target().unwrap().platform, Platform::Douyin);
+    }
+    click(&mut app, &ctx, "B站");
+    assert!(app.favorite_selected.is_none() && app.room_input.is_empty());
+    app.room_input = "123".into();
+    click(&mut app, &ctx, "斗鱼");
+    assert_eq!(app.current_target().unwrap().platform, Platform::Douyu);
+    app.favorite_view.search = "Beta".into();
+    app.favorite_view.group = Some("合成组".into());
+    app.favorite_view.starred_only = true;
+    app.favorite_view.live_only = true;
+    app.apply_badge_result("huya:123".into(), Ok(RoomState::Live));
+    click(&mut app, &ctx, "虎牙");
+    assert_eq!(app.filtered_favorite_indices(), [1]);
+    click(&mut app, &ctx, "抖音");
+    assert!(app.filtered_favorite_indices().is_empty());
+    click(&mut app, &ctx, "全部");
+    assert_eq!(app.filtered_favorite_indices(), [1]);
+    assert_eq!(app.favorite_view.search, "Beta");
+    assert_eq!(app.favorite_view.group.as_deref(), Some("合成组"));
+    assert!(app.favorite_view.starred_only && app.favorite_view.live_only);
+    assert!(app.sessions.snapshots().is_empty());
+}
+
+#[test]
+fn pasted_links_and_other_pages_do_not_replace_the_explicit_favorite_scope() {
+    let (mut app, ctx, _dir) = setup();
+    click(&mut app, &ctx, "虎牙");
+    click(&mut app, &ctx, "房间号（默认虎牙）、直播链接或分享文案");
+    let _ = frame(
+        &mut app,
+        &ctx,
+        vec![Event::Paste("https://www.douyu.com/123".into())],
+    );
+    assert_eq!(app.current_target().unwrap().platform, Platform::Douyu);
+    assert_eq!(app.filtered_favorite_indices(), [1]);
+    assert_eq!(app.platform, Platform::Huya);
+    app.room_input.clear();
+    app.show_page(Page::Recent);
+    app.platform = Platform::Douyin;
+    app.show_page(Page::Favorites);
+    assert_eq!(app.platform, Platform::Huya);
+    let target = Target::new(Platform::Bili, "123").unwrap();
+    app.set_launch_target(&target);
+    assert_eq!(app.current_target().unwrap(), target);
+    assert_eq!(app.filtered_favorite_indices(), [1]);
+    assert_eq!(app.favorite_view.platform, Some(Platform::Huya));
+    assert!(app.sessions.snapshots().is_empty());
+    app.set_launch_target(&Target::new(Platform::Huya, "456").unwrap());
+    assert!(app.favorite_selected.is_none());
+    click(&mut app, &ctx, "抖音");
+    assert!(app.room_input.is_empty());
+    app.snapshot
+        .favorites
+        .retain(|item| item.target.platform != Platform::Douyin);
+    assert!(app.filtered_favorite_indices().is_empty());
+    click(&mut app, &ctx, "全部");
+    assert_eq!(app.filtered_favorite_indices().len(), 3);
+}
+
+#[test]
 fn filter_and_editor_actions_are_on_screen_at_minimum_size_and_high_dpi() {
     let (mut app, ctx, _dir) = setup();
     let options = crate::gui::theme::FontOptions::from_settings("auto", 130);
@@ -403,8 +480,17 @@ fn filter_and_editor_actions_are_on_screen_at_minimum_size_and_high_dpi() {
         let _ = ctx.run_ui(input(), |ui| app.render(ui.ctx()));
         let result = ctx.run_ui(input(), |ui| app.render(ui.ctx()));
         assert_eq!(result.pixels_per_point, scale);
+        let mut previous = find(&result, "全部");
+        for label in ["B站", "虎牙", "斗鱼", "抖音", "房间设置", "格式说明"] {
+            let next = find(&result, label);
+            assert!(
+                (previous.y - next.y).abs() < 2.0 && next.x - previous.x >= 40.0,
+                "{label} {scale}"
+            );
+            previous = next;
+        }
         for label in [
-            "全部平台",
+            "全部",
             "只看在播",
             "特别关注",
             "房间设置",

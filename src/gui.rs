@@ -401,7 +401,7 @@ impl Page {
     /// Idle footer hint shown while no action has produced a status message.
     pub fn idle_hint(self) -> &'static str {
         match self {
-            Self::Favorites => "点上方平台可单独查看，点「全部平台」可合并四个平台的收藏。",
+            Self::Favorites => "在顶部选择「全部」或单个平台，再按分组、在播状态或关键词筛选。",
             Self::Recent => "选择一条记录，可用 mpv 或 PotPlayer 打开。",
             Self::Lookup => "输入昵称、房间链接或抖音号，回车查询。",
             Self::Sessions => "选择会话后可按原播放器和参数重新打开。",
@@ -570,7 +570,7 @@ pub fn room_format_help_text() -> String {
     [
         "支持以下三种房间输入，回车即用当前播放器打开：",
         "",
-        "1. 房间号：先在左侧选择平台，再输入房间号。",
+        "1. 房间号：先在顶部选择平台。选「全部」时沿用最近的平台，初始为 B站。",
         "   例：B站 6732538 · 虎牙 196645 · 斗鱼 93589 · 抖音 46595453118",
         "",
         "2. 官方直播间链接：粘贴后自动识别平台（http/https，默认端口）。",
@@ -1531,8 +1531,7 @@ impl Launcher {
             self.favorite_delete_confirm = None;
             self.favorite_view.close_editor();
             if self.page == Page::Favorites {
-                self.room_draft_platform =
-                    (!self.room_input.trim().is_empty()).then_some(self.platform);
+                self.room_draft_platform = Some(self.platform);
             } else if self.page == Page::Lookup {
                 self.lookup_draft_platform = (!self.search_all).then_some(self.platform);
             }
@@ -2703,10 +2702,26 @@ impl Launcher {
         }
     }
 
+    fn fill_room_input(&mut self, target: &Target) {
+        // A room recalled from another page may not belong to the selected
+        // favorites tab. Keep its site explicit without changing the grid.
+        let default = self.favorite_view.platform.unwrap_or(target.platform);
+        self.favorite_view.filled_platform = Some(target.platform);
+        self.room_draft_platform = (self.page != Page::Favorites).then_some(default);
+        self.platform = if self.page == Page::Favorites {
+            default
+        } else {
+            target.platform
+        };
+        self.room_input = if default == target.platform {
+            target.room.clone()
+        } else {
+            target.to_string()
+        };
+    }
+
     fn set_launch_target(&mut self, target: &Target) {
-        self.room_draft_platform = (self.page != Page::Favorites).then_some(target.platform);
-        self.platform = target.platform;
-        self.room_input = target.room.clone();
+        self.fill_room_input(target);
         self.quality = self
             .favorite_view
             .explicit_quality
