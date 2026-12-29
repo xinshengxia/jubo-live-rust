@@ -5,6 +5,7 @@ pub mod ai;
 mod audio_route;
 pub mod auth;
 pub mod avatars;
+pub mod brand;
 pub mod broadcast;
 pub mod chat_pipeline;
 pub mod core;

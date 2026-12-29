@@ -20,7 +20,7 @@ if ($targetPath -match '[^\x00-\x7F]') {
     throw ("Release preview target directory must be an ASCII-only path: '$targetPath'. " +
         "GNU ld on the x86_64-pc-windows-gnu target cannot open non-ASCII output paths, so a " +
         "default under this repository path cannot work. Pass -TargetDirectory with an ASCII " +
-        "path, for example 'D:\build\live-hub-rust-preview'.")
+        "path, for example an ASCII-only subdirectory named jubo-preview.")
 }
 $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $savedRustFlags = $env:RUSTFLAGS
@@ -80,6 +80,7 @@ if ($sections.Count -lt 2 -or !$sections[1].StartsWith("## $version"+[char]10) -
     throw 'Missing validation section for the current version'
 }
 [IO.File]::WriteAllText((Join-Path $docs 'validation.md'), $sections[0]+$sections[1], [Text.UTF8Encoding]::new($false))
+& (Join-Path $PSScriptRoot 'Test-Showcase.ps1') -PackageRoot $outputPath | Out-Host
 & (Join-Path $PSScriptRoot 'Write-PreviewManifest.ps1') -Path $outputPath -Version $version
 if (-not $SkipVerify) {
     # An unverified package must not be handed out as a release preview.

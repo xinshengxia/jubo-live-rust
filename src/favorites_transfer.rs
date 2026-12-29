@@ -66,6 +66,11 @@ pub fn export_favorites_json(favorites: &[Favorite]) -> Result<String> {
 /// parent directory too, since the shell can navigate through junctions.
 #[cfg(feature = "gui")]
 pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favorite]) -> Result<()> {
+    write_checked_export(root, path, &export_favorites_json(entries)?)
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn write_checked_export(root: &Path, path: &Path, text: &str) -> Result<()> {
     let root = root.canonicalize().context("无法确认当前数据目录")?;
     let destination = if path.try_exists()? {
         path.canonicalize()?
@@ -104,18 +109,21 @@ pub(crate) fn write_favorites_export(root: &Path, path: &Path, entries: &[Favori
             "请选择独立的收藏备份文件，避开登录资料、运行缓存与应用数据。"
         );
     }
-    let text = export_favorites_json(entries)?;
     crate::core::write_atomic_file(path, text.as_bytes())
         .context("未替换原文件，请检查目标是否被占用或改选可写目录")
 }
 
 /// Stable, filesystem-safe default file name for the native save dialog.
 ///
-/// `live-hub-favorites-YYYYMMDD-HHMM.json` contains only ASCII letters, digits,
+/// `jubo-live-favorites-YYYYMMDD-HHMM.json` contains only ASCII letters, digits,
 /// '-' and '.', so it is usable on every supported Windows path without
 /// depending on the system locale.
 pub fn export_file_name(now: ZonedDateTime) -> String {
-    format!("live-hub-favorites-{}.json", now.strftime("%Y%m%d-%H%M"))
+    format!(
+        "{}{}.json",
+        crate::brand::FAVORITES_PREFIX,
+        now.strftime("%Y%m%d-%H%M")
+    )
 }
 
 #[cfg(all(test, feature = "gui"))]

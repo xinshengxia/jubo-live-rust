@@ -688,11 +688,11 @@ mod tests {
     #[test]
     fn save_dialog_buffer_keeps_the_default_name_and_nul_termination() {
         let mut buffer = vec![0xFFFFu16; 64];
-        fill_save_buffer(&mut buffer, "live-hub-favorites-20261031-1010.json");
+        fill_save_buffer(&mut buffer, "jubo-live-favorites-20261031-1010.json");
         let end = buffer.iter().position(|unit| *unit == 0).unwrap();
         assert_eq!(
             String::from_utf16_lossy(&buffer[..end]),
-            "live-hub-favorites-20261031-1010.json"
+            "jubo-live-favorites-20261031-1010.json"
         );
         assert!(
             buffer[end..].iter().all(|unit| *unit == 0),

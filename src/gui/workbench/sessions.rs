@@ -3,6 +3,35 @@
 
 use super::*;
 
+// Only fixed labels and numbers. No free-form errors, IDs, URLs or titles.
+fn safe_summary(row: &crate::sessions::SessionSnapshot) -> String {
+    let seconds = row
+        .ended_at
+        .unwrap_or_else(jiff::Timestamp::now)
+        .as_second()
+        .saturating_sub(row.started_at.as_second())
+        .max(0);
+    let category = match row.phase {
+        SessionPhase::WaitingVerification => "需要平台验证",
+        SessionPhase::WaitingForLive | SessionPhase::WaitingBroadcast => "等待开播",
+        SessionPhase::Interrupted => "播放中断",
+        SessionPhase::AwaitingMedia => "等待媒体进度",
+        SessionPhase::Failed => "起播失败",
+        _ if row.error.is_some() => "会话异常",
+        _ => "暂无已知错误",
+    };
+    format!(
+        "{} {}\n平台 · {}\n播放器 · {}\n阶段 · {}\n会话经过 · {} 秒\n类型 · {}",
+        crate::brand::TITLE,
+        env!("CARGO_PKG_VERSION"),
+        row.target.platform.label(),
+        row.player,
+        row.phase.label(),
+        seconds,
+        category
+    )
+}
+
 const HEADER_H: f32 = 20.0;
 const ROW_H: f32 = 40.0;
 
@@ -137,6 +166,20 @@ impl Launcher {
         context: &egui::Context,
         pal: &Pal,
     ) {
+        if let Some(text) = &self.feedback_summary {
+            let mut close = false;
+            let popup = egui::Modal::new(egui::Id::new("session-feedback")).show(context, |ui| {
+                ui.heading("反馈摘要");
+                ui.label("仅在本机预览。可选择下方文字，不会自动上传。");
+                ui.separator();
+                ui.add(egui::Label::new(text).selectable(true));
+                ui.separator();
+                close = ui.button("关闭").clicked();
+            });
+            if close || popup.should_close() {
+                self.feedback_summary = None;
+            }
+        }
         let mut area = child(ui, host);
         egui::ScrollArea::vertical().id_salt("sessions-workbench-all").show(&mut area, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -217,6 +260,10 @@ impl Launcher {
                 }
                 if ui.button("查看诊断日志").clicked() {
                     self.open_log_details();
+                }
+                if ui.add_enabled(selected.is_some(),egui::Button::new("反馈摘要")).clicked()
+                    && let Some(row)=&selected {
+                    self.feedback_summary=Some(safe_summary(row));
                 }
                 self.alternative_menu(ui, context, selected.as_ref());
                 if ui.button("清除已结束记录").clicked() {
@@ -558,6 +605,25 @@ mod tests {
             room_note: String::new(),
             room_observed_at: Some(now),
             relay: None,
+        }
+    }
+
+    #[test]
+    fn session_feedback_allows_only_typed_labels_and_counters() {
+        let mut row = synthetic_session("987654321");
+        row.title = "Private title".into();
+        row.room_note = "private-room-note".into();
+        row.error = Some("https://example.invalid/private-error".into());
+        let text = safe_summary(&row);
+        assert!(text.contains(env!("CARGO_PKG_VERSION")) && text.contains("会话异常"));
+        for secret in [
+            "987654321",
+            "Private title",
+            "private-room-note",
+            "https",
+            "private-error",
+        ] {
+            assert!(!text.contains(secret));
         }
     }
 

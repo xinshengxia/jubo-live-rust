@@ -145,7 +145,7 @@ fn export_file_name_is_stable_and_path_safe() {
         .to_zoned_datetime(TimeZone::UTC)
         .unwrap();
     let name = export_file_name(now);
-    assert_eq!(name, "live-hub-favorites-20261031-1010.json");
+    assert_eq!(name, "jubo-live-favorites-20261031-1010.json");
     assert!(
         name.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')),

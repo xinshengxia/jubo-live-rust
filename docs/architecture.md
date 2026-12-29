@@ -1,6 +1,6 @@
 # Architecture
 
-- `core.rs`: validated domain values and transactional, explicitly located storage.
+- `core.rs` handles domain values and explicitly located storage. `core/transfer.rs` owns cross-edition validation, preview and commit. `gui/store_worker.rs` serializes background writes and UI acknowledgements.
 - `platforms.rs`, `search.rs`, `room_state.rs`: platform adapters, staged identity lookup and room observations.
 - `auth.rs`, `login.rs`, `login/browser.rs`: platform-scoped credentials, DPAPI storage and opt-in login flows.
 - `relay.rs`, `flv.rs`: loopback-only authenticated FLV relay, bounded framing and reconnect handling.

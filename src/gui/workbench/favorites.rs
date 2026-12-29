@@ -748,7 +748,9 @@ impl Launcher {
         )
         .clicked()
         {
-            self.export_favorites_dialog();
+            self.transfer = Some(crate::gui::transfer::Dialog::Export(
+                crate::core::transfer::Options::preferences(),
+            ));
         }
         let add_rect = Rect::from_min_size(
             host.min + vec2(first_action + (action_width + action_gap) * 2.0, y),
@@ -880,6 +882,7 @@ impl Launcher {
 
     fn favorite_shortcuts_blocked(&self, context: &egui::Context) -> bool {
         self.page != Page::Favorites
+            || self.transfer.is_some()
             || egui::Popup::is_any_open(context)
             || self.favorite_delete_confirm.is_some()
             || self.favorite_editor.is_some()
@@ -1073,6 +1076,8 @@ impl Launcher {
             };
             if favorites.is_empty() {
                 let filtered = !self.snapshot.favorites.is_empty();
+                let pending = self.favorite_view.pending_count;
+                let waiting = format!("还有 {pending} 个房间状态待确认，核实后会自动显示。");
                 empty_state(
                     ui,
                     Rect::from_min_size(origin, vec2(client_width, 120.0)),
@@ -1081,7 +1086,9 @@ impl Launcher {
                     } else {
                         "还没有收藏"
                     },
-                    if filtered && self.favorite_view.platform.is_some() {
+                    if filtered && self.favorite_view.live_only && pending > 0 {
+                        &waiting
+                    } else if filtered && self.favorite_view.platform.is_some() {
                         "点上方「全部」查看其他平台，或调整筛选条件。"
                     } else if filtered {
                         "换个分组或放宽筛选条件，查询中的房间会自动更新。"
@@ -1090,6 +1097,21 @@ impl Launcher {
                     },
                     pal,
                 );
+                if filtered {
+                    let area = Rect::from_min_size(
+                        origin + vec2((client_width - 108.0) * 0.5, 94.0),
+                        vec2(108.0, 30.0),
+                    );
+                    if button(ui, area, "清除筛选", Btn::Secondary, pal, true).clicked() {
+                        let view = &mut self.favorite_view;
+                        view.group = None;
+                        view.search.clear();
+                        view.starred_only = false;
+                        view.live_only = false;
+                        view.platform = None;
+                    }
+                    ui.allocate_space(vec2(client_width, 128.0));
+                }
             }
             for position in first * columns..(end * columns).min(favorites.len()) {
                 let favorite_index = favorites[position];
@@ -1884,7 +1906,7 @@ impl Launcher {
         let root = self.snapshot.root.clone();
         let Some(path) = crate::gui::file_dialog::open_file_name(
             &filter,
-            "导入收藏（JSON）",
+            "导入收藏或聚播迁移文件（JSON）",
             Some(root.as_path()),
         ) else {
             self.set_status("已取消导入。", false);
@@ -1897,7 +1919,7 @@ impl Launcher {
 
     /// Ask for the destination before reading the current list. Cancelling the
     /// native save dialog does not enqueue any work.
-    pub(super) fn export_favorites_dialog(&mut self) {
+    pub(in crate::gui) fn export_favorites_dialog(&mut self) {
         if self.favorites_export_pending {
             self.set_status("收藏导出正在进行。", false);
             return;
@@ -1946,6 +1968,13 @@ impl Launcher {
 mod tests {
     use super::*;
     use crate::core::Store;
+
+    #[test]
+    fn transfer_preview_never_dispatches_favorite_shortcuts() {
+        let (mut app, _dir, context) = synthetic_launcher();
+        app.transfer = Some(crate::gui::transfer::Dialog::Export(Default::default()));
+        assert!(app.favorite_shortcuts_blocked(&context));
+    }
 
     fn synthetic_launcher() -> (Launcher, tempfile::TempDir, egui::Context) {
         let directory = tempfile::tempdir().unwrap();

@@ -105,7 +105,6 @@
     "ui-font-preference-and-hotkey-editor",
     "panic-relay-overlay-bounded-logs",
     "lookup-candidate-detail-fields",
-    "url-grammars-m-douyu-douyin-blanc",
     "overlay-right-edge-and-window-policy-synthetic-evidence",
     "login-browser-private-profile-no-account-sync",
     "douyin-browser-login-cookie-tolerance",
@@ -168,7 +167,14 @@
     "douyin-rich-enter-like-live-verified",
     "verification-profile-acl-hardened",
     "relay-resolve-cancelled-on-player-disconnect",
-    "csharp-bilibili-brotli-v3-live-frames-verified"
+    "csharp-bilibili-brotli-v3-live-frames-verified",
+    "formal-portable-release-pipeline",
+    "favorites-platform-tabs-and-room-profiles",
+    "cross-edition-transfer-preview",
+    "signed-update-catalog-v2",
+    "mpv-multiview",
+    "playback-health-and-recovery",
+    "accelerated-fatigue-checks"
   ],
   "pending": [
     "full-rich-media-and-sc-style-parity",
@@ -179,18 +185,15 @@
     "potplayer-fullscreen-sc-clickthrough-acceptance",
     "multi-monitor-dpi-acceptance",
     "long-duration-live-validation",
-    "formal-portable-release-pipeline",
     "real-paid-super-chat-acceptance",
-    "color-emoji-sheet-distribution",
-    "douyin-web-assist-fallback",
-    "color-emoji-plain-sheet-cell-alignment",
     "douyin-real-platform-verification-acceptance",
     "huya-dynamic-emoticon-package",
     "douyin-silent-refresh-after-human-verification",
     "douyin-gift-live-sample",
     "system-proxy-mode-real-acceptance"
   ],
-  "verification": "See docs/validation.md. 0.3.1 fixes the user-reported dropdown popup, avatar resolution, traffic-dot/chevron/sidebar-glyph polish, and the overlay right-edge viewport sync bug; it wires the 11 configurable global hotkeys and window visibility policy, SC P1 (badge/compact/scale200/face_frame/message_trans), event cards, merged xN scaling, scrollbar drag, re:/uid:/name:/keyword rules, bounded panic/relay/overlay logs, URL grammars, search detail fields, UI font settings, and favorites import/export. Remaining: colour emoji PLAIN sheet cell alignment (inherited asset generation issue, next round); real desktop hotkeys/mouse drag/dropdown clicks/native dialogs, multi-monitor/DPI, real paid SC and real platform logins are user-acceptance only. 1.0.1 adds the Douyin emoji/list dictionary fetch (real anonymous response: 214 entries), VP8L WebP emote decoding through the existing bounded image path, overlay dictionary refresh on cache generation, and renders platform emotes as images in a real live Douyin room. 1.0.3 loads Huya default/supplement emotes before connecting (40 unique codes), with an exact additional asset-host allowance; unknown and unavailable images retain text. Douyu also loads 250 legacy default mappings before connecting. All 40 Huya and 250 Douyu images passed opt-in production ImageLoader download/decode acceptance on 2026-11-02. 1.0.8 makes the favourites 格式说明 open a visible help dialog and moves the DeepSeek API Key form into a labelled dialog, with contract tests, headless egui entry-path tests and off-screen renderer captures.",
-  "version": "1.0.9",
-  "updated": "2026-11-09"
+  "verification": "See docs/validation.md for evidence and limits. Accelerated fatigue exercises are not continuous real-world viewing.",
+  "version": "2.1.0",
+  "updated": "2026-12-29",
+  "product": "聚播（Jubo Live）"
 }

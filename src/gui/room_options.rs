@@ -77,6 +77,7 @@ pub(super) struct FavoriteView {
     pub group: Option<String>,
     pub filter_focused: bool,
     pub filtered_checks: Vec<usize>,
+    pub pending_count: usize,
     pub explicit_quality: Option<Quality>,
     pub expand_short_options: bool,
     editor: Option<RoomEditor>,
@@ -99,6 +100,7 @@ impl Default for FavoriteView {
             group: None,
             filter_focused: false,
             filtered_checks: Vec::new(),
+            pending_count: 0,
             explicit_quality: None,
             expand_short_options: false,
             editor: None,
@@ -568,8 +570,9 @@ impl RoomEditor {
         let draft = &mut self.edit.draft;
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut draft.starred, "特别关注（置顶）");
-            ui.checkbox(&mut draft.notify, "开播提醒")
-                .on_hover_text("聚播运行时，观察到下播或重播转为直播才提醒。5 分钟内去重。");
+            ui.checkbox(&mut draft.notify, "开播提醒").on_hover_text(
+                "聚播运行时在应用内提醒。从下播或重播转为直播才触发，5 分钟内去重。",
+            );
         });
         if !self.edit.was_favorite {
             ui.small("可先保存播放偏好。关注、分组和开播提醒在加入收藏后生效。");

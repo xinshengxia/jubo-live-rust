@@ -509,8 +509,8 @@ impl Updater {
                 .inner_margin(18)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.heading(concat!(
-                        "看直播 Rust  ·  当前版本 ",
+                    ui.heading(format!(
+                        "{}  ·  当前版本 {}", crate::brand::TITLE,
                         env!("CARGO_PKG_VERSION")
                     ));
                     ui.add_space(12.0);

@@ -1286,6 +1286,7 @@ impl Launcher {
         self.show_room_notice(context);
         self.player_setup_dialog(context);
         self.multi_confirmation(context);
+        self.transfer_dialog(context);
         if self.page == Page::Lookup {
             self.ai_settings_dialog(context);
         }
@@ -1317,8 +1318,8 @@ impl Launcher {
         brand_mark(ui.painter(), icon, &self.brand_texture);
         text_in(
             painter,
-            Rect::from_min_size(pos2(rect.left() + 40.0, rect.top()), vec2(80.0, CHROME_H)),
-            "看直播",
+            Rect::from_min_size(pos2(rect.left() + 40.0, rect.top()), vec2(224.0, CHROME_H)),
+            crate::brand::TITLE,
             font(11.0),
             pal.text_secondary,
             Align2::LEFT_CENTER,
@@ -1415,7 +1416,7 @@ impl Launcher {
         text_in(
             painter,
             Rect::from_min_size(pos2(rect.left() + 50.0, brand_y + 2.0), vec2(106.0, 26.0)),
-            "看直播",
+            crate::brand::SHORT,
             bold(19.0),
             pal.text,
             Align2::LEFT_CENTER,

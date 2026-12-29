@@ -1567,7 +1567,8 @@ impl Launcher {
                 vec2((card.width() - CARD_PAD * 2.0).max(200.0), 18.0),
             ),
             format!(
-                "看直播 · Rust 版 {}（设置保存在数据目录 state.json）",
+                "{} {}（设置保存在数据目录 state.json）",
+                crate::brand::TITLE,
                 env!("CARGO_PKG_VERSION")
             ),
             font(11.0),

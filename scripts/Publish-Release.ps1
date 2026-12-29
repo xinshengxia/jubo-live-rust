@@ -384,7 +384,7 @@ function New-PackageFromPreview([string]$PreviewPath, [string]$PackageVariant, [
     }
     $versionOut = Join-Path $StagingRoot "version-$PackageVariant.out"
     $versionProbe = Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionOut
-    if ($versionProbe.ExitCode -ne 0 -or ([IO.File]::ReadAllText($versionOut)).Trim() -cne ('live-hub-rust ' + $Version)) {
+    if ($versionProbe.ExitCode -ne 0 -or ([IO.File]::ReadAllText($versionOut)).Trim() -cne ('聚播（Jubo Live） · Rust 版 ' + $Version)) {
         throw 'Executable version differs from the release version.'
     }
     # 便携标记：与 C# 绿色包语义一致（full/lite 都按便携布局运行，数据写包内

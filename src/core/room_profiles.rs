@@ -198,6 +198,17 @@ fn read(root: &Path) -> Result<ProfileFile> {
 
 /// Room settings also apply to typed room IDs. The workbench schedules
 /// alerts and displays groups only for active favorites.
+pub(super) fn encode_rooms(rooms: BTreeMap<String, RoomProfile>) -> Result<Vec<u8>> {
+    ensure!(rooms.len() <= FAVORITES_LIMIT, "房间设置已达上限");
+    let bytes = serde_json::to_vec(&ProfileFile { schema: 1, rooms })?;
+    ensure!(bytes.len() as u64 <= BYTE_LIMIT, "房间设置超出大小限制");
+    Ok(bytes)
+}
+
+pub(super) fn commit_rooms(store: &Store, bytes: &[u8]) -> Result<()> {
+    write_atomic_file(&store.root().join(FILE), bytes)
+}
+
 pub(crate) fn load(store: &Store) -> Result<BTreeMap<String, RoomProfile>> {
     Ok(read(store.root())?.rooms)
 }

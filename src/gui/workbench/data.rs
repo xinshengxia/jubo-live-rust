@@ -173,7 +173,7 @@ impl Launcher {
         if button(
             ui,
             import_export,
-            "导入原版数据…",
+            "导入收藏…",
             Btn::Secondary,
             pal,
             self.storage_pending == 0,
@@ -185,7 +185,7 @@ impl Launcher {
         if button(
             ui,
             import_legacy,
-            "导入原版历史…",
+            "导入 C# 历史…",
             Btn::Secondary,
             pal,
             self.storage_pending == 0,
@@ -688,8 +688,8 @@ impl Launcher {
         let filter = crate::gui::file_dialog::build_filter(&[("原版数据 JSON (*.json)", "*.json")]);
         let root = self.snapshot.root.clone();
         let title = match kind {
-            ImportKind::FavoritesOrExport => "导入原版收藏/导出 JSON",
-            ImportKind::LegacyHistory => "导入原版播放历史 JSON",
+            ImportKind::FavoritesOrExport => "导入收藏或聚播迁移文件",
+            ImportKind::LegacyHistory => "导入 C# 版播放历史 JSON",
         };
         let Some(path) =
             crate::gui::file_dialog::open_file_name(&filter, title, Some(root.as_path()))
@@ -698,7 +698,7 @@ impl Launcher {
             return;
         };
         if self.send_store(StoreAction::Import(path, kind)) {
-            self.set_status("正在导入原版数据…", false);
+            self.set_status("正在导入收藏…", false);
         }
     }
 }

@@ -364,7 +364,7 @@ fn chrome_bar(ui: &mut Ui, palette: &Palette) {
                 Pos2::new(ui.cursor().min.x, chrome.top()),
                 Vec2::new(80.0, metrics::CHROME_H),
             ),
-            "看直播",
+            "聚播",
             theme::font(ts::CHROME),
             palette.text_secondary,
         );
@@ -427,7 +427,7 @@ fn sidebar(ui: &mut Ui, palette: &Palette) {
         );
         widgets::text_at(
             ui,
-            "看直播",
+            "聚播",
             theme::font_bold(metrics::BRAND_FONT),
             palette.text,
             Vec2::new(width - 50.0, metrics::BRAND_MARK),

@@ -29,8 +29,8 @@ const SCHEMA_VERSION: u32 = 1;
 const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = ".store.lock";
 
-#[cfg(feature = "gui")]
 pub(crate) mod room_profiles;
+pub mod transfer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

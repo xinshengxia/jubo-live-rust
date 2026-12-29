@@ -100,6 +100,16 @@ fn invalid_room_and_missing_relay_token_fail_before_starting() {
 
 #[test]
 fn capabilities_report_pending_migration_work_explicitly() {
+    let version = cli().arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        std::str::from_utf8(&version.stdout).unwrap().trim(),
+        format!(
+            "{} {}",
+            live_hub_rust::brand::TITLE,
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     let output = cli().arg("capabilities").output().unwrap();
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -107,12 +117,20 @@ fn capabilities_report_pending_migration_work_explicitly() {
     // from the migration-preview marker to "release"; this contract kept asserting
     // the old marker and only surfaced once the full matrix was run again.
     assert_eq!(json["stage"], "release");
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["product"], live_hub_rust::brand::PRODUCT);
+    assert_eq!(
+        json["version"],
+        serde_json::from_str::<serde_json::Value>(include_str!("../docs/capabilities.json"))
+            .unwrap()["version"]
+    );
+    assert!(json["pending"].is_array());
     assert!(
-        json["pending"]
+        json["implemented"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|x| x == "long-duration-live-validation")
+            .any(|v| v == "formal-portable-release-pipeline")
     );
 }
 #[test]

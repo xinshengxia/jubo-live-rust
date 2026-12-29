@@ -1,5 +1,9 @@
 use std::{env, path::PathBuf, process::Command};
 
+#[allow(dead_code)]
+#[path = "src/brand.rs"]
+mod brand;
+
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -20,10 +24,14 @@ fn main() {
         env!("CARGO_PKG_VERSION_PATCH")
     );
     let version = env!("CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-changed=src/brand.rs");
+    let product = brand::PRODUCT;
+    let title = brand::TITLE;
     std::fs::write(
         &source,
         format!(
-            r#"{template}
+            r#"#pragma code_page(65001)
+{template}
 1 VERSIONINFO
  FILEVERSION {stamp}
  PRODUCTVERSION {stamp}
@@ -34,10 +42,10 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "Jubo Live Rust\0"
+            VALUE "FileDescription", "{title}\0"
             VALUE "FileVersion", "{version}\0"
             VALUE "OriginalFilename", "live-hub-rust.exe\0"
-            VALUE "ProductName", "Jubo Live Rust\0"
+            VALUE "ProductName", "{product}\0"
             VALUE "ProductVersion", "{version}\0"
         END
     END
@@ -61,6 +69,7 @@ END
         let mut compiler = Command::new(compiler_override.unwrap_or_else(|| "windres".into()));
         compiler
             .args([
+                "--codepage=65001",
                 "--target",
                 format,
                 "--output-format",

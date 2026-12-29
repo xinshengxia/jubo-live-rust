@@ -100,6 +100,7 @@ impl Launcher {
         let mut activate = None;
         if !rows.is_empty()
             && !context.egui_wants_keyboard_input()
+            && self.transfer.is_none()
             && self.player_setup_for_room.is_none()
             && !egui::Popup::is_any_open(context)
         {

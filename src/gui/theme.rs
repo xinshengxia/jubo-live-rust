@@ -275,7 +275,7 @@ impl Palette {
 pub mod ts {
     /// 页面标题（"我的收藏"）：23px，加粗。
     pub const TITLE: f32 = 23.0;
-    /// 侧栏品牌字（"看直播"）：19px，加粗。
+    /// 侧栏品牌字（"聚播"）：19px，加粗。
     pub const BRAND: f32 = 19.0;
     /// 区块标题（"B站 收藏 6 个 · 本地收藏" / "正在观看 / 最近打开"）：14px，加粗。
     pub const HEADING: f32 = 14.0;
@@ -1401,7 +1401,7 @@ fn probe_fonts(definitions: &FontDefinitions) -> bool {
         let _ = probe.run(egui::RawInput::default(), |ctx| {
             let _ = ctx.fonts_mut(|fonts| {
                 fonts.layout_no_wrap(
-                    "看直播 Rust UI 0123".to_owned(),
+                    "聚播 Rust UI 0123".to_owned(),
                     font(ts::BODY),
                     Color32::WHITE,
                 )
@@ -1918,7 +1918,7 @@ mod tests {
         let report = install_fonts(&probe);
         let _ = probe.run(egui::RawInput::default(), |ctx| {
             let galley = ctx.fonts_mut(|fonts| {
-                fonts.layout_no_wrap("看直播 fallback".to_owned(), font(ts::BODY), Color32::WHITE)
+                fonts.layout_no_wrap("聚播 fallback".to_owned(), font(ts::BODY), Color32::WHITE)
             });
             assert!(
                 galley.size().x > 20.0,

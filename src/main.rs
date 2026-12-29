@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "看直播 · Rust")]
+#[command(version, about = live_hub_rust::brand::TITLE)]
 struct Cli {
     /// Explicit isolated Rust data directory.
     #[arg(long, global = true)]
@@ -129,8 +129,17 @@ enum Action {
     /// Explicitly import a selected favorites/history JSON into Rust's own store.
     Import {
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["include_history", "preferences", "preview"])]
         history: bool,
+        /// Merge a structured export's viewing history as well.
+        #[arg(long)]
+        include_history: bool,
+        /// Merge portable groups, reminders and playback preferences.
+        #[arg(long)]
+        preferences: bool,
+        /// Report the proposed changes without merging them.
+        #[arg(long)]
+        preview: bool,
     },
     /// Explicitly manage platform cookies encrypted with Windows DPAPI.
     Auth {
@@ -527,7 +536,11 @@ fn collect_self_test() -> Result<SelfTestReport> {
             (|| {
                 let document: serde_json::Value =
                     serde_json::from_str(include_str!("../docs/capabilities.json"))?;
-                anyhow::ensure!(document["stage"].is_string(), "capabilities stage missing");
+                anyhow::ensure!(document["stage"] == "release", "capabilities stage missing");
+                anyhow::ensure!(
+                    document["version"] == env!("CARGO_PKG_VERSION"),
+                    "capabilities version does not match this build"
+                );
                 Ok(())
             })(),
         );
@@ -694,6 +707,20 @@ fn run_ui_shot_mode(cli: &Cli, dir: &std::path::Path) -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    // Keep the invocation name in usage examples, but identify the product in
+    // the standalone version report (before accessing any data directories).
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!(
+            "{} {}",
+            live_hub_rust::brand::TITLE,
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let cli = Cli::parse();
     // Crash reports are local and bounded; install before any GUI or worker
     // thread starts so a panic anywhere in this run is captured.
@@ -838,7 +865,13 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             );
         }
         Action::SelfTest => run_self_test()?,
-        Action::Capabilities => println!("{}", include_str!("../docs/capabilities.json")),
+        Action::Capabilities => {
+            let mut document: serde_json::Value =
+                serde_json::from_str(include_str!("../docs/capabilities.json"))?;
+            document["version"] = env!("CARGO_PKG_VERSION").into();
+            document["product"] = live_hub_rust::brand::PRODUCT.into();
+            println!("{}", serde_json::to_string_pretty(&document)?);
+        }
         Action::UiProbe { output } => {
             // The Rust GUI is egui immediate mode: there is no retained widget
             // tree to export like the C# WinForms probe. This windowless
@@ -1155,7 +1188,13 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             // records history. Keep the launch receipt and CLI exit prompt.
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
-        Action::Import { file, history } => {
+        Action::Import {
+            file,
+            history,
+            include_history,
+            preferences,
+            preview,
+        } => {
             use std::io::Read;
             let mut bytes = Vec::new();
             std::fs::File::open(&file)?
@@ -1169,7 +1208,24 @@ fn dispatch(data_dir: Option<PathBuf>, action: Action) -> Result<()> {
             let summary = if history {
                 store.import_legacy_history_json(json)?
             } else {
-                store.import_json(json)?
+                use live_hub_rust::core::transfer::Options;
+                let plan = store.preview_favorites(json)?;
+                if preview {
+                    println!(
+                        "{} · 房间偏好 {} · 历史 {}",
+                        plan.summary(),
+                        plan.profiles,
+                        plan.histories
+                    );
+                    return Ok(());
+                }
+                let mut opts = if preferences {
+                    Options::preferences()
+                } else {
+                    Options::default()
+                };
+                opts.history = include_history;
+                store.apply_favorites(plan, opts)?
             };
             println!("{summary:?}");
         }

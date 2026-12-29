@@ -92,6 +92,7 @@ impl Launcher {
         let search = view.search.trim().to_lowercase();
         let mut rows = Vec::with_capacity(self.snapshot.favorites.len());
         view.filtered_checks.clear();
+        view.pending_count = 0;
         let now = health_now();
         for (index, item) in self.snapshot.favorites.iter().enumerate() {
             if view.platform.is_some_and(|p| item.target.platform != p) {
@@ -117,6 +118,9 @@ impl Launcher {
             } else {
                 (Badge::Unknown, false)
             };
+            if !fresh || badge == Badge::Unknown {
+                view.pending_count += 1;
+            }
             if view.live_only && (badge != Badge::Live || !fresh) {
                 continue;
             }

@@ -42,6 +42,9 @@ mod ai_panel;
 pub mod badges;
 pub mod data_page;
 mod favorite_entry;
+mod store_worker;
+mod transfer;
+use store_worker::spawn_store_worker;
 pub mod file_dialog;
 mod multi;
 pub mod observations;
@@ -86,7 +89,7 @@ pub const MIN_SIZE: [f32; 2] = [760.0, 520.0];
 /// Launcher window title. Also the exact identity the Windows 11 corner install
 /// uses to find the launcher's own HWND on its UI thread (see window_frame), so
 /// a second launcher instance can never be mistaken for this one.
-const WINDOW_TITLE: &str = "看直播 · Rust";
+const WINDOW_TITLE: &str = crate::brand::TITLE;
 
 pub fn run(data_root: PathBuf) -> Result<()> {
     #[cfg(windows)]
@@ -175,7 +178,7 @@ pub fn run_ui_shot(data_root: PathBuf, options: UiShotOptions) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "看直播 · Rust (ui-shot)",
+        crate::brand::TITLE,
         native,
         Box::new(move |context| {
             // from_context (not new) keeps badge networking off: a capture never
@@ -842,6 +845,11 @@ enum StoreAction {
     RemoveFavorite(Favorite),
     RestoreFavorite(Favorite),
     PrepareFavoritesExport(PathBuf),
+    CommitTransfer(
+        Box<crate::core::transfer::Preview>,
+        crate::core::transfer::Options,
+    ),
+    ExportTransfer(PathBuf, crate::core::transfer::Options),
     SaveMulti(crate::multiview::Group),
     RecordPlay(String, Target),
     SavePlayerPath(file_dialog::ToolKind, PathBuf, Option<u64>),
@@ -918,6 +926,7 @@ enum Event {
     DataCleanup(std::result::Result<u64, String>),
     FavoritesExport(std::result::Result<(PathBuf, usize), String>),
     FavoritesExportReady(PathBuf),
+    ImportPreview(Box<crate::core::transfer::Preview>),
     AiSettingsFeedback(std::result::Result<String, String>),
     FavoriteRemoved(Favorite),
     Storage {
@@ -1225,6 +1234,8 @@ struct Launcher {
     data_log_preview_pending: bool,
     data_cleanup_pending: bool,
     favorites_export_pending: bool,
+    transfer: Option<transfer::Dialog>,
+    feedback_summary: Option<String>,
     data_log_index: Option<usize>,
     data_file_preview: Option<String>,
     data_file_preview_pending: bool,
@@ -1426,6 +1437,8 @@ impl Launcher {
             data_log_preview_pending: false,
             data_cleanup_pending: false,
             favorites_export_pending: false,
+            transfer: None,
+            feedback_summary: None,
             data_log_index: None,
             data_file_preview: None,
             data_file_preview_pending: false,
@@ -1846,6 +1859,12 @@ impl Launcher {
                         }
                         Err(error) => self.set_status(format!("清理未完成：{error}"), true),
                     }
+                }
+                Event::ImportPreview(plan) => {
+                    self.transfer = Some(transfer::Dialog::Import(
+                        plan,
+                        crate::core::transfer::Options::default(),
+                    ));
                 }
                 Event::FavoritesExportReady(path) => self.write_favorites_export(path),
                 Event::FavoritesExport(result) => {
@@ -3869,198 +3888,6 @@ fn open_data_folder(path: &Path) -> Result<()> {
 fn open_data_folder(path: &Path) -> Result<()> {
     ensure!(path.is_dir(), "数据目录还不存在");
     Err(anyhow!("当前系统没有可用的资源管理器"))
-}
-
-fn spawn_store_worker(
-    mut store: Store,
-    receiver: Receiver<StoreAction>,
-    sender: Sender<Event>,
-    context: egui::Context,
-) {
-    thread::spawn(move || {
-        while let Ok(action) = receiver.recv() {
-            let ai_settings = matches!(&action, StoreAction::SaveAi(_, _) | StoreAction::ClearAi);
-            let quiet = matches!(
-                &action,
-                StoreAction::RecordPlay(_, _)
-                    | StoreAction::SaveDarkMode(_)
-                    | StoreAction::PrepareFavoritesExport(_)
-            );
-            let resume_room = match &action {
-                StoreAction::SavePlayerPath(_, _, id) => *id,
-                _ => None,
-            };
-            let exiting = match &action {
-                StoreAction::AccountLogout(platform) => Some(*platform),
-                _ => None,
-            };
-            let mut removed = None;
-            let mut export = None;
-            let result: std::result::Result<String, String> = match action {
-                StoreAction::PrepareFavoritesExport(path) => {
-                    // Queue the read behind pending edits. The ordered snapshot
-                    // below reaches the UI before the export callback, so no
-                    // stale copy is taken while the save dialog is open.
-                    export = Some(match store.reload() {
-                        Ok(()) if !store.favorites().is_empty() => Event::FavoritesExportReady(path),
-                        Ok(()) => Event::FavoritesExport(Err("当前收藏为空，未覆盖目标文件。".into())),
-                        Err(error) => Event::FavoritesExport(Err(format!("读取最新收藏失败：{error:#}"))),
-                    });
-                    Ok(String::new())
-                }
-                StoreAction::AddFavorite(name, target) => store
-                    .add_favorite(name, target)
-                    .map(|_| "收藏已保存。".to_owned())
-                    .map_err(|error| format!("保存收藏失败：{error:#}")),
-                StoreAction::SaveRoom(edit) => {
-                    let saved = store.save_room_profile(*edit)
-                        .map_err(|error| format!("房间设置保存失败：{error:#}"));
-                    let _ = sender.send(Event::RoomProfileSaved(saved.clone()));
-                    saved.map(|_| "房间设置已保存，下次打开该房间时生效。".to_owned())
-                }
-                StoreAction::RemoveFavorite(entry) => match store.remove_favorite_if_unchanged(&entry) {
-                    Ok(true) => {
-                        removed = Some(entry);
-                        Ok("已移除收藏。".into())
-                    }
-                    Ok(false) => Err("该收藏已变更或移除，已刷新列表，请核对后重试。".into()),
-                    Err(error) => Err(format!("移除收藏失败：{error:#}")),
-                },
-                StoreAction::RestoreFavorite(entry) => match store.restore_favorite_if_absent(entry) {
-                    Ok(true) => Ok("已撤销删除并恢复收藏。".into()),
-                    Ok(false) => Ok("该房间已有收藏，已保留现有名称和画质。".into()),
-                    Err(error) => Err(format!("恢复收藏失败：{error:#}")),
-                },
-                StoreAction::SaveMulti(group) => group.save(store.root())
-                    .map(|()| format!("已保存 {} 场直播。下次在多看管理中打开。", group.rooms.len()))
-                    .map_err(|_| "无法保存组合，原文件已保留。请检查数据目录或已有组合。".to_owned()),
-                StoreAction::RecordPlay(name, target) => store
-                    .record_play(name, target)
-                    .map(|_| "播放历史已更新。".to_owned())
-                    .map_err(|error| format!("更新播放历史失败：{error:#}")),
-                StoreAction::SavePlayerPath(tool, path, _) => store
-                    .save_tool_paths([(tool, path)])
-                    .map(|_| "播放器路径已保存。下次播放使用新设置。".to_owned())
-                    .map_err(|error| format!("保存设置失败：{error:#}")),
-                StoreAction::SaveFont(key, percent) => store.save_launcher_font(key, percent)
-                    .map(|_| "界面字体设置已保存，重启启动器后生效。".to_owned())
-                    .map_err(|error| format!("保存字体失败：{error:#}")),
-                StoreAction::SaveAutoStart(enabled) => store.save_auto_start(enabled)
-                    .map(|_| "自动带起弹幕设置已保存。".to_owned())
-                    .map_err(|error| format!("保存自动弹幕设置失败：{error:#}")),
-                StoreAction::SaveDarkMode(dark) => store.save_dark_mode(dark)
-                    .map(|_| "界面主题已保存。".to_owned())
-                    .map_err(|error| format!("保存界面主题失败：{error:#}")),
-                StoreAction::SaveScMode(mode) => store.save_sc_mode(mode)
-                    .map(|_| "SC 显示模式已保存。".to_owned())
-                    .map_err(|error| format!("保存 SC 显示模式失败：{error:#}")),
-                StoreAction::SaveEnhancement(value) => store.save_enhancement(value)
-                    .map(|_| "mpv 画质增强已保存。".to_owned())
-                    .map_err(|error| format!("保存画质增强失败：{error:#}")),
-                StoreAction::SavePlayback(change) => store
-                    .save_playback_change(change)
-                    .map(|()| "播放设置已保存，将用于新会话。".to_owned())
-                    .map_err(|error| format!("播放设置保存失败：{error:#}")),
-                StoreAction::SaveOverlay(settings) => store
-                    .save_overlay_draft(settings)
-                    .map(|_| "弹幕设置已保存。".to_owned())
-                    .map_err(|error| format!("弹幕设置保存失败；仍使用已保存配置：{error:#}")),
-                StoreAction::ReloadOverlay => store
-                    .reload()
-                    .map(|_| "已重新读取弹幕与 SC 设置。".to_owned())
-                    .map_err(|error| format!("弹幕设置读取失败，已保留当前编辑。{error:#}")),
-                StoreAction::Import(path, kind) => read_import(&path)
-                    .and_then(|json| match kind {
-                        ImportKind::FavoritesOrExport => store.import_json(&json),
-                        ImportKind::LegacyHistory => store.import_legacy_history_json(&json),
-                    })
-                    .map(|summary| {
-                        format!(
-                            "导入完成：新增收藏 {}，更新收藏 {}，跳过收藏 {}，新增历史 {}，跳过历史 {}。",
-                            summary.favorites_added,
-                            summary.favorites_updated,
-                            summary.favorites_skipped,
-                            summary.history_added,
-                            summary.history_skipped
-                        )
-                    })
-                    .map_err(|error| format!("导入失败：{error:#}")),
-                StoreAction::CredentialImport(platform, path) => read_credential_text(&path)
-                    .and_then(|text| {
-                        let vault = CookieVault::open(store.root().join("credentials"))?;
-                        vault.import(platform, &text)
-                    })
-                    .map(|()| {
-                        format!(
-                            "已导入 {} 凭据（Windows DPAPI 加密保存）。",
-                            platform.label()
-                        )
-                    })
-                    .map_err(|error| format!("导入凭据失败：{error:#}")),
-                StoreAction::AccountLogout(platform) => (|| -> Result<String> {
-                    let vault = CookieVault::open(store.root().join("credentials"))?;
-                    vault.remove(platform)?;
-                    let verification_retired = if platform == Platform::Douyin {
-                        crate::douyin_guard::retire_logged_out_profile(&vault)?
-                    } else {
-                        true
-                    };
-                    let removed = crate::login::browser::remove_platform_profiles(
-                        &store.root().join("browser-login"),
-                        platform,
-                    )?;
-                    let name = platform.label();
-                    if verification_retired {
-                        Ok(format!("已退出 {name}，清理独立浏览器辅助资料目录 {removed} 个。"))
-                    } else {
-                        Ok(format!("已退出 {name}。验证资料正在使用，自动恢复旧登录已停用。稍后可重新退出以完成资料隔离。"))
-                    }
-                })().map_err(|error| format!("退出流程未全部完成：{error:#}")),
-                StoreAction::SaveAi(config, mut key) => {
-                    let result = crate::ai::AiVault::new(store.root().join("ai"))
-                        .save(config, &key)
-                        .map(|()| "AI设置已加密保存；尚未发送付费请求。".into())
-                        .map_err(|e| e.to_string());
-                    unsafe { key.as_bytes_mut().fill(0) };
-                    result
-                }
-                StoreAction::ClearAi => crate::ai::AiVault::new(store.root().join("ai"))
-                    .clear()
-                    .map(|()| "本程序AI密钥已清除。".into())
-                    .map_err(|e| e.to_string()),
-                StoreAction::Refresh => store
-                    .reload()
-                    .map(|()| "已刷新数据与凭据状态。".to_owned())
-                    .map_err(|e| format!("数据刷新失败：{e}")),
-            };
-            // Deliver form-specific feedback before the storage acknowledgement
-            // unlocks the next save. Other actions can only update the footer.
-            if ai_settings {
-                let _ = sender.send(Event::AiSettingsFeedback(result.clone()));
-            }
-            if sender
-                .send(Event::Storage {
-                    snapshot: Snapshot::from_store(&store),
-                    message: result,
-                    quiet,
-                    resume_room,
-                })
-                .is_err()
-            {
-                break;
-            }
-            if let Some(platform) = exiting {
-                let _ = sender.send(Event::AccountLogoutFinished(platform));
-            }
-            if let Some(entry) = removed {
-                let _ = sender.send(Event::FavoriteRemoved(entry));
-            }
-            if let Some(event) = export {
-                let _ = sender.send(event);
-            }
-            context.request_repaint();
-        }
-    });
 }
 
 #[cfg(test)]

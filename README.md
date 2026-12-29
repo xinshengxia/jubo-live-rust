@@ -1,42 +1,71 @@
 <div align="center">
 
-# 看直播 · Rust 版
+# 聚播（Jubo Live） · Rust 版
 
-**跨平台收藏主播，用 mpv 或 PotPlayer 看直播和弹幕。**
+**在 Windows 上收藏 B站、虎牙、斗鱼和抖音的主播，用 mpv 或 PotPlayer 看直播和弹幕。**
 
-B站　·　虎牙　·　斗鱼　·　抖音
-
-[**下载 Windows x64 版**](https://github.com/xinshengxia/jubo-live-rust/releases/latest)　 · 　[9 秒看操作](docs/tour.md)　 · 　[使用指南](docs/getting-started.md)　 · 　[反馈问题](https://github.com/xinshengxia/jubo-live-rust/issues)
+[**下载 Rust 版 · Windows x64**](https://github.com/xinshengxia/jubo-live-rust/releases/latest)　 · 　[9 秒看操作](docs/tour.md)　 · 　[使用指南](docs/getting-started.md)　 · 　[反馈问题](https://github.com/xinshengxia/jubo-live-rust/issues)
 
 </div>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/showcase/light.png">
-  <img src="docs/showcase/dark.png" width="100%" alt="收藏工作台，左侧按开播状态展示主播，右侧可从最近播放返回房间">
+  <img src="docs/showcase/dark.png" width="100%" alt="聚播 Rust 版收藏首页。选中全部平台，可按直播状态、分组和特别关注筛选，右侧可重新打开最近播放的房间。">
 </picture>
 
-<sub>应用实际界面。主播、房间、状态和历史均为演示数据。 [深色大图](docs/showcase/dark.png) · [浅色大图](docs/showcase/light.png)</sub>
+<sub>聚播 Rust 版实际界面 · 主播、房间、状态和历史均为演示数据 · [深色大图](docs/showcase/dark.png) · [浅色大图](docs/showcase/light.png)</sub>
 
-## 第一次看直播
+## 选择下载包
 
-1. 下载以 **win-x64-lite.zip** 结尾的文件，完整解压，运行 `live-hub-rust.exe`。Rust 版不自带播放器。
-2. 在 **我的收藏** 粘贴直播间链接，按回车打开。默认使用 mpv，也可选择 **用 PotPlayer 打开** 或为已收藏的房间指定播放器。
-3. 没有 mpv 时，点 **下载并校验 mpv**，也可以点 **选择播放器并继续**，选中已有程序或快捷方式。
+聚播原名“看直播”。两版支持相同的四个平台，独立安装和更新。已有用户可以直接在原来的应用里点「检查更新」。
 
-在主界面左下角点 **更新 mpv**，首次使用也能一键安装。应用从 [shinchiro 正式发布页](https://github.com/shinchiro/mpv-winbuild-cmake/releases) 查找近期可用的普通 Windows x64 构建（约 35 MB），跳过仅有其他架构或编译日志的版本，核对大小和 SHA-256，检测 OpenAL 后切换播放器。取消或失败时保留原设置。
+| 使用需求 | 下载入口 | 播放器 |
+| --- | --- | --- |
+| 解压就能看 | [C# 完整版](https://github.com/xinshengxia/jubo-live/releases/latest) · `win-x64-full.zip` | 自带 mpv |
+| 使用 Rust 版 | [Rust 轻量版](https://github.com/xinshengxia/jubo-live-rust/releases/latest) · `win-x64-lite.zip` | 可选已有播放器或在应用内安装 mpv |
+| 已有播放器，继续使用 C# | [C# 轻量版](https://github.com/xinshengxia/jubo-live/releases/latest) · `win-x64-lite.zip` | 同样可以在应用内安装 mpv |
 
-推荐 [20261210](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) 或后续正式版。GitHub 接口限流时使用内置的 20261210 信息。可在「播放器与画质」手动选回已有的 mpv.exe。
+## 第一次打开直播
 
-遇到平台验证提示时再登录。PotPlayer 需要自备。
+1. 选 `win-x64-lite.zip`。源码包只用于构建。完整解压后运行 `live-hub-rust.exe`。为兼容原有快捷方式和更新流程，保留这个程序文件名。
+2. 在「我的收藏」粘贴直播间链接，或选中平台输入房号，按回车。没有 mpv 时，点「下载并校验 mpv（约 35 MB）后继续」或「选择播放器并继续」。PotPlayer 需要自备。
+3. 点「加入收藏」。用房间设置保存常用画质、播放器和弹幕偏好。下次双击或按回车使用房间偏好，未指定时默认用 mpv。按 Shift + 回车临时用 PotPlayer。
 
-全屏按 **i** 查看 mpv 统计。**Ctrl+i** 可切换[实验性完整全屏计时](docs/tool-setup.md#mpv-全屏计时)，仅适用于说明中列出的特定构建。
+<details>
+<summary>9 秒演示 · 只看在播、房间设置和最近播放</summary>
+
+![从全部收藏筛选在播，查看房间设置，再切到最近播放](docs/showcase/tour.png)
+
+[逐步查看操作说明](docs/tour.md)
+
+</details>
+
+## 每天常用的操作
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 找正在直播的主播 | 在「全部」下点「只看在播」，也可叠加搜索、分组和特别关注。未确认的房间会在确认开播后出现。 |
+| 同时看多场 | 在「观看会话 → 多看管理」保存 2 至 4 个房间。PotPlayer 可加入组合，批量控制限受聚播管理的 mpv。 |
+| 找回上次的直播 | 在「最近播放」切换平台，选择房间。想换播放器或线路可在「观看会话」点「换个方式」。 |
+| 调整弹幕 | 在「弹幕与 SC 设置」调整字号、速度、显示区域或重复合并，保存后生效。 |
+
+## 更新、换电脑与反馈
+
+- **原版升级无需导入导出。** 继续用 Rust 或继续用 C#，点「检查更新」即可沿用原安装和个人资料。\n- **换电脑或在 C# 和 Rust 之间换用时**，可以自选「导出收藏 → 保存迁移文件」。两边都在 2.1 及以上时，可带走分组、开播提醒和播放偏好。导入先看预览，历史默认不导入，两版不自动同步数据。
+- 仅从正式发布页下载。可用 `Get-FileHash -Algorithm SHA256 .\下载包.zip` 核对同名 `.sha256` 文件，替换为实际文件名。应用内更新还会校验发布者签名通告。当前启动器未附 Windows Authenticode 签名。
+- 反馈播放问题时，在「观看会话」选择房间，再点「反馈摘要」。请先核对文字，勿贴登录凭据、私人截图、原始日志或完整的直播地址。
+
+[当前版本说明](https://github.com/xinshengxia/jubo-live-rust/releases/latest) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md) · [功能对照](docs/editions.md)
+
+<details>
+<summary>命令行更新与播放器管理</summary>
 
 ## 命令行更新
 
-从 **1.1.17** 起，在解压后的程序目录打开 PowerShell，按需执行下面任意一条。更新聚播前，请先退出其他实例。
+在解压后的程序目录打开 PowerShell，按需执行下面任意一条。更新聚播前，请先退出其他实例。
 
 ```powershell
-# 只检查聚播版本，显示 current 和 latest
+# 显示本机聚播版本\n.\\live-hub-rust.exe --version | Out-Host\n\n# 只检查聚播版本，显示 current 和 latest
 .\live-hub-rust.exe --check-update | Out-Host
 
 # 更新聚播，沿用当前安装类型并在安装后重启
@@ -51,35 +80,11 @@ B站　·　虎牙　·　斗鱼　·　抖音
 - **聚播**　`current` 是当前版本，`latest` 是签名通告中的版本。发现新版时，`--update` 校验安装包后退出，由安装器继续替换和重启。可查看输出中的状态文件，或在重启后再次检查版本。
 - **mpv**　显示 `mpv=` 开头的路径，表示 OpenAL 检测通过，应用已保存播放器路径。两版聚播可以共用下载文件，各自保存选择。
 
-## 三个常用操作
-
-| 想做什么 | 在哪里操作 |
-| --- | --- |
-| 浏览收藏 | 在「我的收藏」顶部点「全部」「B站」「虎牙」「斗鱼」或「抖音」。默认选中「全部」。切换时保留搜索词、分组、「只看在播」和「特别关注」。 |
-| 打开房间 | 只输房号时先选平台。选「全部」时沿用最近的平台，初始为 B站。完整链接和带前缀的房号按实际来源打开。右键卡片设置偏好，双击或按 `Enter` 按偏好打开，按 `Shift + Enter` 用 PotPlayer。 |
-| 找回上次的直播间 | 点 **最近播放**，切换平台，从记录右侧选择播放器。 |
-| 看清画面又保留弹幕 | 在 **弹幕与 SC 设置** 调小字号、限制显示区域或合并重复弹幕，调整后记得保存。 |
-
-<details>
-<summary>展开界面演示 · 收藏 → 最近播放 → 弹幕设置</summary>
-
-![每三秒切换一个实际界面的操作演示](docs/showcase/tour.png)
-
-[逐步查看操作说明](docs/tour.md)
-
 </details>
-
-## 播放器与数据
-
-- 已有播放器可以沿用原来的设置。[手动配置说明](docs/tool-setup.md) · [播放器外观](docs/player-styles.md)
-- 收藏和历史保存在本机。两个版本的数据独立，换版本前请备份并主动导出收藏。
-- 只从本仓库发布页下载。反馈时请附版本、平台和错误提示，勿附登录凭据、个人数据或带签名的直播地址。
-
-[当前版本说明](https://github.com/xinshengxia/jubo-live-rust/releases/latest) · [历次发布说明](https://github.com/xinshengxia/jubo-live-rust/blob/main/docs/releases.md)
 
 ## 开发与验证
 
-[性能基准和原始样本](bench/README.md) · [自动化检查](https://github.com/xinshengxia/jubo-live-rust/actions) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[性能基准和原始样本](https://github.com/xinshengxia/jubo-live-rust/blob/main/bench/README.md) · [自动化检查](https://github.com/xinshengxia/jubo-live-rust/actions) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
 [登录与验证](docs/login.md) · [中转与播放](docs/relay-playback.md) · [验证记录](docs/validation.md) · [架构](docs/architecture.md)
 
