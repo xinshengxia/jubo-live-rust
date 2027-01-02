@@ -331,6 +331,7 @@ pub enum Page {
     Lookup,
     Sessions,
     Players,
+    Appearance,
     Danmaku,
     Accounts,
     Data,
@@ -339,12 +340,13 @@ pub enum Page {
 
 impl Page {
     /// Main navigation followed by the fixed footer entry.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Favorites,
         Self::Recent,
         Self::Lookup,
         Self::Sessions,
         Self::Players,
+        Self::Appearance,
         Self::Danmaku,
         Self::Accounts,
         Self::Data,
@@ -361,6 +363,7 @@ impl Page {
             Self::Lookup => "lookup",
             Self::Sessions => "sessions",
             Self::Players => "players",
+            Self::Appearance => "appearance",
             Self::Danmaku => "danmaku",
             Self::Accounts => "accounts",
             Self::Updates => "updates",
@@ -380,6 +383,7 @@ impl Page {
             Self::Lookup => "查找主播",
             Self::Sessions => "观看会话",
             Self::Players => "播放器与画质",
+            Self::Appearance => "界面与字体",
             Self::Danmaku => "弹幕与 SC 设置",
             Self::Accounts => "账号与登录",
             Self::Updates => "检查更新",
@@ -394,6 +398,7 @@ impl Page {
             Self::Lookup => "查询、核验、收藏，找到喜欢的主播。",
             Self::Sessions => "查看正在观看的房间，按上次选项重新打开。",
             Self::Players => "选择程序路径，管理画质和播放偏好。",
+            Self::Appearance => "选择主界面正文，标题和导航始终使用标准粗体。",
             Self::Danmaku => "显示、过滤、SC 与更多覆盖层设置。",
             Self::Accounts => "四个平台的登录与 Cookie 状态，一处管理。",
             Self::Updates => "查看正式版并管理更新。",
@@ -409,6 +414,7 @@ impl Page {
             Self::Lookup => "输入昵称、房间链接或抖音号，回车查询。",
             Self::Sessions => "选择会话后可按原播放器和参数重新打开。",
             Self::Players => "两种播放器分别指定路径；画质增强仅对 mpv 生效。",
+            Self::Appearance => "正文设置自动保存，重启启动器后生效。",
             Self::Danmaku => "编辑后保存，运行中的覆盖层会读取更新。",
             Self::Accounts => "登录与 Cookie 检测按平台独立管理。",
             Self::Updates => "安装更新会等待当前观看会话结束。",
@@ -2068,6 +2074,9 @@ impl Launcher {
                             );
                         }
                     }
+                    if platform == Platform::Douyin {
+                        self.supplement_douyin(&query.name);
+                    }
                 }
                 Event::SearchAll {
                     id,
@@ -2199,6 +2208,9 @@ impl Launcher {
                             && outcome.success
                             && outcome.candidates == 0
                     });
+                    if (douyin_blocked || douyin_empty) && self.supplement_douyin(&query.name) {
+                        continue;
+                    }
                     self.set_status(
                         if douyin_blocked {
                             "抖音查询受阻（可能需要登录或网页验证），其他平台结果已保留；可点击“抖音网页辅助”在本程序独立浏览器完成验证后重试。"
@@ -2807,6 +2819,52 @@ impl Launcher {
 
     fn lookup_can_add(&self) -> bool {
         !self.searching && self.storage_pending == 0 && self.verified_lookup_target().is_some()
+    }
+
+    // Keep local names out of platform caches. A nickname is not proof of identity.
+    fn supplement_douyin(&mut self, name: &str) -> bool {
+        let keyword = name.trim().to_lowercase();
+        if keyword.is_empty()
+            || self
+                .search_results
+                .iter()
+                .any(|row| row.platform == Platform::Douyin)
+        {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let local = self
+            .snapshot
+            .favorites
+            .iter()
+            .map(|f| (&f.name, &f.target))
+            .chain(self.snapshot.history.iter().map(|h| (&h.name, &h.target)))
+            .filter(|(name, target)| {
+                target.platform == Platform::Douyin
+                    && name.to_lowercase().contains(&keyword)
+                    && seen.insert(target.room.clone())
+            })
+            .take(20)
+            .map(|(name, target)| platforms::LookupCandidate {
+                name: name.clone(),
+                room: target.room.clone(),
+                platform: Platform::Douyin,
+                provider: "local".into(),
+                match_reasons: vec!["本机收藏或最近播放匹配，名称可能是备注，房间待核验".into()],
+                ..Default::default()
+            });
+        let before = self.search_results.len();
+        self.search_results.extend(local);
+        let added = self.search_results.len() - before;
+        if added == 0 {
+            self.search_caption
+                .push_str(" 可粘贴抖音主页、直播间或分享链接。");
+            return false;
+        }
+        let hint = format!("抖音另有 {added} 条本机收藏或历史匹配，待核验。");
+        self.search_caption.push_str(&hint);
+        self.set_status(hint, false);
+        true
     }
 
     fn cancel_search(&mut self) {
@@ -5253,6 +5311,29 @@ mod tests {
     }
 
     #[test]
+    fn douyin_guest_lookup_keeps_platform_results_and_deduplicates_local_rooms() {
+        let (mut app, _dir) = synthetic_context_launcher();
+        app.snapshot.favorites.clear();
+        app.snapshot.history.clear();
+        let target = Target::new(Platform::Douyin, "123456").unwrap();
+        let saved = Favorite {
+            name: "Synthetic".into(),
+            target,
+        };
+        app.snapshot.favorites = vec![saved.clone(), saved];
+        app.search_results = vec![platforms::LookupCandidate {
+            platform: Platform::Bili,
+            ..Default::default()
+        }];
+        assert!(!app.supplement_douyin("unrelated"));
+        assert!(app.supplement_douyin("synthe"));
+        assert!(!app.supplement_douyin("synthe"));
+        assert_eq!(app.search_results.len(), 2);
+        assert_eq!(app.search_results[1].provider, "local");
+        assert_eq!(app.search_results[1].verified_at, 0);
+    }
+
+    #[test]
     fn a_failed_search_is_not_cached_and_suggests_a_recovery_step() {
         let (mut app, _directory) = synthetic_context_launcher();
         app.search_generation = 3;
@@ -5628,6 +5709,7 @@ mod tests {
                 "lookup",
                 "sessions",
                 "players",
+                "appearance",
                 "danmaku",
                 "accounts",
                 "data",

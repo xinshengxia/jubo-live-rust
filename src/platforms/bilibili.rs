@@ -5,6 +5,7 @@ pub(super) fn resolve_bili(
     cookie: Option<&str>,
     prefer_flv: bool,
     deferred: &[String],
+    relay_only: bool,
 ) -> Result<(ResolvedStream, StreamHints)> {
     let init = json_get_with_cookie(
         endpoint(
@@ -42,7 +43,7 @@ pub(super) fn resolve_bili(
                 ("room_id", room),
                 ("protocol", "0,1".into()),
                 ("format", "0,1,2".into()),
-                ("codec", "0".into()),
+                ("codec", if relay_only { "0" } else { "0,2" }.into()),
                 ("qn", quality.to_string()),
                 ("platform", "web".into()),
                 ("ptype", "8".into()),
@@ -51,7 +52,14 @@ pub(super) fn resolve_bili(
         "https://live.bilibili.com/",
         cookie,
     )?;
-    let result = ranked_bili_stream(&data, &title, Some(quality), prefer_flv, deferred);
+    let result = ranked_bili_stream(
+        &data,
+        &title,
+        Some(quality),
+        prefer_flv,
+        deferred,
+        relay_only,
+    );
     if state == Some(2) && int_field(&data, "code") == Some(0) && result.is_err() {
         return Err(AdapterError::ReplayUnavailable.into());
     }
@@ -78,7 +86,7 @@ fn parse_bili_play_for_qn(
     qn: Option<i64>,
     prefer_flv: bool,
 ) -> Result<ResolvedStream> {
-    ranked_bili_stream(root, title, qn, prefer_flv, &[])
+    ranked_bili_stream(root, title, qn, prefer_flv, &[], false)
 }
 
 fn ranked_bili_stream(
@@ -87,6 +95,7 @@ fn ranked_bili_stream(
     qn: Option<i64>,
     prefer_flv: bool,
     deferred: &[String],
+    relay_only: bool,
 ) -> Result<ResolvedStream> {
     if int_field(root, "code") != Some(0) {
         return Err(AdapterError::VerificationRequired.into());
@@ -107,12 +116,16 @@ fn ranked_bili_stream(
             _ => continue,
         };
         for codec in format["codec"].as_array().into_iter().flatten() {
-            if codec["codec_name"]
-                .as_str()
-                .is_some_and(|name| name != "avc")
-            {
+            if relay_only && order != 0 {
                 continue;
             }
+            let av1 = match codec["codec_name"].as_str() {
+                None | Some("avc") => false,
+                Some("av1") if order == 1 && str_field(codec, "base_url").ends_with(".m3u8") => {
+                    true
+                }
+                _ => continue,
+            };
             let quality = match (qn, int_field(codec, "current_qn")) {
                 (Some(requested), Some(tier)) if tier > 0 && tier <= requested => (0, -tier),
                 (Some(_), Some(tier)) if tier > 0 => (1, tier),
@@ -120,7 +133,8 @@ fn ranked_bili_stream(
             };
             // Direct players can use HLS at the requested quality. Preserve
             // the FLV relay path when enabled and keep CDN order for ties.
-            codecs.push(((prefer_flv && order != 0, quality, order), codec));
+            let keep_flv = prefer_flv && qn.is_none_or(|requested| requested <= 250);
+            codecs.push(((keep_flv && order != 0, quality, order, av1), codec));
         }
     }
     codecs.sort_by_key(|(rank, _)| *rank);
@@ -164,7 +178,7 @@ fn ranked_bili_stream(
             }
         }
     }
-    Err(AdapterError::InvalidResponse("B站没有可用的 H.264 播放地址，可能需要登录").into())
+    Err(AdapterError::InvalidResponse("B站没有可用的播放地址，可能需要登录").into())
 }
 
 #[cfg(test)]
@@ -182,7 +196,7 @@ fn bili_retry_prefers_same_encoding_and_quality_without_reviving_a_stale_url() {
         ]
     }]}]}}}});
     let select = |skip: &[String]| {
-        ranked_bili_stream(&root, "fixture", Some(400), true, skip)
+        ranked_bili_stream(&root, "fixture", Some(400), true, skip, false)
             .unwrap()
             .url
     };
@@ -295,4 +309,27 @@ fn bili_skips_empty_media_paths_and_matches_quality_within_each_format() {
             .url
             .contains("/high.flv?")
     );
+}
+
+#[test]
+fn hd_guest_stream_uses_av1_without_sending_hls_to_the_relay() {
+    let video = |name, path, tier| {
+        serde_json::json!({
+            "codec_name":name,"current_qn":tier,"base_url":path,
+            "url_info":[{"host":"https://cdn.bilivideo.com"}]
+        })
+    };
+    let root = serde_json::json!({"code":0,"data":{"playurl_info":{"playurl":{"stream":[{"format":[
+        {"format_name":"flv","codec":[video("avc","/low.flv",250)]},
+        {"format_name":"fmp4","codec":[video("av1","/hd.m3u8",400)]}
+    ]}]}}}});
+    for (tier, relay, suffix) in [
+        (10000, false, "hd.m3u8"),
+        (400, false, "hd.m3u8"),
+        (250, false, "low.flv"),
+        (10000, true, "low.flv"),
+    ] {
+        let stream = ranked_bili_stream(&root, "test", Some(tier), true, &[], relay).unwrap();
+        assert!(stream.url.ends_with(suffix));
+    }
 }

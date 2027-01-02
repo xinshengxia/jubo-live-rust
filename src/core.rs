@@ -677,6 +677,10 @@ impl HotkeyBindings {
     }
 }
 
+fn default_overlay_face(value: &u8) -> bool {
+    *value == 0
+}
+
 /// Persisted overlay preferences. All values are validated before committing
 /// the store and on load, so older state files receive safe defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,6 +688,9 @@ impl HotkeyBindings {
 pub struct OverlaySettings {
     pub enabled: bool,
     pub font_size: u16,
+    /// 0 = embedded HarmonyOS, 1 = system UI, 2 = system bold.
+    #[serde(skip_serializing_if = "default_overlay_face")]
+    pub font_face: u8,
     /// Legacy fixed pixel speed. Deprecated: rendering now uses
     /// [`speed_percent`](Self::speed_percent) (the legacy renderer crosses the
     /// screen in a fixed duration, not at a fixed pixel speed). The field is
@@ -930,6 +937,7 @@ impl Default for OverlaySettings {
         Self {
             enabled: true,
             font_size: 25,
+            font_face: 0,
             speed_px_per_sec: 125,
             speed_percent: 100,
             // Legacy default OpacityPercent = 90 (applies to SC surfaces while
@@ -1006,7 +1014,7 @@ impl OverlaySettings {
     pub fn validate(&self) -> Result<()> {
         self.behavior.validate()?;
         ensure!(
-            (12..=72).contains(&self.font_size),
+            self.font_face <= 2 && (12..=72).contains(&self.font_size),
             "弹幕字号应在 12–72 像素之间"
         );
         ensure!(

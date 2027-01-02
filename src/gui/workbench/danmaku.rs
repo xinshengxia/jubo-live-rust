@@ -1,7 +1,7 @@
 //! 「弹幕与 SC 设置」page (original 8-page workbench, page 6).
 //!
-//! Five original tabs in the C# order (显示与内容 / SC 醒目留言 / 过滤与开关 /
-//! 更多弹幕设置 / 界面与热键), the two-column 484px form grid inside the
+//! Five original tabs in the C# order (字体与显示 / SC 醒目留言 / 过滤与开关 /
+//! 更多弹幕设置 / 全局热键), the two-column 484px form grid inside the
 //! 1028px card, and the fixed bottom action row (status + 重新读取 + 保存弹幕设置).
 //! Every control edits the launcher's existing OverlaySettings draft; saving goes
 //! through StoreAction::SaveOverlay, exactly like the original page wrote
@@ -15,11 +15,11 @@ use eframe::egui::Pos2;
 
 // Original page geometry (logical pixels, 1240x720 design size).
 const TAB_TITLES: [&str; 5] = [
-    "显示与内容",
+    "字体与显示",
     "SC 醒目留言",
     "过滤与开关",
     "更多弹幕设置",
-    "界面与热键",
+    "全局热键",
 ];
 const TAB_LEFT: f32 = 14.0;
 const TAB_TOP: f32 = 4.0;
@@ -52,7 +52,7 @@ const MORE_LABEL_W: f32 = 420.0;
 const MORE_CTRL_X: f32 = 455.0;
 const MORE_ROW: f32 = 31.0;
 const SCROLL_ID: &str = "danmaku-settings-scroll";
-/// Tab 5 (界面与热键) card height: font section + 11 hotkey editor rows.
+/// Tab 5 (全局热键) card height: font section + 11 hotkey editor rows.
 const TAB5_CARD_H: f32 = 566.0;
 /// Hotkey editor row pitch (label + 24px input).
 const HOTKEY_ROW: f32 = 28.0;
@@ -589,7 +589,7 @@ fn combo_numeric(
 }
 
 impl Launcher {
-    /// Tab 1: 显示与内容. The form keeps the original 5-row two-column grid.
+    /// Tab 1: 字体与显示. The form keeps the original 5-row two-column grid.
     fn danmaku_tab_display(
         &mut self,
         ui: &mut Ui,
@@ -598,11 +598,11 @@ impl Launcher {
         available_h: f32,
         pal: &Pal,
     ) -> f32 {
-        let rows = if width < 720.0 { 10.0 } else { 5.0 };
+        let rows = if width < 720.0 { 12.0 } else { 6.0 };
         let card_h = available_h.max(FORM_TOP + rows * ROW_PITCH + CARD_PAD);
         let card = Rect::from_min_size(origin, vec2(width, card_h));
         danmaku_card(ui, card, pal);
-        danmaku_heading(ui, card, "显示与内容", pal);
+        danmaku_heading(ui, card, "字体与显示", pal);
 
         let (label, control) = form_slot(card, 0, 0);
         field_label(ui, label, "弹幕字号", None, pal);
@@ -618,19 +618,20 @@ impl Launcher {
             self.overlay_draft.font_size = value;
         }
         let (label, control) = form_slot(card, 1, 0);
-        field_label(ui, label, "弹幕速度", None, pal);
-        if let Some(value) = combo_numeric(
+        field_label(ui, label, "弹幕字体", None, pal);
+        let mut face = self.overlay_draft.font_face as usize;
+        if dropdown(
             ui,
             control,
-            "dm-speed",
-            &SPEED_ITEMS,
-            &SPEED_VALUES,
-            self.overlay_draft.speed_percent,
+            "dm-font-face",
+            &mut face,
+            &["鸿蒙 HarmonyOS", "微软雅黑 UI", "微软雅黑 UI 粗体"],
             pal,
-        ) {
-            self.overlay_draft.speed_percent = value;
+        )
+        .changed()
+        {
+            self.overlay_draft.font_face = face as u8;
         }
-
         let (label, control) = form_slot(card, 0, 1);
         field_label(ui, label, "不透明度", None, pal);
         if let Some(value) = combo_numeric(
@@ -762,6 +763,20 @@ impl Launcher {
             pal,
         ) {
             self.overlay_draft.emote_size = emote_size_at(value);
+        }
+
+        let (label, control) = form_slot(card, 0, 5);
+        field_label(ui, label, "弹幕速度", None, pal);
+        if let Some(value) = combo_numeric(
+            ui,
+            control,
+            "dm-speed",
+            &SPEED_ITEMS,
+            &SPEED_VALUES,
+            self.overlay_draft.speed_percent,
+            pal,
+        ) {
+            self.overlay_draft.speed_percent = value;
         }
 
         card_h
@@ -1385,24 +1400,11 @@ impl Launcher {
         card_h
     }
 
-    /// Tab 5: 界面与热键 — 界面字体/字号（需重启启动器生效）+ 11 个全局热键编辑器。
-    ///
-    /// 字体/字号写 core::Settings.ui_font_key / ui_font_percent（下拉即保存）；
-    /// 热键编辑 OverlaySettings.hotkeys 的 11 个 spec，保存时统一校验
-    /// （非法 / 重复 / 裸 F7-F10 保留键都会拒绝并提示）。
-    fn danmaku_tab_hotkeys(
-        &mut self,
-        ui: &mut Ui,
-        origin: Pos2,
-        width: f32,
-        _available_h: f32,
-        pal: &Pal,
-    ) -> f32 {
-        let card_h = TAB5_CARD_H;
-        let card = Rect::from_min_size(origin, vec2(width, card_h));
+    pub(super) fn appearance_page(&mut self, ui: &mut Ui, host: Rect, pal: &Pal) {
+        let width = host.width();
+        let card = Rect::from_min_size(host.min, vec2(width, 224.0));
         danmaku_card(ui, card, pal);
-        danmaku_heading(ui, card, "界面与热键", pal);
-
+        danmaku_heading(ui, card, "主界面正文", pal);
         let left_x = card.left() + CARD_PAD;
         let cell = ((width - 2.0 * CARD_PAD - 14.0) / 2.0).min(FIELD_W);
         let right_x = left_x + cell + 14.0;
@@ -1412,7 +1414,7 @@ impl Launcher {
         field_label(
             ui,
             Rect::from_min_size(pos2(left_x, label_y), vec2(cell, 18.0)),
-            "界面字体",
+            "正文字体",
             None,
             pal,
         );
@@ -1474,7 +1476,7 @@ impl Launcher {
                 pos2(left_x, note_y),
                 vec2((restart_rect.left() - left_x - 12.0).max(160.0), 28.0),
             ),
-            "修改界面字体/字号后需重启启动器生效。",
+            "自动保存，重启后生效。",
             pal,
         );
         if button(ui, restart_rect, "重启启动器", Btn::Secondary, pal, true).clicked() {
@@ -1484,8 +1486,26 @@ impl Launcher {
             }
         }
 
-        // ---- 全局热键（11 项，留空禁用）----
-        let hotkey_top = note_y + 28.0 + 14.0;
+        let jump = Rect::from_min_size(pos2(left_x, note_y + 44.0), vec2(202.0, 32.0));
+        if button(ui, jump, "设置弹幕字体与字号", Btn::Secondary, pal, true).clicked() {
+            self.danmaku_tab = 0;
+            self.show_page(Page::Danmaku);
+        }
+    }
+
+    fn danmaku_tab_hotkeys(
+        &mut self,
+        ui: &mut Ui,
+        origin: Pos2,
+        width: f32,
+        _available_h: f32,
+        pal: &Pal,
+    ) -> f32 {
+        let card_h = TAB5_CARD_H - 100.0;
+        let card = Rect::from_min_size(origin, vec2(width, card_h));
+        danmaku_card(ui, card, pal);
+        let left_x = card.left() + CARD_PAD;
+        let hotkey_top = card.top() + 18.0;
         text_in(
             ui.painter(),
             Rect::from_min_size(pos2(left_x, hotkey_top), vec2(560.0, 24.0)),

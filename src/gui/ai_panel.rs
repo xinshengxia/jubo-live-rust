@@ -179,7 +179,11 @@ impl Launcher {
         self.ai_cancel = Some(cancel.clone());
         let id = self.search_generation;
         let existing = if optimize {
-            self.search_results.clone()
+            self.search_results
+                .iter()
+                .filter(|row| row.provider != "local")
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };

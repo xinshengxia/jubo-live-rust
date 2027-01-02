@@ -2684,7 +2684,7 @@ impl Overlay {
     ) -> Self {
         // Shared embedded HarmonyOS Sans font and its license are listed in the
         // main launcher's About page and bundled assets/fonts/LICENSE.txt.
-        crate::gui::install_fonts(&context.egui_ctx);
+        crate::gui::theme::install_overlay_fonts(&context.egui_ctx, options.font_face);
         context.egui_ctx.set_visuals(egui::Visuals {
             window_fill: Color32::TRANSPARENT,
             panel_fill: Color32::TRANSPARENT,
@@ -5373,7 +5373,12 @@ impl Overlay {
             return;
         }
         self.apply_hotkeys(ctx);
+        let face = self.options.font_face;
         self.poll_settings();
+        if face != self.options.font_face {
+            crate::gui::theme::install_overlay_fonts(ctx, self.options.font_face);
+            self.metrics = SchedulerMetrics::default();
+        }
         #[cfg(windows)]
         native::layered::set_content_hidden(self.user_hidden);
         if self.last_stats_log.elapsed() >= Duration::from_secs(30) {

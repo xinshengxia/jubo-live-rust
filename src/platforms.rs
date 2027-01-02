@@ -2221,7 +2221,7 @@ pub fn resolve_with_hints(
     settings: &Settings,
     cookie: Option<&str>,
 ) -> Result<(ResolvedStream, StreamHints)> {
-    resolve_with_routes(target, settings, cookie, &[])
+    resolve_with_routes(target, settings, cookie, &[], false)
 }
 
 pub(crate) fn resolve_relay_bili(
@@ -2232,7 +2232,7 @@ pub(crate) fn resolve_relay_bili(
 ) -> Result<ResolvedStream> {
     ensure!(target.platform == Platform::Bili, "仅支持 B 站中转线路");
     with_authenticated_session(target.platform, vault, || {
-        resolve_with_routes(target, settings, None, deferred).map(|(stream, _)| stream)
+        resolve_with_routes(target, settings, None, deferred, true).map(|(stream, _)| stream)
     })
 }
 
@@ -2241,13 +2241,20 @@ fn resolve_with_routes(
     settings: &Settings,
     cookie: Option<&str>,
     deferred: &[String],
+    relay_only: bool,
 ) -> Result<(ResolvedStream, StreamHints)> {
     checked_cookie(cookie)?;
     // Revalidate even when a Target was manually constructed instead of parsed.
     Target::parse(&format!("{}:{}", target.platform, target.room))?;
     match target.platform {
         Platform::Bili => {
-            match resolve_bili(target, cookie, settings.playback.relay_bili, deferred) {
+            match resolve_bili(
+                target,
+                cookie,
+                settings.playback.relay_bili,
+                deferred,
+                relay_only,
+            ) {
                 Ok(result) => Ok(result),
                 Err(error)
                     if matches!(

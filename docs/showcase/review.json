@@ -24,11 +24,11 @@
     "tests/fixtures/player-parity.txt": "b4a86298f5be9e12f057bcc130ae0911247514787b1f546e2823c3a9b0bef682",
     "tests/fixtures/transfer-v1.json": "8f9f65a3c7f5e0985e3251b087a94001fa500bce230126e58d99890f9b25fe23",
     "src/brand.rs": "9ffaf7623f01e886f988b177f2d1edc6c1e51ba63eb7579e9f88a73979260ce9",
-    "src/gui/workbench/mod.rs": "bfddddbaf3dc47ca7fd528f5aba58bf414edbd1dd67d305561a2bbf6d65eafd7",
+    "src/gui/workbench/mod.rs": "d41ec45067c29aade29459e3cd917dc6e530d14a763d995c121e921524901a93",
     "src/gui/workbench/favorites.rs": "94bbc386d2081d009abb390e2b8ae2fabe9ba509fa1eb465f5ba5f3a41c9985a",
     "src/gui/workbench/recent.rs": "c57f94a6534da7328bf67ccded070cdc1e5a84d355c3854e098e5fb6fe2f83cf",
     "src/gui/workbench/favorite_filters.rs": "547225ba800698ee9a32867719fdbee600efe4474fd94333aa82afa0ca03dd44",
     "src/gui/room_options.rs": "ce7d9038e5d76c4190cf946df28680f4d0759dfefb948ded9adc3a20af9782ef",
-    "src/gui/theme.rs": "7543357d43eb7d39c444d7fc0ad77fcd7c49dfcefb6aacedc8564b9e909e87bb"
+    "src/gui/theme.rs": "8d81361beb68c400bd3a1dc8aa51f26d7c9465c711adbf1cdcac5c067d2219b9"
   }
 }

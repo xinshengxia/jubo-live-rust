@@ -1303,13 +1303,7 @@ fn build_font_definitions(
 
     // 粗体族：真粗体缺失时用常规字体顶替（egui 没有合成粗体）。
     let mut bold: Vec<String> = Vec::new();
-    if bundled_first {
-        // 仓库只带 HarmonyOS Regular：没有 Medium/Bold face，标题用常规字重。
-        bold.push("live-hub-bundled-sans".to_owned());
-        report
-            .notes
-            .push("内置 HarmonyOS Sans SC 只有 Regular 字重，粗体标题按常规字重渲染".to_owned());
-    }
+    // Keep headings on the system bold face regardless of body preference.
     if report.bold.is_some() {
         bold.push("live-hub-ui-bold".to_owned());
     }
@@ -1319,9 +1313,7 @@ fn build_font_definitions(
     if report.regular.is_some() {
         bold.push("live-hub-ui".to_owned());
     }
-    if !bundled_first {
-        bold.push("live-hub-bundled-sans".to_owned());
-    }
+    bold.push("live-hub-bundled-sans".to_owned());
     fonts
         .families
         .insert(FontFamily::Name(Arc::from(FAMILY_BOLD)), bold);
@@ -2003,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_sans_preference_reports_harmony_first_and_notes_missing_medium() {
+    fn bundled_body_keeps_system_bold_headings() {
         let context = egui::Context::default();
         let report = install_fonts_with(
             &context,
@@ -2018,11 +2010,17 @@ mod tests {
             report.describe()
         );
         assert!(report.bundled_fallback);
-        assert!(
-            report.notes.iter().any(|note| note.contains("Regular")),
-            "missing Medium weight must be recorded: {:?}",
-            report.notes
+        let mut test_report = FontReport::default();
+        let defs = build_font_definitions(
+            &system_font_dir(),
+            FontPreference::BundledSans,
+            &mut test_report,
         );
+        let bold = &defs.families[&FontFamily::Name(Arc::from(FAMILY_BOLD))];
+        if test_report.bold.is_some() {
+            assert_eq!(bold.first().unwrap(), "live-hub-ui-bold");
+        }
+        assert!(bold.iter().any(|face| face == "live-hub-bundled-sans"));
         // 不改全局字号倍数：并行测试共享进程状态，只验证纯函数换算。
         assert!((scale_font_size(12.0, 115.0) - 13.8).abs() < 1e-5);
     }
@@ -2213,4 +2211,24 @@ mod tests {
         let _ = verify_or_fallback(definitions, &mut report);
         report
     }
+}
+
+/// A distinct overlay context must not change the launcher's global UI scale.
+pub(crate) fn install_overlay_fonts(context: &egui::Context, face: u8) {
+    if face == 0 {
+        crate::gui::install_fonts(context);
+        return;
+    }
+    let mut report = FontReport::default();
+    let defs = build_font_definitions(&system_font_dir(), FontPreference::SystemUi, &mut report);
+    let mut defs = verify_or_fallback(defs, &mut report);
+    if face == 2
+        && let Some(bold) = defs
+            .families
+            .get(&FontFamily::Name(Arc::from(FAMILY_BOLD)))
+            .cloned()
+    {
+        defs.families.insert(FontFamily::Proportional, bold);
+    }
+    context.set_fonts(defs);
 }

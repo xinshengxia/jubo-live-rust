@@ -179,7 +179,7 @@ impl Glyph {
             Page::Recent => Self::History,
             Page::Lookup => Self::Search,
             Page::Sessions => Self::Monitor,
-            Page::Players => Self::Data,
+            Page::Players | Page::Appearance => Self::Data,
             Page::Danmaku => Self::Danmaku,
             Page::Accounts => Self::Accounts,
             Page::Updates => Self::Refresh,
@@ -1402,7 +1402,7 @@ impl Launcher {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, rect: Rect, pal: &Pal) {
-        let compact = rect.height() < 600.0;
+        let compact = rect.height() < 640.0;
         let brand_y = rect.top() + if compact { 11.0 } else { 16.0 };
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, pal.side);
@@ -1436,12 +1436,25 @@ impl Launcher {
             ),
             vec2(140.0, 16.0),
         );
-        group_label(ui, group_rect, "观看", pal);
-        // Fit all eight pages above both update actions, including 760x520.
-        let mut y = group_rect.bottom() + if compact { 5.0 } else { 7.0 };
-        let gap = if compact { 3.0 } else { NAV_GAP };
+        let short = rect.height() < 520.0;
+        if !short {
+            group_label(ui, group_rect, "观看", pal);
+        }
+        // Fit all nine pages above both update actions, including 760x520.
+        let mut y = if short {
+            switch.bottom() + 5.0
+        } else {
+            group_rect.bottom() + if compact { 5.0 } else { 7.0 }
+        };
+        let gap = if short {
+            2.0
+        } else if compact {
+            3.0
+        } else {
+            NAV_GAP
+        };
         let row_h = if compact {
-            ((rect.height() - 262.0) / 8.0).clamp(28.0, NAV_H)
+            ((rect.height() - 259.0) / 9.0).clamp(28.0, NAV_H)
         } else {
             NAV_H
         };
@@ -1501,7 +1514,7 @@ impl Launcher {
                 pos2(item.left() + 31.0, item.top() + 2.0),
                 pos2(item.right() - 6.0, item.bottom() - 2.0),
             );
-            let label_font = if selected { bold(10.5) } else { font(10.5) };
+            let label_font = bold(11.0);
             let label = sidebar_label(page, ui.painter(), &label_font, label_rect.width());
             if label != page.title() {
                 response.clone().on_hover_text(page.title());
@@ -1636,6 +1649,7 @@ impl Launcher {
             Page::Lookup => self.lookup_page(&mut page_ui, host, context, pal),
             Page::Sessions => self.sessions_workbench_page(&mut page_ui, host, context, pal),
             Page::Players => self.players_page(&mut page_ui, host, context, pal),
+            Page::Appearance => self.appearance_page(&mut page_ui, host, pal),
             Page::Danmaku => self.danmaku_page(&mut page_ui, host, context, pal),
             Page::Accounts => self.accounts_workbench_page(&mut page_ui, host, context),
             Page::Updates => self

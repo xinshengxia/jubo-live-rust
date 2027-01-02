@@ -193,7 +193,7 @@
     "system-proxy-mode-real-acceptance"
   ],
   "verification": "See docs/validation.md for evidence and limits. Accelerated fatigue exercises are not continuous real-world viewing.",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "updated": "2026-12-29",
   "product": "聚播（Jubo Live）"
 }
