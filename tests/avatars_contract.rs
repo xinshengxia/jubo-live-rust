@@ -138,6 +138,27 @@ fn platform_payloads_yield_the_anchor_avatar() {
     assert!(douyin_avatar_from_page("<html></html>").is_none());
 }
 
+#[test]
+fn douyin_offline_anchor_needs_no_cached_avatar() {
+    let page = |info| {
+        let record = json!({"state":{"roomStore":{"roomInfo":info}}});
+        let literal = serde_json::to_string(&format!("7:{record}")).unwrap();
+        format!("<script>self.__next_f.push([1,{literal}])</script>")
+    };
+    let anchor = json!({"avatar_thumb":{"url_list":[
+        "", "https://example.invalid/avatar.jpg", "//p3.douyinpic.com/offline.jpeg"
+    ]}});
+    let offline = json!({"room":{"status":4}, "anchor":anchor});
+    assert_eq!(
+        douyin_avatar_from_page(&page(offline)).as_deref(),
+        Some("https://p3.douyinpic.com/offline.jpeg")
+    );
+    let shell = json!({"anchor":anchor});
+    assert!(douyin_avatar_from_page(&page(shell)).is_none());
+    let unrelated = json!({"room":{"status":4}, "recommend":{"anchor":anchor}});
+    assert!(douyin_avatar_from_page(&page(unrelated)).is_none());
+}
+
 /// Deterministic fake network: per-room avatar URLs, bounded fetch delay and
 /// concurrency accounting.
 struct FakeTransport {

@@ -4292,26 +4292,28 @@ pub fn douyin_avatar_from_page(page: &str) -> Option<String> {
             .map(|values| values.iter().collect())
             .unwrap_or_else(|| vec![&root]);
         for entry in entries {
-            let Some(room) = entry
-                .pointer("/state/roomStore/roomInfo/room")
-                .filter(|value| value.is_object())
-            else {
+            let Some(info) = entry.pointer("/state/roomStore/roomInfo") else {
                 continue;
             };
-            let owner = room.get("owner").or_else(|| room.get("anchor"));
-            if let Some(owner) = owner {
-                if let Some(list) = owner
+            let Some(room) = info.get("room").filter(|value| value.is_object()) else {
+                continue;
+            };
+            // Offline pages can put the anchor beside the room, with no room.owner.
+            // Only inspect the current room's anchor, never recommendations or viewers.
+            for owner in [room.get("owner"), room.get("anchor"), info.get("anchor")]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(url) = owner
                     .pointer("/avatar_thumb/url_list")
                     .and_then(Value::as_array)
+                    .and_then(|urls| {
+                        urls.iter()
+                            .filter_map(Value::as_str)
+                            .find_map(normalize_avatar_url)
+                    })
                 {
-                    for item in list {
-                        let Some(url) = item.as_str().map(str::trim) else {
-                            continue;
-                        };
-                        if !url.is_empty() {
-                            return Some(url.to_owned());
-                        }
-                    }
+                    return Some(url);
                 }
             }
             if let Some(found) = first_avatar_field(room, AVATAR_FIELDS) {

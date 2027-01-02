@@ -1,5 +1,11 @@
 # 验证范围
 
+## 2.1.1
+
+[本版说明](release-notes-2.1.1.md) · [双版能力与范围](editions.md)
+
+- `cargo test --locked --offline --test avatars_contract` 使用合成房间页检查开播与未开播头像、无效图片链接、空壳页和推荐主播隔离。
+
 ## 2.1.0
 
 [本版说明](release-notes-2.1.0.md) · [双版能力与范围](editions.md)
