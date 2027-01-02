@@ -395,7 +395,7 @@ impl Page {
         match self {
             Self::Favorites => "在播放窗口按 Ctrl+R 刷新直播流（mpv / PotPlayer）。",
             Self::Recent => "选择熟悉的播放器，从最近的房间继续。",
-            Self::Lookup => "查询、核验、收藏，找到喜欢的主播。",
+            Self::Lookup => "抖音游客可在「更多查找方式 → 补充线索」指定游戏分区查找在播主播。",
             Self::Sessions => "查看正在观看的房间，按上次选项重新打开。",
             Self::Players => "选择程序路径，管理画质和播放偏好。",
             Self::Appearance => "选择主界面正文，标题和导航始终使用标准粗体。",
@@ -2023,7 +2023,11 @@ impl Launcher {
                             // a transient empty response must not make a later query
                             // reuse "0 results" from memory (Douyin can answer an
                             // empty user_list while the page is still rate limiting).
-                            if !candidates.is_empty() {
+                            if !candidates.is_empty()
+                                && !candidates
+                                    .iter()
+                                    .any(|row| row.provider == "douyin_directory")
+                            {
                                 self.search_cache.insert(key, candidates.clone(), now);
                             }
                             self.search_cached_at = Some(now);
@@ -2031,7 +2035,15 @@ impl Launcher {
                                 platform,
                                 success: true,
                                 candidates: candidates.len(),
-                                note: "平台原生结果".into(),
+                                note: if candidates
+                                    .iter()
+                                    .any(|row| row.provider == "douyin_directory")
+                                {
+                                    "抖音在播列表，范围有限"
+                                } else {
+                                    "平台原生结果"
+                                }
+                                .into(),
                                 cached: false,
                                 searched_at: now,
                             }];
@@ -2074,6 +2086,17 @@ impl Launcher {
                             );
                         }
                     }
+                    if self
+                        .search_results
+                        .iter()
+                        .any(|row| row.provider == "douyin_directory")
+                    {
+                        self.search_has_more = false;
+                        self.search_next_pages.clear();
+                        self.search_caption =
+                            "抖音在播列表匹配 · 仅限所查分区或推荐页，选中后核验".into();
+                        self.set_status(self.search_caption.clone(), false);
+                    }
                     if platform == Platform::Douyin {
                         self.supplement_douyin(&query.name);
                     }
@@ -2092,7 +2115,11 @@ impl Launcher {
                     let now = health_now();
                     for (platform, result) in responses {
                         if let Ok(candidates) = &result {
-                            if !candidates.is_empty() {
+                            if !candidates.is_empty()
+                                && !candidates
+                                    .iter()
+                                    .any(|row| row.provider == "douyin_directory")
+                            {
                                 self.search_cache.insert(
                                     query.cache_key(&platform.to_string()),
                                     candidates.clone(),
@@ -2190,6 +2217,15 @@ impl Launcher {
                     self.search_results = results;
                     self.search_outcomes = outcomes;
                     self.search_caption = search_all_caption(&query, &self.search_outcomes, total);
+                    if self
+                        .search_results
+                        .iter()
+                        .any(|row| row.provider == "douyin_directory")
+                    {
+                        self.search_next_pages.remove(&Platform::Douyin);
+                        self.search_has_more = done && !self.search_next_pages.is_empty();
+                        self.search_caption.insert_str(0, "抖音来自在播列表 · ");
+                    }
                     if !done {
                         let received = self.search_outcomes.len();
                         self.set_status(
@@ -2213,7 +2249,7 @@ impl Launcher {
                     }
                     self.set_status(
                         if douyin_blocked {
-                            "抖音查询受阻（可能需要登录或网页验证），其他平台结果已保留；可点击“抖音网页辅助”在本程序独立浏览器完成验证后重试。"
+                            "抖音查询受阻（可能需要登录或网页验证），其他平台结果已保留；可在“补充线索”填写游戏分区后重查，或用抖音网页辅助。"
                         } else if douyin_empty {
                             "抖音本次返回空结果（可能限流或登录失效）；其他平台结果已保留，可点“刷新结果”重试或使用“抖音网页辅助”。"
                         } else if blocked > 0 {
@@ -3400,34 +3436,19 @@ fn run_platform_query(
     page: u32,
     cancel: &login::Cancellation,
 ) -> crate::search::PlatformSearchResult {
+    let area = &query.game;
     let query = query.platform_terms();
     let vault =
         CookieVault::open(root.join("credentials")).map_err(|error| format!("{error:#}"))?;
-    let request = || {
-        platforms::search_authenticated_page(platform, &query, &vault, page)
-            .map_err(|error| format!("{error:#}"))
-    };
     if cancel.is_cancelled() {
         return Err("已取消平台查询。".into());
     }
-    let first = request();
-    if platform != Platform::Douyin
-        || page != 1
-        || first.as_ref().is_ok_and(|rows| !rows.is_empty())
-    {
-        return first;
+    if platform == Platform::Douyin && page == 1 {
+        return platforms::search_douyin_with_area(&query, area, &vault, || cancel.is_cancelled())
+            .map_err(|error| format!("{error:#}"));
     }
-    for _ in 0..7 {
-        if cancel.is_cancelled() {
-            return first;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    if cancel.is_cancelled() {
-        first
-    } else {
-        request()
-    }
+    platforms::search_authenticated_page(platform, &query, &vault, page)
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn target_from_input(input: &str, platform: Platform, quality: Quality) -> Result<Target> {

@@ -131,10 +131,17 @@ pub fn search_authenticated_page(
     vault: &CookieVault,
     page: u32,
 ) -> Result<Vec<LookupCandidate>> {
+    if platform == Platform::Douyin && page == 1 {
+        let query = crate::search::SearchQuery::from_input(keyword);
+        return search_douyin_with_area(&query.platform_terms(), &query.game, vault, || false);
+    }
     with_authenticated_session(platform, vault, || {
         search_page_with_cookie(platform, keyword, None, page)
     })
 }
+
+mod douyin_directory;
+pub(crate) use douyin_directory::search_douyin_with_area;
 
 pub fn verify_authenticated(
     candidate: &LookupCandidate,
@@ -3505,6 +3512,22 @@ pub fn verify_candidate(
     candidate: &LookupCandidate,
     _cookie: Option<&str>,
 ) -> Result<LookupCandidate> {
+    if candidate.platform == Platform::Douyin && candidate.provider == "douyin_directory" {
+        ensure!(
+            numeric(candidate.room.clone()).is_some()
+                && candidate.room.len() <= 24
+                && candidate.sec_uid.as_deref().is_some_and(valid_sec_uid),
+            "在播候选标识不完整"
+        );
+        let page =
+            douyin_room_page_fresh(&candidate.room, None).context("未能读取抖音官方直播间页面")?;
+        let checked = verify_douyin_direct_room(candidate, &page)?;
+        ensure!(
+            candidate.sec_uid == checked.sec_uid,
+            "房间与在播列表的账号不一致，未确认身份"
+        );
+        return Ok(checked);
+    }
     if candidate.provider == "input" && !candidate.room.is_empty() {
         let canonical = platform_room_page(candidate.platform, &candidate.room);
         ensure!(

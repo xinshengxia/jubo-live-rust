@@ -1,6 +1,6 @@
 [package]
 name = "live-hub-rust"
-version = "2.1.2"
+version = "2.1.3"
 edition = "2024"
 publish = false
 description = "聚播（Jubo Live）· Rust 版 | Windows live-stream launcher and FLV relay"

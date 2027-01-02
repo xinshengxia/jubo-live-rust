@@ -280,7 +280,7 @@ impl Launcher {
                 let field_width = (width - 2.0 * GAP - 120.0) / 3.0;
                 let mut clues_changed = false;
                 for (index, (label, value)) in [
-                    ("游戏/领域", &mut self.search_game),
+                    ("游戏/领域（抖音分区）", &mut self.search_game),
                     ("身份线索", &mut self.search_identity),
                     ("外号/曾用名", &mut self.search_alias),
                 ]
