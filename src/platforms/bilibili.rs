@@ -121,7 +121,13 @@ fn ranked_bili_stream(
             }
             let av1 = match codec["codec_name"].as_str() {
                 None | Some("avc") => false,
-                Some("av1") if order == 1 && str_field(codec, "base_url").ends_with(".m3u8") => {
+                Some("av1")
+                    if order == 1
+                        && str_field(codec, "base_url")
+                            .split('?')
+                            .next()
+                            .is_some_and(|path| path.ends_with(".m3u8")) =>
+                {
                     true
                 }
                 _ => continue,
@@ -321,11 +327,11 @@ fn hd_guest_stream_uses_av1_without_sending_hls_to_the_relay() {
     };
     let root = serde_json::json!({"code":0,"data":{"playurl_info":{"playurl":{"stream":[{"format":[
         {"format_name":"flv","codec":[video("avc","/low.flv",250)]},
-        {"format_name":"fmp4","codec":[video("av1","/hd.m3u8",400)]}
+        {"format_name":"fmp4","codec":[video("av1","/hd.m3u8?fixture=1",400)]}
     ]}]}}}});
     for (tier, relay, suffix) in [
-        (10000, false, "hd.m3u8"),
-        (400, false, "hd.m3u8"),
+        (10000, false, "hd.m3u8?fixture=1"),
+        (400, false, "hd.m3u8?fixture=1"),
         (250, false, "low.flv"),
         (10000, true, "low.flv"),
     ] {
